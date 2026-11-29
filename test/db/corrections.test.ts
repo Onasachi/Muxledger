@@ -7,10 +7,12 @@ import {
   type Customer,
   checkInvariants,
   closeDeadAttempt,
+  comparedThrough,
   correctOpening,
   customerBalances,
   type Database,
   failWithdrawal,
+  isBacked,
   leaseWithdrawals,
   ledgerTotalAt,
   listSuspense,
@@ -293,6 +295,35 @@ describe('an event that never happened', () => {
     expect(await b.ingest([right])).toEqual(['settled']);
     expect((await b.reload(w)).status).toBe('confirmed');
     expect(await mismatch(b, 60n)).toBe('ok');
+  });
+
+  it('has its ledger compared with the chain again, and so does one that happened after all', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const event = await b.deposit(c, 100n);
+    b.ledger += 5;
+    await b.ingest([], b.ledger);
+    const w = await b.withdraw(c, 1n);
+    await b.reconcile();
+    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.fail(w)).toBe('failed');
+    expect(await comparedThrough(db, b.asset)).toBe(b.ledger);
+
+    await undo(b, event.id);
+    expect(await comparedThrough(db, b.asset)).toBe(event.ledger - 1);
+    // Nobody noticed that it had happened.
+    await b.reconcile();
+    expect(await comparedThrough(db, b.asset)).toBe(b.ledger);
+    await db.tx((tx) =>
+      reinstateEvent(tx, b.tenant.id, {
+        eventId: event.id,
+        direction: 'in',
+        reason: 'INC-22',
+        actor: 'cli:ops',
+      }),
+    );
+    expect(await comparedThrough(db, b.asset)).toBe(event.ledger - 1);
+    expect(await b.ingest([event], b.ledger)).toEqual(['credited']);
   });
 
   it('can turn out to have happened', async () => {

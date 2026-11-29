@@ -301,6 +301,23 @@ describe('an RPC that serves events', () => {
     ]);
   });
 
+  it('cannot do that to whoever only asks whether a payout can be made', async () => {
+    const s = await scene();
+    const { b, victim, thief, liar, ingest, reconcile } = s;
+    const real = b.event({ amount: 700n, toMuxedId: victim.muxedId });
+    happens(s, real);
+    liar.events = liar.events.map((e) =>
+      e.id === real.id ? { ...e, toMuxedId: thief.muxedId } : e,
+    );
+    await ingest.pollOnce();
+    const w = await b.withdraw(thief, 700n);
+    // As the payout worker has it done: in a hurry, and not for the record.
+    const [result] = await reconcile.reconcileTenant(b.tenant.id, new Set([b.asset.id]));
+    expect(result).toMatchObject({ status: 'mismatch', difference: 0n });
+    expect(await isBacked(db, w)).toBe(false);
+    await expectStopped(s, [{ what: 'not_on_chain' }, { what: 'not_in_books' }]);
+  });
+
   it('cannot hide what happened', async () => {
     const s = await scene();
     const { b, victim, honest, ingest } = s;
