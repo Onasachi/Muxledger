@@ -1206,6 +1206,7 @@ describe('withdrawals', () => {
     ['an ID that is not a number', { hasUnusableMuxedId: true }],
     ['another nonce', { spentNonces: [12345n] }],
     ['no authorization by the pool', { spentNonces: [] }],
+    ['the type of a clawback', { type: 'clawback' as const }],
   ])('are not settled by an outflow with %s', async (_, overrides) => {
     const b = await Books.create(db);
     const c = await b.customer();

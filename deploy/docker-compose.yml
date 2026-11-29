@@ -24,11 +24,13 @@ x-limits: &limits
 x-app: &app
   <<: *limits
   image: muxledger:${MUXLEDGER_VERSION:-latest}
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile
-    target: app
   extra_hosts: ["host.docker.internal:host-gateway"]
+
+# `migrate` builds the image for all of them. Builds of one image at the same time get in each
+# other's way.
+x-service: &service
+  <<: *app
+  pull_policy: never
 
 x-env: &env
   DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
@@ -74,6 +76,20 @@ x-worker-health: &worker-health
   timeout: 5s
   retries: 4
 
+x-dashboard: &dashboard
+  <<: *limits
+  image: muxledger-dashboard:${MUXLEDGER_VERSION:-latest}
+  tmpfs: [/tmp, "/app/apps/dashboard/.next/cache:uid=1000"]
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  depends_on:
+    api:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+    interval: 15s
+    timeout: 5s
+    retries: 4
+
 services:
   postgres:
     image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -107,6 +123,10 @@ services:
   # The only one with the rights to change tables, for as long as that takes.
   migrate:
     <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: app
     restart: "no"
     command: ["migrate"]
     environment:
@@ -118,7 +138,7 @@ services:
         condition: service_healthy
 
   api:
-    <<: *app
+    <<: *service
     command: ["serve", "--only", "api"]
     environment:
       <<: *env
@@ -138,7 +158,7 @@ services:
       retries: 6
 
   ingestor:
-    <<: *app
+    <<: *service
     command: ["serve", "--only", "ingestor"]
     environment:
       <<: *env
@@ -152,7 +172,7 @@ services:
     healthcheck: *worker-health
 
   withdrawals:
-    <<: *app
+    <<: *service
     command: ["serve", "--only", "withdrawals"]
     environment:
       <<: [*env, *payout-env, *proof-env]
@@ -165,7 +185,7 @@ services:
 
   # Talks to strangers, so it can read webhooks and nothing else.
   webhooks:
-    <<: *app
+    <<: *service
     command: ["serve", "--only", "webhooks"]
     environment:
       <<: [*env, *webhook-env]
@@ -175,7 +195,7 @@ services:
     healthcheck: *worker-health
 
   reconciler:
-    <<: *app
+    <<: *service
     command: ["serve", "--only", "reconciler"]
     environment:
       <<: [*env, *proof-env]
@@ -185,15 +205,12 @@ services:
     depends_on: *after-migration
     healthcheck: *worker-health
 
-  dashboard: &dashboard
-    <<: *limits
-    image: muxledger-dashboard:${MUXLEDGER_VERSION:-latest}
+  dashboard:
+    <<: *dashboard
     build:
       context: ..
       dockerfile: deploy/Dockerfile
       target: dashboard
-    tmpfs: [/tmp, "/app/apps/dashboard/.next/cache:uid=1000"]
-    extra_hosts: ["host.docker.internal:host-gateway"]
     environment:
       DASHBOARD_PAGES: admin
       MUXLEDGER_API_URL: http://api:8080
@@ -201,19 +218,12 @@ services:
       DASHBOARD_INSECURE_COOKIE: ${DASHBOARD_INSECURE_COOKIE:-false}
     ports: ["${DASHBOARD_BIND:-127.0.0.1:3000}:3000"]
     networks: [front]
-    depends_on:
-      api:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
-      interval: 15s
-      timeout: 5s
-      retries: 4
 
   # The hosted pay page, for strangers: in a process of its own, without the session secret.
   #   docker compose --profile pay up -d
   pay:
     <<: *dashboard
+    pull_policy: never
     profiles: [pay]
     environment:
       DASHBOARD_PAGES: pay
@@ -225,7 +235,7 @@ services:
 
   # docker compose run --rm cli <command>
   cli:
-    <<: *app
+    <<: *service
     profiles: [tools]
     restart: "no"
     environment:

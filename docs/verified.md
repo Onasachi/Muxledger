@@ -157,6 +157,7 @@ and both sides are compared as of the same ledger. There is no in-flight term at
 | `balance` is a cache                              | Still, but only triggers can change it                                                         | A cache that the application updates drifts sooner or later.                                                              |
 | not in the plan                                   | a hash per entry, and a head per account                                                       | Append-only by trigger does not stop whoever can switch triggers off.                                                     |
 | Append-only by convention                         | By trigger                                                                                     | `UPDATE`, `DELETE` and `TRUNCATE` on entries fail.                                                                        |
+| One user for everything                           | A role per service                                                                             | Whoever takes over the service that reads the chain must not be able to write the proof that payouts wait for.            |
 | `ledger_entries`                                  | plus `ledger_seq`, `balance_after`                                                             | Needed to evaluate the books at a ledger.                                                                                 |
 | `withdrawals.tx_hash`                             | plus `withdrawal_attempts`                                                                     | See above.                                                                                                                |
 | not in the plan                                   | `api_keys`, `idempotency_keys`, `reconciliations`, `transfers`, `audit_log`, `unlisted_tokens` | Required by sections 6, 7 and 9, but had no table.                                                                        |
@@ -169,8 +170,13 @@ are stored, because anyone can mint a worthless token and send it ten million ti
 
 ### Contracts
 
-- The admin rule (rule 0) cannot be removed or given an expiry. OpenZeppelin allows both and
-  documents that they lock the account, here with every customer's money in it.
+- The admin rule (rule 0) cannot be removed, given an expiry, or have its policy removed or replaced,
+  and as many of its admins as its threshold asks for can act after every change. OpenZeppelin allows
+  all of it and documents that some of it locks the account, here with every customer's money in it.
+  An earlier version forbade only the first two; a review locked it in three other ways, one of them by
+  two admin operations that were each fine.
+- Every other rule is about one Stellar asset and has a policy, always.
+- Any one guardian can freeze the account. Not in the plan, where stopping a thief takes m admins.
 - The operator key cannot also be an admin key.
 - The constructor installs the rules, so the account never exists unconfigured.
 
