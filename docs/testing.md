@@ -10,7 +10,7 @@ pnpm test:all
 | Command                 | Needs             | What                                                                      |
 | ----------------------- | ----------------- | ------------------------------------------------------------------------- |
 | `pnpm test`             | nothing           | Unit tests                                                                |
-| `pnpm test:db`          | Postgres          | Ledger, API, and the model test                                           |
+| `pnpm test:db`          | Postgres          | Ledger, API, lies, failovers, and the model test                          |
 | `pnpm test:integration` | everything        | Real contracts and transactions on a local network                        |
 | `pnpm test:contracts`   | Rust              | Contract tests                                                            |
 | `pnpm soak`             | Postgres, Stellar | 10,000 deposits, 1,000 customers, 100 payouts, with a check of everything |
@@ -27,21 +27,36 @@ the middle of a batch, repeated delivery, operators giving up) and checks after 
 agree and that nothing was paid twice. Destinations and amounts are few, so that payouts look like each
 other. A second property has an RPC that loses payouts, and sometimes a deposit of the same amount, so
 that the balances agree: nothing may be paid twice or refunded after it was paid, and reading the
-lost ledgers again must repair everything. A third has an RPC that invents deposits: nothing may be paid
-out of them. The test fails if its random histories did not contain enough of what it is about.
-`MODEL_RUNS=2000 pnpm test:db` for a long one.
+lost ledgers again must repair everything. Others have an RPC that invents deposits, or gives them to
+somebody else: nothing may be paid out of them, and it must be noticed, also if the total is right. The
+test fails if its random histories did not contain enough of what it is about. `MODEL_RUNS=2000 pnpm
+test:db` for a long one.
 
-**Roles.** The database tests and everything above them run as the role that services have
-(`muxledger_app`). What that role may not do is tested table by table.
+**Lies** (`liars.test.ts`). The real ingestor, reconciler and payout worker, against two RPCs that
+disagree: one invents events (at the tip, in the past, in the future, in a ledger that it never finishes),
+gives deposits to somebody else, makes up two that cancel out, or leaves some out. Nothing may be signed on
+the strength of that, and somebody has to be told. Then the database roles of the services, in the hands of
+whoever took one over, trying what they should not.
 
-**Upgrade** (`upgrade.test.ts`): a database from before, with money and payouts in every state, through
-all migrations.
+**Failovers** (`failover.test.ts`). A database that has forgotten a signature: a payout that was made, or
+still can be, must not be refunded.
+
+**Corrections** (`corrections.test.ts`): what operators undo, and what that leaves behind.
+
+**Verify** (`verify.test.ts`): with the triggers out of the way, `verify` has to find what they would have
+refused, and whatever was changed about an entry.
+
+**Roles.** The database tests run as the role of the command line, the API tests as the API's, and the
+integration tests run each service as its own. What a role may not do is tested table by table.
+
+**Upgrade** (`upgrade.test.ts`): a database from before, with money and payouts in every state, and one with
+entries from before they had an order, through all migrations.
 
 **Chaos** (`test/integration/system.test.ts`), each on a real network, and each followed by a
 reconciliation: front-running, authorizations that ride along without being used, lost answers, a
 worker that dies after signing, payouts that never land, or land while believed dead, an RPC that is
-down, repeats itself, loses events or invents them, an outage longer than the event window, killing the
-ingestor repeatedly, webhooks down, clawback, a stolen operator key.
+down, repeats itself, loses events, invents them or gives them to somebody else, an outage longer than the
+event window, killing the ingestor repeatedly, webhooks down, clawback, a stolen operator key.
 
 **The chain** (`stellar.test.ts`): every claim about Protocol 30 that the code relies on, among them
 that a nonce is spent once, however often it is signed, and that a ledger which somebody has made

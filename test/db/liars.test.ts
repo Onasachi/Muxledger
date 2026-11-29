@@ -9,13 +9,17 @@ import {
   type Customer,
   checkInvariants,
   comparedThrough,
+  compareEvents,
   customerBalances,
   type Database,
+  type EventDifference,
   getTenant,
   isBacked,
   latestReconciliations,
   ledgerTotalAt,
   listSuspense,
+  type Movement,
+  movements,
   type PoolEvent,
   resumeWithdrawals,
   rewindCursor,
@@ -342,6 +346,65 @@ describe('an RPC that serves events', () => {
     expect(await balanceOf(b, victim)).toBe(1_010n);
     expect(await verdict(s)).toMatchObject({ status: 'mismatch', difference: -5n });
     await expectStopped(s, [{ what: 'not_on_chain' }]);
+  });
+});
+
+describe('a comparison of events', () => {
+  /** One event that was booked, and how the reconciler sees it. */
+  const booked = async () => {
+    const s = await scene();
+    const event = s.b.event({ amount: 5n, toMuxedId: s.victim.muxedId });
+    happens(s, event);
+    await s.ingest.pollOnce();
+    const from = await comparedThrough(db, s.b.asset);
+    const [seen] = movements(s.b.tenant.account, event);
+    const compare = (list: Movement[], options: { from?: number; through?: number } = {}) =>
+      compareEvents(db, s.b.asset, {
+        from: options.from ?? from,
+        through: options.through ?? s.b.ledger,
+        movements: list,
+      });
+    return { s, from, seen: seen!, compare };
+  };
+
+  it.each<[keyof Movement, unknown]>([
+    ['ledger', 1],
+    ['txHash', 'ab'.repeat(32)],
+    ['direction', 'out'],
+    ['type', 'mint'],
+    ['from', accountAddress()],
+    ['from', null],
+    ['to', accountAddress()],
+    ['amount', 6n],
+    ['muxedId', 7n],
+    ['muxedId', null],
+  ])('notices another %s (%s)', async (field, value) => {
+    const { s, from, seen, compare } = await booked();
+    const result = await compare([{ ...seen, [field]: value }]);
+    expect((result as EventDifference[]).map((d) => d.what).sort()).toEqual([
+      'not_in_books',
+      'not_on_chain',
+    ]);
+    expect(await comparedThrough(db, s.b.asset)).toBe(from);
+    expect(await compare([seen])).toEqual([]);
+    expect(await comparedThrough(db, s.b.asset)).toBe(s.b.ledger);
+  });
+
+  it('does not care how events are numbered, but how many there are', async () => {
+    const { seen, compare } = await booked();
+    expect(await compare([seen, seen])).toMatchObject([{ what: 'not_in_books' }]);
+    expect(await compare([])).toMatchObject([{ what: 'not_on_chain' }]);
+    expect(await compare([{ ...seen, eventId: 'x' }])).toEqual([]);
+  });
+
+  it('is nothing if another one was faster, or ingestion has not got that far', async () => {
+    const { s, from, seen, compare } = await booked();
+    expect(await compare([seen], { through: s.b.ledger + 1 })).toBe('behind');
+    expect(await compare([seen], { from: from - 1 })).toBe('moved');
+    expect(await comparedThrough(db, s.b.asset)).toBe(from);
+    expect(await compare([seen])).toEqual([]);
+    expect(await compare([seen])).toBe('moved');
+    expect(await comparedThrough(db, s.b.asset)).toBe(s.b.ledger);
   });
 });
 
