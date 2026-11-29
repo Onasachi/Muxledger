@@ -3,6 +3,7 @@
 import { useActionState } from 'react';
 import { useFormStatus } from 'react-dom';
 import type { ActionState } from '@/lib/api';
+import { TenantField } from './tenant';
 
 /**
  * A form that shows the outcome of its action. Carries one idempotency key per rendering,
@@ -35,6 +36,7 @@ export function ActionForm({
       }}
     >
       <input type="hidden" name="idempotency_key" value={idempotencyKey} />
+      <TenantField />
       {children}
       <Submit label={submit} variant={variant} />
       <p aria-live="polite" className="text-sm empty:hidden">

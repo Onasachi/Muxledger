@@ -55,9 +55,16 @@ export interface AssignState extends ActionState {
 export class ActionError extends Error {}
 
 /** Turns a mutation into something a form can show. */
-export async function attempt(run: (mux: MuxLedger) => Promise<string>): Promise<ActionState> {
+export async function attempt(
+  form: FormData,
+  run: (mux: MuxLedger) => Promise<string>,
+): Promise<ActionState> {
   const mux = await api();
   try {
+    const { tenant } = await status();
+    if (form.get('tenant') !== tenant.tenant_id) {
+      return { error: `You are signed in to ${tenant.name} now. Reload this page first.` };
+    }
     return { ok: await run(mux) };
   } catch (error) {
     if (error instanceof MuxLedgerError) {

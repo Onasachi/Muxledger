@@ -9,14 +9,33 @@ export function formatAmount(units: string, decimals: number): string {
   return `${negative ? '−' : ''}${grouped}${shown}`;
 }
 
-/** Parses what a person typed into smallest units. Null if it is not a valid amount. */
+const I128_MAX = 2n ** 127n - 1n;
+
+/**
+ * Parses what a person typed into smallest units. Null if it is not a valid amount, or not
+ * certain which: "1,500" is one and a half to some and fifteen hundred to others.
+ */
 export function parseUnits(text: string, decimals: number): string | null {
-  const match = /^(\d+)(?:\.(\d+))?$/.exec(text.trim().replace(/,/g, ''));
-  if (!match) return null;
-  const [, whole, fraction = ''] = match;
+  const typed = text.trim();
+  // Longer ones cannot be valid, and take long to find that out about.
+  if (typed.length > 60) return null;
+  const number = plainNumber(typed);
+  if (number === null) return null;
+  const [whole = '', fraction = ''] = number.split('.');
   if (fraction.length > decimals) return null;
-  const units = BigInt(whole! + fraction.padEnd(decimals, '0'));
-  return units > 0n ? units.toString() : null;
+  const units = BigInt(whole + fraction.padEnd(decimals, '0'));
+  return units > 0n && units <= I128_MAX ? units.toString() : null;
+}
+
+function plainNumber(typed: string): string | null {
+  if (/^\d+(\.\d+)?$/.test(typed)) return typed;
+  // Separators of thousands, if there is no doubt that they are: 1,250.50 or 1,250,000
+  if (/^\d{1,3}(,\d{3})+\.\d+$/.test(typed) || /^\d{1,3}(,\d{3}){2,}$/.test(typed)) {
+    return typed.replaceAll(',', '');
+  }
+  // A decimal comma, if it cannot be anything else: 1,5 or 1,50
+  if (/^\d+,\d{1,2}$/.test(typed)) return typed.replace(',', '.');
+  return null;
 }
 
 export function shorten(text: string, head = 6, tail = 6): string {

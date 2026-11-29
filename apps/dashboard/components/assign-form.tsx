@@ -2,6 +2,7 @@
 
 import { useActionState, useState } from 'react';
 import type { AssignState } from '@/lib/api';
+import { TenantField } from './tenant';
 
 /**
  * Credits a deposit to a customer, in two steps: whoever is found is shown first, and
@@ -24,6 +25,7 @@ export function AssignForm({
     <form action={run} className="flex max-w-md flex-wrap items-center gap-2">
       <input type="hidden" name="idempotency_key" value={idempotencyKey} />
       <input type="hidden" name="suspense_id" value={suspenseId} />
+      <TenantField />
       <input
         name="customer"
         className="input min-w-40"

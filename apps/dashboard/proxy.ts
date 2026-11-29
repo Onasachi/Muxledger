@@ -1,7 +1,26 @@
 import { type NextRequest, NextResponse } from 'next/server';
 
+/**
+ * Which pages this process serves. The pay page is for strangers and the rest is not, so
+ * they should not share a process: run it twice, with `pay` and with `admin`.
+ */
+function serves(path: string): boolean {
+  if (path === '/healthz') return true;
+  const isPay = path === '/pay' || path.startsWith('/pay/');
+  switch (process.env['DASHBOARD_PAGES'] || 'all') {
+    case 'all':
+      return true;
+    case 'pay':
+      return isPay;
+    default:
+      return !isPay;
+  }
+}
+
 /** Strict Content-Security-Policy with a fresh nonce per request. */
 export function proxy(request: NextRequest) {
+  if (!serves(request.nextUrl.pathname)) return new NextResponse('Not found', { status: 404 });
+
   const nonce = Buffer.from(crypto.randomUUID()).toString('base64');
   const isDev = process.env.NODE_ENV === 'development';
   const policy = [

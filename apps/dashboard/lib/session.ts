@@ -6,8 +6,12 @@ import { cookies } from 'next/headers';
  * The API key lives in an encrypted, HttpOnly cookie. It is never sent to the browser in
  * a form that scripts could read.
  */
-const COOKIE = 'mxl_session';
 const HOURS = 8;
+
+/** Only for running without TLS on a local machine. */
+const insecure = () => process.env['DASHBOARD_INSECURE_COOKIE'] === 'true';
+/** With this prefix, browsers refuse a cookie that another host of the domain has set. */
+const cookieName = () => (insecure() ? 'mxl_session' : '__Host-mxl_session');
 
 function key(): Buffer {
   const secret = process.env['DASHBOARD_SECRET'];
@@ -37,23 +41,22 @@ function open(sealed: string): string | null {
 
 export async function startSession(apiKey: string): Promise<void> {
   const expires = Date.now() + HOURS * 3_600_000;
-  (await cookies()).set(COOKIE, seal(JSON.stringify({ apiKey, expires })), {
+  (await cookies()).set(cookieName(), seal(JSON.stringify({ apiKey, expires })), {
     httpOnly: true,
     sameSite: 'strict',
-    // Only for running without TLS on a local machine.
-    secure: process.env['DASHBOARD_INSECURE_COOKIE'] !== 'true',
+    secure: !insecure(),
     path: '/',
     maxAge: HOURS * 3_600,
   });
 }
 
 export async function endSession(): Promise<void> {
-  (await cookies()).delete(COOKIE);
+  (await cookies()).delete({ name: cookieName(), path: '/', secure: !insecure() });
 }
 
 /** The signed-in API key, if any. Expiry is enforced here, not by the browser. */
 export async function sessionKey(): Promise<string | null> {
-  const cookie = (await cookies()).get(COOKIE)?.value;
+  const cookie = (await cookies()).get(cookieName())?.value;
   const text = cookie && open(cookie);
   if (!text) return null;
   const { apiKey, expires } = JSON.parse(text) as { apiKey: string; expires: number };

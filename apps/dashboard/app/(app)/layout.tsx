@@ -1,5 +1,6 @@
 import { signOut } from '@/app/login/actions';
 import { Nav } from '@/components/nav';
+import { TenantProvider } from '@/components/tenant';
 import { Banner, Mono } from '@/components/ui';
 import { status } from '@/lib/api';
 import { networkName } from '@/lib/format';
@@ -53,7 +54,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             </Banner>
           )}
         </div>
-        {children}
+        <TenantProvider id={tenant.tenant_id}>{children}</TenantProvider>
       </main>
     </div>
   );

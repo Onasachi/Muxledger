@@ -15,7 +15,7 @@ const once = (form: FormData) => ({
 
 export async function createCustomer(_: ActionState, form: FormData): Promise<ActionState> {
   let id = '';
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     const customer = await mux.customers.create(
       { external_ref: text(form, 'external_ref') },
       once(form),
@@ -30,7 +30,7 @@ export async function createCustomer(_: ActionState, form: FormData): Promise<Ac
 export async function setCustomerStatus(_: ActionState, form: FormData): Promise<ActionState> {
   const id = text(form, 'customer_id');
   const status = text(form, 'status') === 'disabled' ? 'disabled' : 'active';
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     await mux.customers.update(id, { status }, once(form));
     return status === 'disabled' ? 'Disabled' : 'Enabled';
   });
@@ -47,7 +47,7 @@ export async function assignSuspense(_: AssignState, form: FormData): Promise<As
   const confirmed = text(form, 'customer_id');
   if (!who) return { error: 'Enter a reference, deposit address or ID.' };
   if (confirmed) {
-    const result = await attempt(async (mux) => {
+    const result = await attempt(form, async (mux) => {
       const item = await mux.suspense.assign(
         text(form, 'suspense_id'),
         { customer_id: confirmed },
@@ -60,7 +60,7 @@ export async function assignSuspense(_: AssignState, form: FormData): Promise<As
   }
 
   let match: Customer | undefined;
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     const { data } = await mux.customers.list({ match: who, limit: 2 });
     if (data.length > 1) {
       throw new ActionError(
@@ -82,7 +82,7 @@ export async function assignSuspense(_: AssignState, form: FormData): Promise<As
 }
 
 export async function pauseWithdrawals(_: ActionState, form: FormData): Promise<ActionState> {
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     await mux.withdrawals.pause(
       { reason: text(form, 'reason') || 'paused from the dashboard' },
       once(form),
@@ -94,7 +94,7 @@ export async function pauseWithdrawals(_: ActionState, form: FormData): Promise<
 }
 
 export async function resumeWithdrawals(_: ActionState, form: FormData): Promise<ActionState> {
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     await mux.withdrawals.resume(once(form));
     return 'Payouts are running again';
   });
@@ -103,14 +103,14 @@ export async function resumeWithdrawals(_: ActionState, form: FormData): Promise
 }
 
 export async function reconcileNow(_: ActionState, form: FormData): Promise<ActionState> {
-  return attempt(async (mux) => {
+  return attempt(form, async (mux) => {
     await mux.reconciliation.run(once(form));
     return 'Requested; the result appears here in a few seconds';
   });
 }
 
 export async function redeliver(_: ActionState, form: FormData): Promise<ActionState> {
-  const result = await attempt(async (mux) => {
+  const result = await attempt(form, async (mux) => {
     await mux.webhooks.redeliver(text(form, 'event_id'), once(form));
     return 'Queued';
   });

@@ -2,17 +2,38 @@
 
 import { isConnected, requestAccess, signTransaction } from '@stellar/freighter-api';
 import { useState, useTransition } from 'react';
+import { formatAmount, parseUnits, shorten } from '@/lib/format';
 import type { PayInfo } from '@/lib/pay';
 import { prepare, submit } from './actions';
 
+type Asset = PayInfo['assets'][number];
+
+/** The assets that a link asks for: by contract, CODE:ISSUER or code. All, if it does not ask. */
+function wanted(assets: Asset[], ref: string): Asset[] {
+  if (!ref) return assets;
+  return assets.filter(
+    (a) => a.asset_contract === ref || a.asset === ref || `${a.asset}:${a.issuer}` === ref,
+  );
+}
+
 export function PayForm({ info, asset, amount }: { info: PayInfo; asset: string; amount: string }) {
-  const preset = info.assets.find((a) => a.asset === asset) ?? info.assets[0];
-  const [contract, setContract] = useState(preset?.asset_contract ?? '');
+  const asked = wanted(info.assets, asset);
+  // Only if there is no doubt. Paying with something else than was asked for helps nobody.
+  const [contract, setContract] = useState(asked.length === 1 ? asked[0]!.asset_contract : '');
   const [value, setValue] = useState(amount);
   const [step, setStep] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(
+    asked.length === 0 && asset ? `You were asked for ${asset}, which is not accepted here.` : '',
+  );
   const [done, setDone] = useState<{ hash: string; ledger: number } | null>(null);
   const [pending, start] = useTransition();
+  const chosen = info.assets.find((a) => a.asset_contract === contract);
+  const units = chosen && parseUnits(value, chosen.decimals);
+  /** Codes can be shared. Issuers cannot. */
+  const nameOf = (a: Asset) =>
+    info.assets.filter((b) => b.asset === a.asset).length > 1
+      ? `${a.asset} (${a.issuer ? shorten(a.issuer, 4, 4) : 'native'})`
+      : a.asset;
 
   async function pay(): Promise<string | null> {
     setStep('Connecting to your wallet…');
@@ -40,7 +61,13 @@ export function PayForm({ info, asset, amount }: { info: PayInfo; asset: string;
     if (signed.error) return 'The wallet did not sign. Nothing was sent.';
 
     setStep('Sending…');
-    const sent = await submit({ address: info.address_w, signed: signed.signedTxXdr });
+    const sent = await submit({ address: info.address_w, signed: signed.signedTxXdr }).catch(
+      // We lost touch after the wallet signed, so it may have been sent.
+      () => ({
+        ok: false as const,
+        error: 'The outcome is not known. Look at your account before paying again.',
+      }),
+    );
     if (!sent.ok) return sent.error;
     setDone({ hash: sent.hash, ledger: sent.ledger });
     return null;
@@ -66,9 +93,7 @@ export function PayForm({ info, asset, amount }: { info: PayInfo; asset: string;
         event.preventDefault();
         setError('');
         start(async () => {
-          const problem = await pay().catch(
-            () => 'Something went wrong. Check your wallet before trying again.',
-          );
+          const problem = await pay().catch(() => 'Something went wrong. Nothing was sent.');
           setStep('');
           if (problem) setError(problem);
         });
@@ -83,7 +108,7 @@ export function PayForm({ info, asset, amount }: { info: PayInfo; asset: string;
             inputMode="decimal"
             autoComplete="off"
             required
-            pattern="[0-9,]*\.?[0-9]*"
+            maxLength={60}
             placeholder="0.00"
             value={value}
             onChange={(e) => setValue(e.target.value)}
@@ -94,17 +119,23 @@ export function PayForm({ info, asset, amount }: { info: PayInfo; asset: string;
           <select
             id="asset"
             className="input text-lg"
+            required
             value={contract}
             onChange={(e) => setContract(e.target.value)}
           >
+            {!chosen && <option value="">Choose</option>}
             {info.assets.map((a) => (
               <option key={a.asset_contract} value={a.asset_contract}>
-                {a.asset}
+                {nameOf(a)}
               </option>
             ))}
           </select>
         </label>
       </div>
+      <p aria-live="polite" className="text-sm text-soft empty:hidden">
+        {chosen && units && `${formatAmount(units, chosen.decimals)} ${nameOf(chosen)}`}
+        {chosen && value.trim() && !units && 'Enter an amount like 1250.50'}
+      </p>
       <button type="submit" className="button py-3" disabled={pending}>
         {pending ? step || 'Working…' : 'Pay with wallet'}
       </button>

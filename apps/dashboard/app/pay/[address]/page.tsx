@@ -24,7 +24,11 @@ export default async function Pay({
       <p className="text-sm text-soft">{networkName(info.network_passphrase)}</p>
       <h1 className="mt-1 text-2xl font-semibold tracking-tight">Pay {info.name}</h1>
       <div className="mt-6 rounded-md border border-line bg-sheet p-5">
-        <PayForm info={info} asset={asset ?? ''} amount={amount ?? ''} />
+        <PayForm
+          info={info}
+          asset={String(asset ?? '').slice(0, 100)}
+          amount={String(amount ?? '').slice(0, 60)}
+        />
       </div>
       <section className="mt-8">
         <h2 className="text-sm font-semibold text-soft">Or send from your wallet</h2>
