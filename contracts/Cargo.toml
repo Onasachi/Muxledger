@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["pooled-account", "payout-policy", "threshold-policy", "ed25519-verifier"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+# stellar-accounts 0.8.0 is built against soroban-sdk 28. Pinning both with `=`
+# keeps the wasm reproducible: what gets audited is what gets built. Do not bump
+# one without the other (see docs/verified.md).
+soroban-sdk = "=28.0.0"
+stellar-accounts = "=0.8.0"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+# For testing with logs enabled.
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true

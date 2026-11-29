@@ -1,0 +1,18 @@
+[package]
+name = "muxledger-ed25519-verifier"
+description = "Stateless ed25519 verifier for MuxLedger smart account signers."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+stellar-accounts = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+ed25519-dalek = "2.1.1"
