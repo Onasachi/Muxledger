@@ -515,7 +515,20 @@ describe('the reconciler', () => {
     await expectStopped(s, [{ what: 'not_on_chain', event_id: invented.id }]);
     // Afterwards it is too late.
     const late = b.event({ amount: 1n, toMuxedId: thief.muxedId, ledger: 1_001 });
-    await expect(as('ingestor').tx((tx) => bookEvent(tx, b.tenant, b.asset, late))).rejects.toThrow(
+    const book = (event: PoolEvent) =>
+      as('ingestor').tx((tx) => bookEvent(tx, b.tenant, b.asset, event));
+    await expect(book(late)).rejects.toThrow('was compared with the chain');
+    // Also for something else under the name of one that was undone.
+    await db.tx((tx) =>
+      voidEvent(tx, b.tenant.id, {
+        eventId: invented.id,
+        direction: 'in',
+        reason: 'it never happened',
+        actor: 'cli:ops',
+      }),
+    );
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    await expect(book({ ...invented, amount: 900n })).rejects.toThrow(
       'was compared with the chain',
     );
   });
@@ -1048,10 +1061,10 @@ describe('whoever took over the API', () => {
     const event = rows[0]!.id;
     const { suspense, customer } = await accountsOf(b, victim);
     const theirs = (await accountsOf(b, thief)).customer;
-    const assign = (legs: Entry[], times = 1, set = 'resolved_at = now()') =>
+    const assign = (legs: Entry[], times = 1, set = ', resolved_at = now()') =>
       attempt('api', async (tx) => {
         await tx.query(
-          `UPDATE chain_events SET status = 'credited', customer_id = $2, ${set} WHERE id = $1`,
+          `UPDATE chain_events SET status = 'credited', customer_id = $2 ${set} WHERE id = $1`,
           [event, victim.id],
         );
         for (let i = 0; i < times; i++) {
@@ -1067,7 +1080,7 @@ describe('whoever took over the API', () => {
     await expect(assign([legs[0]!, { account: theirs, amount: 5n }])).rejects.toThrow(
       'nothing happened that',
     );
-    await expect(assign(legs, 1, 'detail = detail')).rejects.toThrow(/stays so|permission denied/);
+    await expect(assign(legs, 1, '')).rejects.toThrow('stays so');
     // Not before it was assigned.
     await expect(
       attempt('api', (tx) =>
