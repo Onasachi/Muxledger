@@ -1502,6 +1502,28 @@ describe('withdrawals', () => {
     expect((await b.reload(w)).status).toBe('pending');
   });
 
+  it.each([
+    ['another amount', { amount: 41n }],
+    ['another place', { to: accountAddress() }],
+    ['nobody: it was clawed back', { type: 'clawback', to: null, spentNonces: [] }],
+    ['the same place, but before there was a signature', { ledger: 1_001 }],
+  ] as const)('are not held up by an outflow to %s', async (_, what) => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 200n);
+    b.ledger += 10;
+    await b.ingest([], b.ledger);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    await b.ingest([b.payoutEvent(w, 12345n, what as Partial<PoolEvent>)]);
+    expect(await fittingOutflow(db, w, attempt)).toBeNull();
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([], b.ledger);
+    await b.reconcile();
+    const close = db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
+    expect(await close).toBe(true);
+  });
+
   it('are not requested again if the chain has seen them already', async () => {
     const b = await Books.create(db);
     const c = await b.customer();

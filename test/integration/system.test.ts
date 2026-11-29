@@ -54,7 +54,7 @@ beforeEach(() => {
   system.rpc.loseSendResponses = 0;
   system.rpc.oldestLedger = 0;
   system.rpc.repeatPages = 0;
-  system.rpc.loseTransfersFrom = null;
+  system.rpc.loseTransfersFrom = [];
   system.rpc.failTransferSimulations = 0;
   system.rpc.inventDeposits = null;
 });
@@ -652,7 +652,7 @@ describe('attacks and crashes', () => {
         },
       }),
       async (worker) => {
-        system.rpc.loseTransfersFrom = acme.pool.address;
+        system.rpc.loseTransfersFrom = [acme.pool.address];
         const w = await withdraw(c, 60n, recipient.publicKey());
         await eventually(async () => {
           await worker.processOnce();
@@ -674,11 +674,66 @@ describe('attacks and crashes', () => {
         expect(alert.data.asset).toBe('USDX');
 
         // The RPC is fixed, or replaced. Reading the ledgers again settles it.
-        system.rpc.loseTransfersFrom = null;
+        system.rpc.loseTransfersFrom = [];
         await system.db.tx((tx) => rewindCursor(tx, acme.tenant.id, before));
         const done = await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
         expect(done.status).toBe('confirmed');
         expect(await balance(c)).toMatchObject({ balance: '40', held: '0' });
+        await reconciled(acme);
+        await acme.mux.withdrawals.resume();
+      },
+      { authTtlLedgers: 6 },
+    );
+  });
+
+  it('a lost payout that is hidden behind a lost deposit is not sent again: the chain is asked', async () => {
+    const c = await funded(100n);
+    const recipient = await system.chain.holder(usd, 0n);
+    const accomplice = await system.chain.holder(usd, 1_000n);
+    const before = (await getCursor(system.db, acme.tenant.id, 'main')).ledgerSeq;
+    const signatures = new Set<string>();
+    await withSubmitter(
+      (real) => ({
+        name: 'real, and recorded',
+        concurrency: 1,
+        submit(func, auth: xdr.SorobanAuthorizationEntry, hooks) {
+          signatures.add(auth.toXdr('base64'));
+          return real.submit(func, auth, hooks);
+        },
+      }),
+      async (worker) => {
+        system.rpc.loseTransfersFrom = [acme.pool.address, accomplice.publicKey()];
+        const w = await withdraw(c, 60n, recipient.publicKey());
+        await eventually(async () => {
+          await worker.processOnce();
+          return (await tokenBalance(recipient.publicKey())) === 60n;
+        }, 'the payout');
+        // The same amount comes back, unseen. Whoever looks at balances sees nothing wrong.
+        await deposit(c.address_w, 60n, accomplice);
+
+        const alert = await eventually(async () => {
+          await system.db.query('UPDATE withdrawals SET next_attempt_at = now()');
+          await worker.processOnce();
+          return acme.receiver.events.find(
+            (e) => e.type === 'outflow.unexpected' && e.data.kind === 'unreported',
+          );
+        }, 'the chain to be asked');
+        expect(alert.data).toMatchObject({ withdrawal_id: w.withdrawal_id, amount: '60' });
+        expect((await acme.mux.status()).withdrawals.paused).toBe(true);
+        for (let i = 0; i < 5; i++) {
+          await system.db.query('UPDATE withdrawals SET next_attempt_at = now()');
+          await worker.processOnce();
+        }
+        expect(signatures.size).toBe(1);
+        expect(await tokenBalance(recipient.publicKey())).toBe(60n);
+        expect((await acme.mux.withdrawals.get(w.withdrawal_id)).status).toBe('submitted');
+        expect(await balance(c)).toMatchObject({ balance: '100', held: '60' });
+
+        system.rpc.loseTransfersFrom = [];
+        await system.db.tx((tx) => rewindCursor(tx, acme.tenant.id, before));
+        const done = await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
+        expect(done.status).toBe('confirmed');
+        await balanceIs(c, 100n);
         await reconciled(acme);
         await acme.mux.withdrawals.resume();
       },

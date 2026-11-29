@@ -38,8 +38,8 @@ export class ChaosRpc {
   inventDeposits: { to: string; count: number } | null = null;
   /** Answer the next N simulations of a transfer with an error of the host. */
   failTransferSimulations = 0;
-  /** Silently leave transfers out of this contract out of getEvents. */
-  loseTransfersFrom: string | null = null;
+  /** Silently leave transfers from these addresses out of getEvents. */
+  loseTransfersFrom: string[] = [];
   readonly calls = new Map<string, number>();
   #lastPage: string | undefined;
 
@@ -115,11 +115,11 @@ export class ChaosRpc {
         }
         text = JSON.stringify(answer);
       }
-      if (call.method === 'getEvents' && this.loseTransfersFrom) {
-        const from = new Address(this.loseTransfersFrom).toScVal().toXdr('base64');
+      if (call.method === 'getEvents' && this.loseTransfersFrom.length > 0) {
+        const from = this.loseTransfersFrom.map((a) => new Address(a).toScVal().toXdr('base64'));
         const answer = JSON.parse(text) as { result?: { events: { topic: string[] }[] } };
         if (answer.result) {
-          answer.result.events = answer.result.events.filter((e) => e.topic[1] !== from);
+          answer.result.events = answer.result.events.filter((e) => !from.includes(e.topic[1]!));
         }
         text = JSON.stringify(answer);
       }
