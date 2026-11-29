@@ -1,0 +1,251 @@
+import {
+  createApiKey,
+  createAsset,
+  createTenant,
+  listApiKeys,
+  listAssets,
+  listTenants,
+  pauseWithdrawals,
+  pinNetwork,
+  resolveAsset,
+  resumeWithdrawals,
+  revokeApiKey,
+  SCOPES,
+  type Scope,
+  SecretBox,
+  setAssetEnabled,
+  setWebhook,
+  updateTenant,
+} from '@muxledger/core';
+import {
+  assetContractId,
+  formatAsset,
+  parseAsset,
+  RpcClient,
+  readContractInstance,
+  readTokenBalance,
+  SAC_DECIMALS,
+} from '@muxledger/stellar';
+import { checkWebhookUrl } from '@muxledger/webhooks';
+import { parse, UsageError } from '../args.js';
+import { headers, read, required } from '../config.js';
+import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
+
+export function chain() {
+  return {
+    rpc: new RpcClient({
+      url: required(process.env, 'STELLAR_RPC_URL'),
+      headers: headers(process.env, 'STELLAR_RPC_HEADERS'),
+    }),
+    networkPassphrase: required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
+  };
+}
+
+export const tenantCreate: Command = async (argv) => {
+  const { options } = parse(
+    argv,
+    { name: {}, account: {}, 'operator-key': { optional: true } },
+    [],
+  );
+  const { rpc, networkPassphrase } = chain();
+  const network = await rpc.getNetwork();
+  if (network.passphrase !== networkPassphrase) {
+    throw new UsageError(`RPC is on "${network.passphrase}", not "${networkPassphrase}"`);
+  }
+  if (network.protocolVersion < 30) {
+    throw new UsageError(
+      `W... addresses need Protocol 30; this network is on ${network.protocolVersion}`,
+    );
+  }
+  const instance = await readContractInstance(rpc, options.account);
+  if (!instance.exists) throw new UsageError(`${options.account} does not exist on this network`);
+
+  const startLedger = await rpc.getLatestLedger();
+  await withDatabase(async (db) => {
+    await pinNetwork(db, networkPassphrase);
+    const tenant = await db.tx((tx) =>
+      createTenant(tx, {
+        name: options.name,
+        account: options.account,
+        startLedger,
+        ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
+      }),
+    );
+    print({ tenant_id: tenant.id, name: tenant.name, account: tenant.account });
+  });
+};
+
+export const tenantList: Command = async (argv) => {
+  parse(argv, {}, []);
+  await withDatabase(async (db) =>
+    print(
+      (await listTenants(db)).map((t) => ({
+        tenant_id: t.id,
+        name: t.name,
+        account: t.account,
+        operator_key: t.operatorKeyRef,
+        webhook_url: t.webhookUrl,
+        withdrawals_paused: t.withdrawalsPausedReason,
+      })),
+    ),
+  );
+};
+
+export const tenantUpdate: Command = async (argv) => {
+  const { options, args } = parse(
+    argv,
+    {
+      name: { optional: true },
+      'operator-key': { optional: true },
+      'pause-on-alert': { optional: true },
+    },
+    ['tenant'],
+  );
+  const pause = options['pause-on-alert'];
+  if (pause !== undefined && pause !== 'on' && pause !== 'off') {
+    throw new UsageError('--pause-on-alert must be on or off');
+  }
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    await updateTenant(db, tenant.id, {
+      ...(options.name && { name: options.name }),
+      ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
+      ...(pause && { pauseOnAlert: pause === 'on' }),
+    });
+    print('updated');
+  });
+};
+
+export const assetAdd: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant', 'asset']);
+  const { rpc, networkPassphrase } = chain();
+  const identity = parseAsset(args.asset);
+  // Derived, not asked for: nothing but this asset's SAC can live at this address.
+  const contract = assetContractId(identity, networkPassphrase);
+  const instance = await readContractInstance(rpc, contract);
+  if (!instance.isStellarAsset) {
+    throw new UsageError(
+      `the Stellar Asset Contract of ${formatAsset(identity)} (${contract}) is not deployed`,
+    );
+  }
+  await withDatabase(async (db) => {
+    await pinNetwork(db, networkPassphrase);
+    const tenant = await findTenant(db, args.tenant);
+    const balance = await readTokenBalance(rpc, contract, tenant.account, networkPassphrase);
+    const asset = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: tenant.id,
+        contract,
+        code: identity.code,
+        issuer: identity.issuer,
+        decimals: SAC_DECIMALS,
+        openingBalance: balance.amount,
+        openingLedger: balance.ledger,
+      }),
+    );
+    print({
+      asset_id: asset.id,
+      asset: formatAsset(identity),
+      contract,
+      opening_balance: balance.amount,
+      opening_ledger: balance.ledger,
+    });
+  });
+};
+
+export const assetList: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant']);
+  await withDatabase(async (db) =>
+    print(await listAssets(db, (await findTenant(db, args.tenant)).id)),
+  );
+};
+
+const setEnabled =
+  (enabled: boolean): Command =>
+  async (argv) => {
+    const { args } = parse(argv, {}, ['tenant', 'asset']);
+    await withDatabase(async (db) => {
+      const tenant = await findTenant(db, args.tenant);
+      const asset = await resolveAsset(db, tenant.id, args.asset);
+      await setAssetEnabled(db, tenant.id, asset.id, enabled);
+      print(enabled ? 'enabled' : 'disabled');
+    });
+  };
+export const assetEnable = setEnabled(true);
+export const assetDisable = setEnabled(false);
+
+export const keyCreate: Command = async (argv) => {
+  const { options, args } = parse(argv, { name: {}, scopes: { default: 'read' } }, ['tenant']);
+  const scopes = options.scopes.split(',').map((s) => s.trim());
+  const unknown = scopes.filter((s) => !SCOPES.includes(s as Scope));
+  if (unknown.length > 0) throw new UsageError(`unknown scopes: ${unknown.join(', ')}`);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const created = await createApiKey(db, {
+      tenantId: tenant.id,
+      name: options.name,
+      scopes: scopes as Scope[],
+    });
+    print({ key_id: created.id, api_key: created.key, note: 'shown once; store it now' });
+  });
+};
+
+export const keyList: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant']);
+  await withDatabase(async (db) =>
+    print(await listApiKeys(db, (await findTenant(db, args.tenant)).id)),
+  );
+};
+
+export const keyRevoke: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant', 'key-id']);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const revoked = await revokeApiKey(db, tenant.id, args['key-id']);
+    if (!revoked) throw new UsageError('no such active key');
+    print('revoked');
+  });
+};
+
+export const webhookSet: Command = async (argv) => {
+  const { options, args } = parse(argv, { url: {}, 'overlap-hours': { default: '24' } }, [
+    'tenant',
+  ]);
+  checkWebhookUrl(options.url, { allowHttp: read(process.env, 'WEBHOOK_ALLOW_HTTP') === 'true' });
+  await issueSecret(args.tenant, options.url, Number(options['overlap-hours']));
+};
+
+export const webhookRotate: Command = async (argv) => {
+  const { options, args } = parse(argv, { 'overlap-hours': { default: '24' } }, ['tenant']);
+  await issueSecret(args.tenant, undefined, Number(options['overlap-hours']));
+};
+
+async function issueSecret(ref: string, url: string | undefined, overlapHours: number) {
+  const box = new SecretBox(required(process.env, 'MUXLEDGER_ENCRYPTION_KEY'));
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, ref);
+    const secret = await setWebhook(db, box, tenant.id, {
+      overlapHours,
+      ...(url !== undefined && { url }),
+    });
+    print({ webhook_secret: secret, note: 'shown once; store it now' });
+  });
+}
+
+export const withdrawalsPause: Command = async (argv) => {
+  const { options, args } = parse(argv, { reason: {} }, ['tenant']);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    await db.tx((tx) => pauseWithdrawals(tx, tenant.id, options.reason, operator()));
+    print('paused');
+  });
+};
+
+export const withdrawalsResume: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant']);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    await db.tx((tx) => resumeWithdrawals(tx, tenant.id, operator()));
+    print('resumed');
+  });
+};

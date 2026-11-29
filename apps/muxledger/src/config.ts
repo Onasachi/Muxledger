@@ -1,0 +1,153 @@
+import { readFileSync } from 'node:fs';
+
+export type Env = Record<string, string | undefined>;
+
+export class ConfigError extends Error {
+  override readonly name = 'ConfigError';
+}
+
+export interface Config {
+  databaseUrl: string;
+  databasePoolSize: number;
+  rpcUrl: string;
+  rpcHeaders: Record<string, string>;
+  backfillRpcUrl: string | null;
+  backfillRpcHeaders: Record<string, string>;
+  reconcileRpcUrl: string | null;
+  reconcileRpcHeaders: Record<string, string>;
+  networkPassphrase: string;
+  encryptionKey: string;
+  host: string;
+  port: number;
+  metricsPort: number | null;
+  logLevel: string;
+  migrationsDir: string;
+  submitter:
+    | { kind: 'direct'; secrets: string[]; inclusionFee: bigint }
+    | {
+        kind: 'relayer';
+        url: string;
+        apiKey: string;
+        pluginId: string | null;
+        concurrency: number;
+      }
+    | { kind: 'none' };
+  authTtlLedgers: number;
+  maxAttempts: number;
+  ingestPollMs: number;
+  watchUnlistedTokens: boolean;
+  reconcileIntervalMs: number;
+  webhookAllowHttp: boolean;
+  publicPay: boolean;
+  rateLimitPerMinute: number;
+  trustProxy: boolean;
+}
+
+/**
+ * Reads a variable, or the file that `NAME_FILE` points at (Docker and Kubernetes
+ * secrets).
+ */
+export function read(env: Env, name: string): string | undefined {
+  const file = env[`${name}_FILE`];
+  if (file) return readFileSync(file, 'utf8').trim();
+  return env[name]?.trim() || undefined;
+}
+
+export function required(env: Env, name: string): string {
+  const value = read(env, name);
+  if (value === undefined) throw new ConfigError(`${name} (or ${name}_FILE) is required`);
+  return value;
+}
+
+function integer(env: Env, name: string, fallback: number, min: number, max: number): number {
+  const value = read(env, name);
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new ConfigError(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+function flag(env: Env, name: string, fallback: boolean): boolean {
+  const value = read(env, name);
+  if (value === undefined) return fallback;
+  if (['true', '1', 'yes', 'on'].includes(value.toLowerCase())) return true;
+  if (['false', '0', 'no', 'off'].includes(value.toLowerCase())) return false;
+  throw new ConfigError(`${name} must be true or false`);
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  return {
+    databaseUrl: required(env, 'DATABASE_URL'),
+    databasePoolSize: integer(env, 'DATABASE_POOL_SIZE', 20, 4, 500),
+    rpcUrl: required(env, 'STELLAR_RPC_URL'),
+    rpcHeaders: headers(env, 'STELLAR_RPC_HEADERS'),
+    backfillRpcUrl: read(env, 'BACKFILL_RPC_URL') ?? null,
+    backfillRpcHeaders: headers(env, 'BACKFILL_RPC_HEADERS'),
+    reconcileRpcUrl: read(env, 'RECONCILE_RPC_URL') ?? null,
+    reconcileRpcHeaders: headers(env, 'RECONCILE_RPC_HEADERS'),
+    networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
+    encryptionKey: required(env, 'MUXLEDGER_ENCRYPTION_KEY'),
+    host: read(env, 'HOST') ?? '0.0.0.0',
+    port: integer(env, 'PORT', 8080, 0, 65_535),
+    metricsPort: read(env, 'METRICS_PORT') ? integer(env, 'METRICS_PORT', 9090, 0, 65_535) : null,
+    logLevel: read(env, 'LOG_LEVEL') ?? 'info',
+    migrationsDir: migrationsDir(env),
+    submitter: submitter(env),
+    authTtlLedgers: integer(env, 'WITHDRAWAL_AUTH_TTL_LEDGERS', 60, 5, 10_000),
+    maxAttempts: integer(env, 'WITHDRAWAL_MAX_ATTEMPTS', 3, 1, 20),
+    ingestPollMs: integer(env, 'INGEST_POLL_MS', 1_000, 50, 60_000),
+    watchUnlistedTokens: flag(env, 'WATCH_UNLISTED_TOKENS', true),
+    reconcileIntervalMs: integer(env, 'RECONCILE_INTERVAL_SECONDS', 300, 5, 86_400) * 1_000,
+    webhookAllowHttp: flag(env, 'WEBHOOK_ALLOW_HTTP', false),
+    publicPay: flag(env, 'PUBLIC_PAY', false),
+    rateLimitPerMinute: integer(env, 'RATE_LIMIT_PER_MINUTE', 600, 1, 1_000_000),
+    trustProxy: flag(env, 'TRUST_PROXY', false),
+  };
+}
+
+export function migrationsDir(env: Env = process.env): string {
+  return (
+    read(env, 'MIGRATIONS_DIR') ?? new URL('../../../deploy/migrations', import.meta.url).pathname
+  );
+}
+
+export function headers(env: Env, name: string): Record<string, string> {
+  const json = read(env, name);
+  if (json === undefined) return {};
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (parsed && typeof parsed === 'object') {
+      return Object.fromEntries(Object.entries(parsed).map(([k, v]) => [k, String(v)]));
+    }
+  } catch {}
+  throw new ConfigError(`${name} must be a JSON object`);
+}
+
+function submitter(env: Env): Config['submitter'] {
+  const kind = read(env, 'SUBMITTER') ?? 'none';
+  switch (kind) {
+    case 'direct':
+      return {
+        kind,
+        secrets: required(env, 'SUBMITTER_SECRET_KEYS')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        inclusionFee: BigInt(integer(env, 'SUBMITTER_INCLUSION_FEE', 10_000, 100, 100_000_000)),
+      };
+    case 'relayer':
+      return {
+        kind,
+        url: required(env, 'RELAYER_URL'),
+        apiKey: required(env, 'RELAYER_API_KEY'),
+        pluginId: read(env, 'RELAYER_PLUGIN_ID') ?? null,
+        concurrency: integer(env, 'RELAYER_CONCURRENCY', 8, 1, 1_000),
+      };
+    case 'none':
+      return { kind };
+    default:
+      throw new ConfigError('SUBMITTER must be direct, relayer or none');
+  }
+}

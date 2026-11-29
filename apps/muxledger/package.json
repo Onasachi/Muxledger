@@ -1,0 +1,30 @@
+{
+  "name": "@muxledger/app",
+  "version": "0.1.0",
+  "description": "MuxLedger services and command line.",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "muxledger": "./dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@aws-sdk/client-kms": "^3.1179.0",
+    "@muxledger/api": "workspace:*",
+    "@muxledger/core": "workspace:*",
+    "@muxledger/ingestor": "workspace:*",
+    "@muxledger/reconciler": "workspace:*",
+    "@muxledger/stellar": "workspace:*",
+    "@muxledger/webhooks": "workspace:*",
+    "@muxledger/withdrawals": "workspace:*",
+    "@stellar/stellar-sdk": "catalog:",
+    "pino": "catalog:",
+    "prom-client": "^15.1.3"
+  }
+}

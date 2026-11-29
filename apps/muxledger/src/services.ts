@@ -1,0 +1,258 @@
+import { setMaxListeners } from 'node:events';
+import { buildServer } from '@muxledger/api';
+import {
+  type Database,
+  ledgerSink,
+  listTenants,
+  recordIngestError,
+  SecretBox,
+  type Tenant,
+  unlistedSink,
+} from '@muxledger/core';
+import { Ingestor, isExpectedInterruption } from '@muxledger/ingestor';
+import { Reconciler } from '@muxledger/reconciler';
+import {
+  DirectSubmitter,
+  type Ed25519Signer,
+  LedgerMetaSource,
+  RelayerSubmitter,
+  RpcClient,
+  RpcEventSource,
+  type Submitter,
+  sleep,
+} from '@muxledger/stellar';
+import { WebhookDispatcher } from '@muxledger/webhooks';
+import { WithdrawalWorker } from '@muxledger/withdrawals';
+import { Keypair } from '@stellar/stellar-sdk';
+import type { Logger } from 'pino';
+import { type Config, ConfigError } from './config.js';
+import type { Metrics } from './metrics.js';
+
+export const SERVICES = ['api', 'ingestor', 'withdrawals', 'webhooks', 'reconciler'] as const;
+export type ServiceName = (typeof SERVICES)[number];
+
+export interface Context {
+  config: Config;
+  db: Database;
+  logger: Logger;
+  metrics: Metrics;
+  signerFor(tenant: Tenant): Promise<Ed25519Signer>;
+}
+
+/** Runs a service until aborted. Rejects if it cannot start. */
+export type Service = (ctx: Context, signal: AbortSignal) => Promise<void>;
+
+/** Each endpoint gets its own credentials and nobody else's. */
+export function rpcFor(config: Config, use: 'live' | 'backfill' | 'reconcile' = 'live'): RpcClient {
+  if (use === 'backfill' && config.backfillRpcUrl) {
+    return new RpcClient({ url: config.backfillRpcUrl, headers: config.backfillRpcHeaders });
+  }
+  if (use === 'reconcile' && config.reconcileRpcUrl) {
+    return new RpcClient({ url: config.reconcileRpcUrl, headers: config.reconcileRpcHeaders });
+  }
+  return new RpcClient({ url: config.rpcUrl, headers: config.rpcHeaders });
+}
+
+const api: Service = async ({ config, db, logger }, signal) => {
+  const app = await buildServer({
+    db,
+    networkPassphrase: config.networkPassphrase,
+    logger,
+    rateLimitPerMinute: config.rateLimitPerMinute,
+    publicPay: config.publicPay,
+    trustProxy: config.trustProxy,
+  });
+  await app.listen({ host: config.host, port: config.port });
+  await aborted(signal);
+  await app.close();
+};
+
+/**
+ * One process ingests at a time; others stand by and take over when it dies. Running
+ * several would be safe, just wasteful.
+ */
+const ingestor: Service = async (ctx, signal) => {
+  while (!signal.aborted) {
+    await ctx.db.tryLock('muxledger:ingestor', () => ingestAll(ctx, signal));
+    await sleep(5_000, signal).catch(() => {});
+  }
+};
+
+async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
+  const { config, db, logger, metrics } = ctx;
+  const rpc = rpcFor(config);
+  const source = new RpcEventSource({ rpc });
+  const backfill = config.backfillRpcUrl
+    ? new LedgerMetaSource({
+        rpc: rpcFor(config, 'backfill'),
+        networkPassphrase: config.networkPassphrase,
+      })
+    : undefined;
+
+  const running = new Map<string, Promise<void>>();
+  const start = (tenant: Tenant) => {
+    const log = logger.child({ tenant: tenant.id });
+    const main = new Ingestor({
+      source,
+      ...(backfill && { backfill }),
+      pollMs: config.ingestPollMs,
+      sink: ledgerSink(db, tenant.id, (counts) => {
+        for (const [booking, n] of Object.entries(counts)) {
+          metrics.bookings.inc({ tenant: tenant.id, booking }, n);
+        }
+        if (Object.keys(counts).length > 0) log.info({ counts }, 'booked');
+      }),
+      onPoll: (r) => {
+        metrics.ingestLedger.set({ tenant: tenant.id }, r.ledger);
+        metrics.ingestLag.set({ tenant: tenant.id }, Math.max(0, r.latestLedger - r.ledger));
+        if (r.backfilling) log.warn({ ledger: r.ledger }, 'backfilling');
+      },
+      onError: (error, retryInMs) => {
+        const name = error instanceof Error ? error.name : 'unknown';
+        metrics.ingestErrors.inc({ tenant: tenant.id, error: name });
+        const level = isExpectedInterruption(error) ? 'warn' : 'error';
+        log[level]({ err: error, retryInMs }, 'ingestion interrupted');
+        recordIngestError(db, tenant.id, 'main', String(error)).catch(() => {});
+      },
+    });
+    const runs = [main.run(signal)];
+    if (config.watchUnlistedTokens) {
+      runs.push(
+        new Ingestor({
+          source,
+          mode: 'incoming',
+          pollMs: Math.max(10_000, config.ingestPollMs * 10),
+          sink: unlistedSink(db, tenant.id),
+          onError: (error) => log.debug({ err: error }, 'watching unlisted tokens failed'),
+        }).run(signal),
+      );
+    }
+    running.set(
+      tenant.id,
+      Promise.all(runs).then(() => {}),
+    );
+    log.info({ account: tenant.account }, 'following');
+  };
+
+  while (!signal.aborted) {
+    try {
+      for (const tenant of await listTenants(db)) if (!running.has(tenant.id)) start(tenant);
+    } catch (error) {
+      logger.error({ err: error }, 'cannot list tenants');
+    }
+    await sleep(5_000, signal).catch(() => {});
+  }
+  await Promise.all(running.values());
+}
+
+export function buildSubmitter(ctx: Pick<Context, 'config' | 'db'>): Submitter {
+  const { config, db } = ctx;
+  switch (config.submitter.kind) {
+    case 'direct':
+      return new DirectSubmitter({
+        rpc: rpcFor(config),
+        networkPassphrase: config.networkPassphrase,
+        sources: config.submitter.secrets.map((s) => Keypair.fromSecret(s)),
+        inclusionFee: config.submitter.inclusionFee,
+        // Shared by all processes, so no two use one sequence number.
+        tryLock: (key, fn) => db.tryLock(`muxledger:${key}`, fn),
+      });
+    case 'relayer':
+      return new RelayerSubmitter({
+        baseUrl: config.submitter.url,
+        apiKey: config.submitter.apiKey,
+        concurrency: config.submitter.concurrency,
+        ...(config.submitter.pluginId && { pluginId: config.submitter.pluginId }),
+      });
+    case 'none':
+      throw new ConfigError('SUBMITTER must be set to run the withdrawals service');
+  }
+}
+
+const withdrawals: Service = async (ctx, signal) => {
+  const { config, db, logger, metrics } = ctx;
+  if (config.submitter.kind === 'none') {
+    logger.warn({}, 'SUBMITTER is none: payouts are queued, not sent');
+    return aborted(signal);
+  }
+  await new WithdrawalWorker({
+    db,
+    rpc: rpcFor(config),
+    networkPassphrase: config.networkPassphrase,
+    submitter: buildSubmitter(ctx),
+    signerFor: ctx.signerFor,
+    logger,
+    authTtlLedgers: config.authTtlLedgers,
+    maxAttempts: config.maxAttempts,
+    onOutcome: (outcome) => metrics.submissions.inc({ outcome }),
+  }).run(signal);
+};
+
+const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
+  await new WebhookDispatcher({
+    db,
+    box: new SecretBox(config.encryptionKey),
+    logger,
+    policy: { allowHttp: config.webhookAllowHttp },
+    onDelivery: (outcome) => metrics.deliveries.inc({ outcome }),
+  }).run(signal);
+};
+
+const reconciler: Service = async ({ config, db, logger, metrics }, signal) => {
+  await new Reconciler({
+    db,
+    rpc: rpcFor(config, 'reconcile'),
+    networkPassphrase: config.networkPassphrase,
+    logger,
+    intervalMs: config.reconcileIntervalMs,
+    onResult: (result, asset) => {
+      if (result.status === 'lagging') return;
+      const labels = { tenant: asset.tenantId, asset: asset.contract };
+      metrics.difference.set(labels, Number(result.difference));
+      metrics.reconciledAt.set(labels, Date.now() / 1_000);
+    },
+  }).run(signal);
+};
+
+const REGISTRY: Record<ServiceName, Service> = {
+  api,
+  ingestor,
+  withdrawals,
+  webhooks,
+  reconciler,
+};
+
+/**
+ * Runs services until aborted. If one fails to start or dies, all are stopped and the
+ * error is thrown, so that the process exits and its supervisor restarts it.
+ */
+export async function runServices(
+  names: readonly ServiceName[],
+  ctx: Context,
+  signal: AbortSignal,
+): Promise<void> {
+  const stop = new AbortController();
+  const combined = AbortSignal.any([signal, stop.signal]);
+  // Every loop of every tenant waits on this one signal. The number is bounded by the
+  // number of tenants, not growing over time.
+  setMaxListeners(0, combined);
+  const results = await Promise.allSettled(
+    names.map(async (name) => {
+      ctx.logger.info({ service: name }, 'starting');
+      try {
+        await REGISTRY[name]({ ...ctx, logger: ctx.logger.child({ service: name }) }, combined);
+      } catch (error) {
+        stop.abort();
+        throw error;
+      }
+    }),
+  );
+  for (const r of results) if (r.status === 'rejected') throw r.reason;
+}
+
+function aborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+}

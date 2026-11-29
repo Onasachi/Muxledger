@@ -1,0 +1,151 @@
+#!/usr/bin/env node
+import { assertMigrated, Database, LedgerError, pinNetwork } from '@muxledger/core';
+import pino from 'pino';
+import { parse, UsageError } from './args.js';
+import * as account from './commands/account.js';
+import * as ops from './commands/ops.js';
+import type { Command } from './commands/shared.js';
+import * as tenants from './commands/tenants.js';
+import { ConfigError, loadConfig } from './config.js';
+import { Metrics, serveMetrics } from './metrics.js';
+import { runServices, SERVICES, type ServiceName } from './services.js';
+import { signerPool } from './signers.js';
+
+const HELP = `MuxLedger - virtual accounts for Stellar smart accounts
+
+Run
+  serve [--only api,ingestor,...]     run services (default: all)
+  migrate                             apply database migrations
+  doctor                              check configuration, network, keys and limits
+
+Set up a business
+  operator show <reference>           address of an operator key, and proof that it signs
+  account deploy --admin G.. --admin G.. --threshold 2 --operator G..
+                 --payout ASSET=${account.DESCRIBE_LIMITS}
+  account show <account>
+  tenant create --name N --account C.. [--operator-key REF]
+  tenant list
+  tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
+  asset add <tenant> <native|CODE:ISSUER>
+  asset list|enable|disable ...
+  key create <tenant> --name N --scopes read,write,withdraw
+  key list <tenant> | key revoke <tenant> <key-id>
+  webhook set <tenant> --url URL | webhook rotate <tenant>
+
+Operate
+  verify                              re-derive every balance from its entries
+  reconcile <tenant>                  compare books and chain now
+  rewind <tenant> --to-ledger N --reason R
+                                      read ledgers again, to book events an RPC left out
+  adjust <tenant> --asset A --from F --to T --amount N --reason R
+                                      correct the books (customer ID, fees or suspense)
+  withdrawals pause <tenant> --reason R | withdrawals resume <tenant>
+  withdrawal fail <tenant> <id> --reason R
+
+Admin operations (m-of-n, signed offline)
+  admin build <${account.ADMIN_ACTIONS.join('|')}> ...
+  admin show <intent-file>
+  admin sign <intent-file> --key-env NAME
+  admin submit <intent-file>
+
+  keygen                              a new ed25519 key pair
+
+Operator key references: aws-kms:<key>, vault:<mount>/<key>, local:<ENV_VAR>`;
+
+const COMMANDS: Record<string, Command> = {
+  serve,
+  migrate: ops.migrate,
+  doctor: ops.doctor,
+  verify: ops.verify,
+  reconcile: ops.reconcile,
+  rewind: ops.rewind,
+  adjust: ops.adjustBooks,
+  keygen: ops.keygen,
+  'operator show': ops.operatorShow,
+  'withdrawal fail': ops.withdrawalFail,
+  'withdrawals pause': tenants.withdrawalsPause,
+  'withdrawals resume': tenants.withdrawalsResume,
+  'tenant create': tenants.tenantCreate,
+  'tenant list': tenants.tenantList,
+  'tenant update': tenants.tenantUpdate,
+  'asset add': tenants.assetAdd,
+  'asset list': tenants.assetList,
+  'asset enable': tenants.assetEnable,
+  'asset disable': tenants.assetDisable,
+  'key create': tenants.keyCreate,
+  'key list': tenants.keyList,
+  'key revoke': tenants.keyRevoke,
+  'webhook set': tenants.webhookSet,
+  'webhook rotate': tenants.webhookRotate,
+  'account deploy': account.accountDeploy,
+  'account show': account.accountShow,
+  'admin build': account.adminBuild,
+  'admin show': account.adminShow,
+  'admin sign': account.adminSign,
+  'admin submit': account.adminSubmit,
+};
+
+async function serve(argv: string[]): Promise<void> {
+  const { options } = parse(argv, { only: { optional: true } }, []);
+  const names = (options.only?.split(',') ?? [...SERVICES]) as ServiceName[];
+  const unknown = names.filter((n) => !SERVICES.includes(n));
+  if (unknown.length > 0) throw new UsageError(`unknown services: ${unknown.join(', ')}`);
+
+  const config = loadConfig();
+  const logger = pino({
+    level: config.logLevel,
+    // Defence in depth: nothing should log these, and nothing can.
+    redact: ['req.headers.authorization', '*.secret', '*.apiKey', '*.webhook_secret'],
+  });
+  const db = new Database({ connectionString: config.databaseUrl, max: config.databasePoolSize });
+  await assertMigrated(db, config.migrationsDir);
+  await pinNetwork(db, config.networkPassphrase);
+
+  const metrics = new Metrics(db);
+  const metricsServer =
+    config.metricsPort === null
+      ? null
+      : await serveMetrics(metrics, config.host, config.metricsPort);
+
+  const stop = new AbortController();
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      logger.info({ signal }, 'stopping');
+      stop.abort();
+      // A second signal, or a stuck shutdown, ends the process anyway.
+      setTimeout(() => process.exit(1), 30_000).unref();
+    });
+  }
+  try {
+    await runServices(
+      names,
+      { config, db, logger, metrics, signerFor: signerPool(config.networkPassphrase) },
+      stop.signal,
+    );
+  } finally {
+    metricsServer?.close();
+    await db.close();
+  }
+}
+
+async function main(argv: string[]): Promise<void> {
+  const [first, second] = argv;
+  if (!first || first === 'help' || first === '--help' || first === '-h') {
+    console.log(HELP);
+    return;
+  }
+  const two = COMMANDS[`${first} ${second}`];
+  const one = COMMANDS[first];
+  if (two) return two(argv.slice(2));
+  if (one) return one(argv.slice(1));
+  throw new UsageError(`unknown command: ${[first, second].filter(Boolean).join(' ')}`);
+}
+
+main(process.argv.slice(2)).catch((error: unknown) => {
+  if (error instanceof UsageError || error instanceof ConfigError || error instanceof LedgerError) {
+    console.error(`error: ${error.message}`);
+  } else {
+    console.error(error);
+  }
+  process.exitCode = 1;
+});

@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts"],
+  "references": [
+    { "path": "../../packages/stellar" },
+    { "path": "../../packages/core" },
+    { "path": "../../packages/ingestor" },
+    { "path": "../../packages/withdrawals" },
+    { "path": "../../packages/webhooks" },
+    { "path": "../../packages/reconciler" },
+    { "path": "../../packages/api" }
+  ]
+}

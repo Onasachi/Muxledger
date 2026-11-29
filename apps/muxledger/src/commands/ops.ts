@@ -1,0 +1,257 @@
+import {
+  adjust,
+  audit,
+  checkInvariants,
+  failWithdrawal,
+  getCursor,
+  getWithdrawal,
+  listAssets,
+  listTenants,
+  parseAmount,
+  pinNetwork,
+  rewindCursor,
+  migrate as runMigrations,
+} from '@muxledger/core';
+import { Reconciler } from '@muxledger/reconciler';
+import { readContextRules, readPayoutStatus, SimulationError } from '@muxledger/stellar';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import pino from 'pino';
+import { parse, UsageError } from '../args.js';
+import { loadConfig, migrationsDir, read, required } from '../config.js';
+import { rpcFor } from '../services.js';
+import { resolveSigner } from '../signers.js';
+import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
+import { chain } from './tenants.js';
+
+export const migrate: Command = async (argv) => {
+  parse(argv, {}, []);
+  await withDatabase(async (db) => {
+    const { applied, total } = await runMigrations(db, migrationsDir());
+    const passphrase = read(process.env, 'STELLAR_NETWORK_PASSPHRASE');
+    if (passphrase) await pinNetwork(db, passphrase);
+    print(
+      applied.length > 0 ? `applied ${applied.join(', ')}` : `up to date (${total} migrations)`,
+    );
+  });
+};
+
+/** Re-derives every balance from its entries. Exits with 1 if anything disagrees. */
+export const verify: Command = async (argv) => {
+  parse(argv, {}, []);
+  await withDatabase(async (db) => {
+    const violations = await checkInvariants(db);
+    if (violations.length === 0) return print('ok: all ledger invariants hold');
+    print(violations);
+    process.exitCode = 1;
+  });
+};
+
+/** Compares books and chain now. Exits with 1 on a mismatch. */
+export const reconcile: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant']);
+  const { rpc, networkPassphrase } = chain();
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const reconciler = new Reconciler({
+      db,
+      rpc,
+      networkPassphrase,
+      logger: pino({ level: 'silent' }),
+    });
+    const results = await reconciler.reconcileTenant(tenant.id);
+    print(results);
+    if (results.some((r) => r.status !== 'ok')) process.exitCode = 1;
+  });
+};
+
+/** Corrects the books with a new entry. */
+export const adjustBooks: Command = async (argv) => {
+  const { options, args } = parse(argv, { asset: {}, from: {}, to: {}, amount: {}, reason: {} }, [
+    'tenant',
+  ]);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const amount = parseAmount(options.amount);
+    print(
+      await db.tx((tx) =>
+        adjust(tx, tenant.id, {
+          asset: options.asset,
+          from: options.from,
+          to: options.to,
+          amount,
+          reason: options.reason,
+          actor: operator(),
+        }),
+      ),
+    );
+  });
+};
+
+/** Reads ledgers again, to book events that an RPC left out. Changes nothing otherwise. */
+export const rewind: Command = async (argv) => {
+  const { options, args } = parse(argv, { 'to-ledger': {}, reason: {} }, ['tenant']);
+  const toLedger = Number(options['to-ledger']);
+  if (!Number.isSafeInteger(toLedger) || toLedger < 1) {
+    throw new UsageError('--to-ledger must be a ledger number');
+  }
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+    const moved = await db.tx(async (tx) => {
+      const ok = await rewindCursor(tx, tenant.id, toLedger);
+      if (ok) {
+        await audit(tx, tenant.id, {
+          actor: operator(),
+          action: 'ingestion.rewound',
+          detail: { from_ledger: ledgerSeq, to_ledger: toLedger, reason: options.reason },
+        });
+      }
+      return ok;
+    });
+    if (!moved) throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not past ${toLedger}`);
+    print({ from_ledger: ledgerSeq, to_ledger: toLedger });
+  });
+};
+
+/** Gives up on a payout that was never signed, releasing its hold. */
+export const withdrawalFail: Command = async (argv) => {
+  const { options, args } = parse(argv, { reason: {} }, ['tenant', 'withdrawal-id']);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const id = args['withdrawal-id'];
+    const withdrawal = await getWithdrawal(db, tenant.id, id);
+    const failed = await db.tx(async (tx) => {
+      const ok = await failWithdrawal(tx, id, { code: 'cancelled', message: options.reason });
+      if (ok) {
+        await audit(tx, tenant.id, {
+          actor: operator(),
+          action: 'withdrawal.cancelled',
+          target: id,
+          detail: { reason: options.reason },
+        });
+      }
+      return ok;
+    });
+    if (!failed) {
+      throw new UsageError(
+        withdrawal.status === 'submitted'
+          ? 'this payout is signed and can still happen; it will resolve when its signature expires'
+          : `this payout is ${withdrawal.status}`,
+      );
+    }
+    print('cancelled');
+  });
+};
+
+export const keygen: Command = async (argv) => {
+  parse(argv, {}, []);
+  const keypair = Keypair.random();
+  print({ public_key: keypair.publicKey(), secret_key: keypair.secret() });
+};
+
+/** The address behind an operator key reference. Signs once, to prove that it can. */
+export const operatorShow: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['reference']);
+  const signer = await resolveSigner(
+    args.reference,
+    required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
+  );
+  await signer.sign(new Uint8Array(32));
+  print({ public_key: StrKey.encodeEd25519PublicKey(await signer.publicKey()) });
+};
+
+/** Checks that everything a deployment depends on is in place. */
+export const doctor: Command = async (argv) => {
+  parse(argv, {}, []);
+  const config = loadConfig();
+  const rpc = rpcFor(config);
+  const { networkPassphrase } = config;
+  let problems = 0;
+  const report = async (name: string, check: () => Promise<string>) => {
+    try {
+      print(`  ok    ${name}: ${await check()}`);
+    } catch (error) {
+      problems += 1;
+      print(`  FAIL  ${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const assert = (condition: boolean, message: string) => {
+    if (!condition) throw new Error(message);
+  };
+
+  await report('rpc', async () => {
+    const network = await rpc.getNetwork();
+    assert(network.passphrase === networkPassphrase, `is on "${network.passphrase}"`);
+    assert(network.protocolVersion >= 30, `protocol ${network.protocolVersion}, need 30`);
+    const health = await rpc.getHealth();
+    return `protocol ${network.protocolVersion}, ledger ${health.latestLedger}, keeps ${health.ledgerRetentionWindow} ledgers`;
+  });
+  if (!config.backfillRpcUrl) {
+    print(
+      '  note  backfill: BACKFILL_RPC_URL is not set; an outage longer than the RPC window will need it',
+    );
+  }
+
+  if (config.submitter.kind === 'none') {
+    print('  note  submitter: SUBMITTER is none; payouts are queued, not sent');
+  }
+
+  await withDatabase(async (db) => {
+    await report('database', async () => {
+      await pinNetwork(db, networkPassphrase);
+      return 'reachable, pinned to this network';
+    });
+    for (const tenant of await listTenants(db).catch(() => [])) {
+      print(`tenant ${tenant.name} (${tenant.account})`);
+      await report('ingestion', async () => {
+        const cursor = await getCursor(db, tenant.id, 'main');
+        const { oldestLedger, latestLedger } = await rpc.getHealth();
+        assert(
+          cursor.ledgerSeq + 1 >= oldestLedger || config.backfillRpcUrl !== null,
+          `at ledger ${cursor.ledgerSeq}, which has left the RPC window (${oldestLedger}); set BACKFILL_RPC_URL`,
+        );
+        return `${Math.max(0, latestLedger - cursor.ledgerSeq)} ledgers behind`;
+      });
+      await report('withdrawals', async () => {
+        assert(!tenant.withdrawalsPausedAt, `paused: ${tenant.withdrawalsPausedReason}`);
+        return 'not paused';
+      });
+      let operatorKey: Uint8Array | null = null;
+      await report('operator key', async () => {
+        assert(tenant.operatorKeyRef !== null, 'not configured');
+        const signer = await resolveSigner(tenant.operatorKeyRef!, networkPassphrase);
+        operatorKey = await signer.publicKey();
+        await signer.sign(new Uint8Array(32));
+        return StrKey.encodeEd25519PublicKey(operatorKey);
+      });
+      const rules = await readContextRules(rpc, networkPassphrase, tenant.account).catch(() => []);
+      for (const asset of await listAssets(db, tenant.id)) {
+        await report(`payout rule for ${asset.code}`, async () => {
+          const rule = rules.find((r) => r.contract === asset.contract);
+          assert(rule !== undefined, 'the account has none');
+          const [signer] = rule!.signers;
+          assert(
+            signer?.kind === 'external' &&
+              operatorKey !== null &&
+              Buffer.from(signer.publicKey).equals(Buffer.from(operatorKey)),
+            'its signer is not the operator key',
+          );
+          for (const policy of rule!.policies) {
+            try {
+              const status = await readPayoutStatus(rpc, networkPassphrase, {
+                policy: policy.address,
+                account: tenant.account,
+                ruleId: rule!.id,
+              });
+              return `rule ${rule!.id}, ${status.maxPerTransfer} per transfer, ${status.remainingInWindow} of ${status.maxPerWindow} left per ${status.windowSeconds}s`;
+            } catch (error) {
+              if (!(error instanceof SimulationError)) throw error;
+            }
+          }
+          throw new Error('no payout policy: the operator key is not limited');
+        });
+      }
+    }
+  });
+  if (problems > 0) process.exitCode = 1;
+};
