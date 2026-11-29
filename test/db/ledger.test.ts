@@ -1,0 +1,1313 @@
+import {
+  accountId,
+  adjust,
+  advanceCursor,
+  assetTotals,
+  assignSuspense,
+  attemptFate,
+  authenticate,
+  checkInvariants,
+  closeDeadAttempt,
+  countAttempts,
+  createApiKey,
+  createAsset,
+  createCustomer,
+  createTenant,
+  customerBalances,
+  customerEntries,
+  type Database,
+  extendLease,
+  FEES,
+  failWithdrawal,
+  getCursor,
+  idempotent,
+  leaseOutbox,
+  leaseWithdrawals,
+  ledgerTotalAt,
+  listSuspense,
+  liveAttempt,
+  markAttemptFailed,
+  markDelivered,
+  migrate,
+  parseAmount,
+  pauseWithdrawals,
+  pinNetwork,
+  post,
+  recordOutcome,
+  recordReconciliation,
+  redeliver,
+  releaseWithdrawal,
+  requestReconciliation,
+  resolveAsset,
+  resumeWithdrawals,
+  revokeApiKey,
+  rewindCursor,
+  SecretBox,
+  setAssetEnabled,
+  setCustomerStatus,
+  setWebhook,
+  transfer,
+  updateTenant,
+  webhookSecrets,
+} from '@muxledger/core';
+import { encodeMuxedContract, endOfLedgerCursor, U64_MAX } from '@muxledger/stellar';
+import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
+import { createDatabase, MIGRATIONS } from '../helpers/db.js';
+import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
+
+let db: Database;
+let drop: () => Promise<void>;
+beforeAll(async () => {
+  ({ db, drop } = await createDatabase(inject('databaseUrl')));
+});
+afterAll(() => drop());
+
+// Whatever a test did, the books must still be sound.
+afterEach(async () => {
+  expect(await checkInvariants(db)).toEqual([]);
+});
+
+const balanceOf = async (b: Books, customerId: string) =>
+  (await customerBalances(db, b.tenant.id, customerId))[0]!;
+const totals = (b: Books) => assetTotals(db, b.tenant.id, b.asset.id);
+const move = (b: Books, from: string, to: string, amount: bigint) =>
+  db.tx((tx) => transfer(tx, b.tenant.id, { from, to, asset: b.asset.id, amount }));
+
+describe('migrations', () => {
+  it('are idempotent and refuse edited files', async () => {
+    expect((await migrate(db, MIGRATIONS)).applied).toEqual([]);
+    await db.query(`UPDATE schema_migrations SET checksum = 'x'`);
+    await expect(migrate(db, MIGRATIONS)).rejects.toThrow('modified after it was applied');
+    await db.query('DELETE FROM schema_migrations');
+    await db.query(`DROP TABLE schema_migrations`);
+  });
+
+  it('pin the database to one network', async () => {
+    await pinNetwork(db, 'Net A');
+    await pinNetwork(db, 'Net A');
+    await expect(pinNetwork(db, 'Net B')).rejects.toThrow('belongs to "Net A"');
+  });
+});
+
+describe('what the database itself refuses', () => {
+  it('an unbalanced transaction', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    await expect(
+      db.tx(async (tx) => {
+        const account = await accountId(tx, {
+          tenantId: b.tenant.id,
+          assetId: b.asset.id,
+          kind: 'customer',
+          customerId: c.id,
+        });
+        await tx.query(
+          `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason)
+           VALUES ($1, gen_random_uuid(), $2, 5, 0, 'adjust')`,
+          [b.tenant.id, account],
+        );
+      }),
+    ).rejects.toThrow('unbalanced ledger transaction');
+    expect((await balanceOf(b, c.id)).balance).toBe(100n);
+  });
+
+  it('legs that balance only across different assets', async () => {
+    const b = await Books.create(db);
+    const other = await Books.create(db);
+    await expect(
+      db.tx(async (tx) => {
+        const x = await accountId(tx, {
+          tenantId: b.tenant.id,
+          assetId: b.asset.id,
+          kind: 'suspense',
+        });
+        const second = await createAsset(tx, {
+          tenantId: b.tenant.id,
+          contract: contractId(),
+          code: 'EURC',
+          issuer: accountAddress(),
+          decimals: 7,
+          openingBalance: 0n,
+          openingLedger: 1_000,
+        });
+        const y = await accountId(tx, {
+          tenantId: b.tenant.id,
+          assetId: second.id,
+          kind: 'suspense',
+        });
+        await post(tx, {
+          tenantId: b.tenant.id,
+          reason: 'adjust',
+          legs: [
+            { account: x, amount: 5n },
+            { account: y, amount: -5n },
+          ],
+        });
+      }),
+    ).rejects.toThrow('unbalanced ledger transaction');
+    expect(other.asset.id).not.toBe(b.asset.id);
+  });
+
+  it('posting to another tenant account', async () => {
+    const [a, b] = [await Books.create(db), await Books.create(db)];
+    await expect(
+      db.tx(async (tx) => {
+        const foreign = await accountId(tx, {
+          tenantId: b.tenant.id,
+          assetId: b.asset.id,
+          kind: 'suspense',
+        });
+        await post(tx, {
+          tenantId: a.tenant.id,
+          reason: 'adjust',
+          legs: [
+            { account: foreign, amount: 1n },
+            { account: foreign, amount: -1n },
+          ],
+        });
+      }),
+    ).rejects.toThrow('does not belong to tenant');
+  });
+
+  it.each([
+    ['editing an entry', 'UPDATE ledger_entries SET amount = amount + 1'],
+    ['deleting an entry', 'DELETE FROM ledger_entries'],
+    ['truncating entries', 'TRUNCATE ledger_entries'],
+    ['setting a balance', 'UPDATE ledger_accounts SET balance = balance + 1'],
+    ['setting a hold', `UPDATE ledger_accounts SET held = held + 1 WHERE kind = 'customer'`],
+    ['deleting a withdrawal', 'DELETE FROM withdrawals'],
+    ['editing the audit log', `UPDATE audit_log SET actor = 'x'`],
+    ['raising a withdrawal amount', 'UPDATE withdrawals SET amount = amount + 1'],
+    ['redirecting a withdrawal', `UPDATE withdrawals SET destination = 'x'`],
+  ])('%s', async (_, sql) => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    await b.withdraw(c, 10n);
+    await db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, 'test', 'test'));
+    await expect(db.query(sql)).rejects.toMatchObject({ code: '23000' });
+  });
+
+  it('a second world account', async () => {
+    const b = await Books.create(db);
+    await expect(
+      db.query(
+        `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind) VALUES (gen_random_uuid(), $1, $2, 'world')`,
+        [b.tenant.id, b.asset.id],
+      ),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('reopening a finished withdrawal', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 10n);
+    await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+    await expect(
+      db.query(`UPDATE withdrawals SET status = 'pending', error_code = NULL WHERE id = $1`, [
+        w.id,
+      ]),
+    ).rejects.toThrow('already failed');
+  });
+});
+
+describe('customers', () => {
+  it('get sequential IDs from 1 and the matching W address', async () => {
+    const b = await Books.create(db);
+    const [first, second] = [await b.customer(), await b.customer()];
+    expect([first.muxedId, second.muxedId]).toEqual([1n, 2n]);
+    expect(first.address).toBe(encodeMuxedContract(b.tenant.account, 1n));
+  });
+
+  it('get distinct IDs when created concurrently, with no gaps', async () => {
+    const b = await Books.create(db);
+    const created = await Promise.all(Array.from({ length: 40 }, () => b.customer()));
+    const ids = created.map((c) => c.muxedId).sort((x, y) => Number(x - y));
+    expect(ids).toEqual(Array.from({ length: 40 }, (_, i) => BigInt(i + 1)));
+  });
+
+  it('cannot share an external_ref, even when racing', async () => {
+    const b = await Books.create(db);
+    const results = await Promise.allSettled(Array.from({ length: 8 }, () => b.customer('same')));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    for (const r of results) {
+      if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'customer_exists' });
+    }
+    // Failed attempts did not burn IDs.
+    expect((await b.customer()).muxedId).toBe(2n);
+  });
+
+  it('can use the largest u64, and then no more', async () => {
+    const b = await Books.create(db);
+    await db.query('UPDATE tenants SET next_muxed_id = $2 WHERE id = $1', [
+      b.tenant.id,
+      U64_MAX.toString(),
+    ]);
+    const last = await b.customer();
+    expect(last.muxedId).toBe(U64_MAX);
+    await expect(b.customer()).rejects.toMatchObject({ code: 'muxed_ids_exhausted' });
+    // And the largest ID is credited exactly, not a neighbour lost to rounding.
+    await b.deposit(last, 7n);
+    expect((await balanceOf(b, last.id)).balance).toBe(7n);
+  });
+});
+
+describe('deposits', () => {
+  it('credit the customer and queue a webhook', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer('user_8841');
+    const event = await b.deposit(c, 250_000_000n);
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 250_000_000n, held: 0n });
+    expect(await b.outbox()).toEqual([
+      {
+        type: 'deposit.credited',
+        data: {
+          customer_id: c.id,
+          external_ref: 'user_8841',
+          asset: 'USDC',
+          asset_contract: b.asset.contract,
+          amount: '250000000',
+          muxed_id: '1',
+          from: event.from,
+          tx_hash: event.txHash,
+          ledger: event.ledger,
+          event_id: event.id,
+        },
+      },
+    ]);
+    expect(await totals(b)).toMatchObject({ customers: 250_000_000n, world: -250_000_000n });
+  });
+
+  it('are credited once, however often they are delivered', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const event = await b.deposit(c, 100n);
+    expect(await b.ingest([event, event])).toEqual(['duplicate', 'duplicate']);
+    const again = await Promise.all(Array.from({ length: 6 }, () => b.book(event)));
+    expect(again.flat()).toEqual(Array(6).fill('duplicate'));
+    expect((await balanceOf(b, c.id)).balance).toBe(100n);
+    expect(await b.outbox()).toHaveLength(1);
+  });
+
+  it('are credited once when racing for the first time', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const event = b.event({ amount: 100n, toMuxedId: c.muxedId });
+    const results = await Promise.all(Array.from({ length: 6 }, () => b.book(event)));
+    expect(results.flat().filter((r) => r === 'credited')).toHaveLength(1);
+    expect((await balanceOf(b, c.id)).balance).toBe(100n);
+  });
+
+  it('tell two transfers of one transaction apart', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const first = b.event({ amount: 1n, toMuxedId: c.muxedId });
+    await b.ingest([first, { ...first, eventIndex: 1, id: `${first.id}x` }]);
+    expect((await balanceOf(b, c.id)).balance).toBe(2n);
+  });
+
+  it.each([
+    ['no ID', { toMuxedId: null }, 'no_id'],
+    ['ID 0', { toMuxedId: 0n }, 'unknown_id'],
+    ['an unknown ID', { toMuxedId: 999n }, 'unknown_id'],
+    ['an ID just past 2^53', { toMuxedId: 2n ** 53n + 1n }, 'unknown_id'],
+    ['a memo-style ID', { toMuxedId: null, hasUnusableMuxedId: true }, 'unusable_id'],
+  ])('with %s go to suspense', async (_, overrides, reason) => {
+    const b = await Books.create(db);
+    await b.customer();
+    const event = b.event({ amount: 100n, ...overrides });
+    expect(await b.ingest([event])).toEqual(['suspense']);
+    expect(await totals(b)).toMatchObject({ customers: 0n, suspense: 100n, world: -100n });
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 10, status: 'open' });
+    expect(item).toMatchObject({ amount: 100n, reason, txHash: event.txHash });
+    expect(await b.outbox()).toMatchObject([
+      { type: 'deposit.suspense', data: { suspense_id: item!.id, reason } },
+    ]);
+  });
+
+  it('for a disabled customer go to suspense', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await db.tx((tx) => setCustomerStatus(tx, b.tenant.id, c.id, 'disabled', 'test'));
+    await b.deposit(c, 100n);
+    expect((await totals(b)).suspense).toBe(100n);
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
+    expect(item!.reason).toBe('customer_disabled');
+  });
+
+  it('of a disabled asset stay in the books, in suspense', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await setAssetEnabled(db, b.tenant.id, b.asset.id, false);
+    await b.deposit(c, 100n);
+    expect((await totals(b)).suspense).toBe(100n);
+  });
+
+  it('of nothing are ignored', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    expect(await b.ingest([b.event({ amount: 0n, toMuxedId: c.muxedId })])).toEqual(['ignored']);
+    expect(await b.outbox()).toEqual([]);
+  });
+
+  it('issued by the issuer itself arrive as mint', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const event = b.event({ type: 'mint', from: null, amount: 5n, toMuxedId: c.muxedId });
+    expect(await b.ingest([event])).toEqual(['credited']);
+  });
+
+  it('paid from one tenant pool to another are booked by both', async () => {
+    const [a, b] = [await Books.create(db), await Books.create(db)];
+    const payer = await a.customer();
+    const payee = await b.customer();
+    await a.deposit(payer, 100n);
+    const w = await a.withdraw(payer, 40n, { destination: payee.address });
+    const { nonce } = await a.attempt(w);
+    // One on-chain event: same transaction, same index.
+    const out = a.payoutEvent(w, nonce);
+    const incoming = b.event({
+      ...out,
+      to: b.tenant.account,
+      from: a.tenant.account,
+      toMuxedId: payee.muxedId,
+      ledger: b.ledger + 1,
+      token: b.asset.contract,
+    });
+    expect(await a.ingest([out])).toEqual(['settled']);
+    expect(await b.ingest([incoming])).toEqual(['credited']);
+    expect((await balanceOf(a, payer.id)).balance).toBe(60n);
+    expect((await balanceOf(b, payee.id)).balance).toBe(40n);
+  });
+});
+
+describe('suspense', () => {
+  it('is assigned once, even when racing', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(null, 100n);
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
+    const assign = (customerId: string) =>
+      db.tx((tx) => assignSuspense(tx, b.tenant.id, { id: item!.id, customerId, actor: 'ops' }));
+    const results = await Promise.allSettled([assign(x.id), assign(y.id), assign(x.id)]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    for (const r of results) {
+      if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'already_assigned' });
+    }
+    expect(await totals(b)).toMatchObject({ customers: 100n, suspense: 0n });
+    expect(await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' })).toEqual([]);
+    expect(await listSuspense(db, b.tenant.id, { limit: 1, status: 'assigned' })).toHaveLength(1);
+    expect((await b.outbox()).map((e) => e.type)).toEqual(['deposit.suspense', 'deposit.credited']);
+  });
+
+  it('cannot be assigned across tenants, or if it is not suspense', async () => {
+    const [a, b] = [await Books.create(db), await Books.create(db)];
+    const c = await b.customer();
+    const mine = await a.customer();
+    await a.deposit(null, 100n);
+    await a.deposit(mine, 100n);
+    const [item] = await listSuspense(db, a.tenant.id, { limit: 1, status: 'open' });
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT id FROM chain_events WHERE tenant_id = $1 AND status = 'credited'`,
+      [a.tenant.id],
+    );
+    const assign = (tenantId: string, id: string, customerId: string) =>
+      db.tx((tx) => assignSuspense(tx, tenantId, { id, customerId, actor: 'ops' }));
+    await expect(assign(b.tenant.id, item!.id, c.id)).rejects.toMatchObject({
+      code: 'suspense_not_found',
+    });
+    await expect(assign(a.tenant.id, item!.id, c.id)).rejects.toMatchObject({
+      code: 'customer_not_found',
+    });
+    for (const id of [rows[0]!.id, '999999999', 'abc', '1; DROP TABLE x', '99999999999999999999']) {
+      await expect(assign(a.tenant.id, id, mine.id)).rejects.toMatchObject({
+        code: 'suspense_not_found',
+      });
+    }
+  });
+});
+
+describe('transfers', () => {
+  it('move money without touching the chain', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 100n);
+    const t = await move(b, x.id, y.id, 30n);
+    expect(t).toMatchObject({ fromCustomerId: x.id, toCustomerId: y.id, amount: 30n });
+    expect((await balanceOf(b, x.id)).balance).toBe(70n);
+    expect((await balanceOf(b, y.id)).balance).toBe(30n);
+    expect((await totals(b)).world).toBe(-100n);
+    const [entry] = await customerEntries(db, b.tenant.id, y.id, { limit: 5 });
+    expect(entry).toMatchObject({
+      amount: 30n,
+      balanceAfter: 30n,
+      reason: 'transfer',
+      refId: t.id,
+    });
+  });
+
+  it('never overdraw under concurrency', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 500n);
+    const results = await Promise.allSettled(
+      Array.from({ length: 80 }, () => move(b, x.id, y.id, 10n)),
+    );
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(50);
+    expect((await balanceOf(b, x.id)).balance).toBe(0n);
+    expect((await balanceOf(b, y.id)).balance).toBe(500n);
+  });
+
+  it('in opposite directions do not deadlock', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 1_000n);
+    await b.deposit(y, 1_000n);
+    await Promise.all(
+      Array.from({ length: 60 }, (_, i) =>
+        i % 2 ? move(b, x.id, y.id, 1n) : move(b, y.id, x.id, 1n),
+      ),
+    );
+    expect((await balanceOf(b, x.id)).balance).toBe(1_000n);
+  });
+
+  it('are refused without funds, to oneself, across tenants and for disabled customers', async () => {
+    const [b, other] = [await Books.create(db), await Books.create(db)];
+    const [x, y] = [await b.customer(), await b.customer()];
+    const foreign = await other.customer();
+    await b.deposit(x, 10n);
+    await expect(move(b, x.id, y.id, 11n)).rejects.toMatchObject({
+      code: 'insufficient_funds',
+      details: { available: '10' },
+    });
+    await expect(move(b, x.id, x.id, 1n)).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(move(b, x.id, foreign.id, 1n)).rejects.toMatchObject({
+      code: 'customer_not_found',
+    });
+    await db.tx((tx) => setCustomerStatus(tx, b.tenant.id, y.id, 'disabled', 'test'));
+    await expect(move(b, x.id, y.id, 1n)).rejects.toMatchObject({ code: 'customer_disabled' });
+  });
+
+  it('cannot spend money that is on hold', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 100n);
+    await b.withdraw(x, 80n);
+    await expect(move(b, x.id, y.id, 21n)).rejects.toMatchObject({ code: 'insufficient_funds' });
+    await move(b, x.id, y.id, 20n);
+  });
+});
+
+describe('withdrawals', () => {
+  it('hold, then settle when the outflow is seen on-chain', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n, { fee: 2n });
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n, held: 42n, available: 58n });
+
+    const { nonce } = await b.attempt(w);
+    expect((await b.reload(w)).status).toBe('submitted');
+    const event = b.payoutEvent(w, nonce);
+    expect(await b.ingest([event])).toEqual(['settled']);
+
+    expect(await b.reload(w)).toMatchObject({
+      status: 'confirmed',
+      txHash: event.txHash,
+      settledLedger: event.ledger,
+    });
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 58n, held: 0n });
+    expect(await totals(b)).toMatchObject({ customers: 58n, fees: 2n, world: -60n, held: 0n });
+    expect((await b.outbox()).at(-1)).toMatchObject({
+      type: 'withdrawal.confirmed',
+      data: { withdrawal_id: w.id, amount: '40', fee: '2', tx_hash: event.txHash },
+    });
+    // Delivered again: nothing happens.
+    expect(await b.ingest([event])).toEqual(['duplicate']);
+  });
+
+  it('are matched by nonce, whatever transaction landed them', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const { nonce } = await b.attempt(w);
+    await db.query('UPDATE withdrawal_attempts SET tx_hash = $2 WHERE withdrawal_id = $1', [
+      w.id,
+      'aa'.repeat(32),
+    ]);
+    // The customer replayed our signed entry from their own account.
+    const event = b.payoutEvent(w, nonce, { txHash: 'bb'.repeat(32) });
+    expect(await b.ingest([event])).toEqual(['settled']);
+    expect((await b.reload(w)).txHash).toBe('bb'.repeat(32));
+    expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
+  });
+
+  it('of equal amount to one destination settle one by one', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const destination = accountAddress();
+    const ws = [
+      await b.withdraw(c, 10n, { destination }),
+      await b.withdraw(c, 10n, { destination }),
+    ];
+    const nonces = [(await b.attempt(ws[0]!)).nonce, (await b.attempt(ws[1]!)).nonce];
+    // Someone batched both entries into one transaction.
+    const first = b.payoutEvent(ws[0]!, 0n, { authNonces: nonces });
+    const second = { ...first, eventIndex: 1, id: `${first.id}x` };
+    expect(await b.ingest([first, second])).toEqual(['settled', 'settled']);
+    for (const w of ws) expect((await b.reload(w)).status).toBe('confirmed');
+  });
+
+  it('paid to the issuer settle on the burn event', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n, { destination: b.asset.issuer! });
+    const { nonce } = await b.attempt(w);
+    const event = b.payoutEvent(w, nonce, { type: 'burn', to: null });
+    expect(await b.ingest([event])).toEqual(['settled']);
+  });
+
+  it.each([
+    ['another amount', { amount: 41n }],
+    ['another destination', { to: accountAddress() }],
+    ['another nonce', { authNonces: [12345n] }],
+    ['no authorization by the pool', { authNonces: [] }],
+  ])('are not settled by an outflow with %s', async (_, overrides) => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const { nonce } = await b.attempt(w);
+    expect(await b.ingest([b.payoutEvent(w, nonce, overrides)])).toEqual(['unexpected']);
+    expect((await b.reload(w)).status).toBe('submitted');
+    expect((await balanceOf(b, c.id)).held).toBe(40n);
+  });
+
+  it('are refused without funds, to the pool, to the token, and to nonsense', async () => {
+    const b = await Books.create(db);
+    const [c, other] = [await b.customer(), await b.customer()];
+    await b.deposit(c, 100n);
+    await expect(b.withdraw(c, 100n, { fee: 1n })).rejects.toMatchObject({
+      code: 'insufficient_funds',
+    });
+    for (const destination of [b.tenant.account, other.address]) {
+      await expect(b.withdraw(c, 1n, { destination })).rejects.toMatchObject({
+        code: 'use_internal_transfer',
+      });
+    }
+    for (const destination of [b.asset.contract, 'nonsense', '']) {
+      await expect(b.withdraw(c, 1n, { destination })).rejects.toMatchObject({
+        code: 'invalid_destination',
+      });
+    }
+    expect((await balanceOf(b, c.id)).held).toBe(0n);
+  });
+
+  it('never overdraw under concurrency', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const results = await Promise.allSettled(
+      Array.from({ length: 30 }, () => b.withdraw(c, 10n, { fee: 1n })),
+    );
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(9);
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n, held: 99n, available: 1n });
+  });
+
+  it('have at most one live authorization', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => b.attempt(w)));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+  });
+
+  it('cannot fail while a signature is out: the hold would free money that can still leave', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    await b.attempt(w);
+    const fail = () => db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+    expect(await fail()).toBe(false);
+    expect(await balanceOf(b, c.id)).toMatchObject({ held: 40n, available: 60n });
+  });
+
+  it('can be retried or failed only once no event can have been missed', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    const close = () => db.tx((tx) => closeDeadAttempt(tx, w, attempt));
+    const fate = () => attemptFate(db, w, attempt);
+
+    // Proof from before it expired says nothing about what happened after.
+    b.ledger = attempt.expirationLedger - 1;
+    await b.ingest([], b.ledger);
+    expect((await b.reconcile()).status).toBe('ok');
+
+    // The chain is past it, but ingestion is not: an event may be waiting.
+    b.ledger = attempt.expirationLedger + 5;
+    expect(await fate()).toBe('open');
+    expect(await close()).toBe(false);
+
+    // Everything is ingested, but the RPC may have left something out.
+    await b.ingest([], b.ledger);
+    expect(await fate()).toBe('unproven');
+    expect(await close()).toBe(false);
+    expect((await b.reconcile(-40n)).status).toBe('mismatch');
+    expect(await fate()).toBe('unproven');
+    expect(await close()).toBe(false);
+
+    expect((await b.reconcile()).status).toBe('ok');
+    expect(await fate()).toBe('dead');
+    expect(await close()).toBe(true);
+    expect(await close()).toBe(false);
+    expect((await b.reload(w)).status).toBe('pending');
+    expect(await liveAttempt(db, w.id)).toBeNull();
+    expect((await balanceOf(b, c.id)).held).toBe(40n);
+
+    // Now it may fail for good, and the hold is released.
+    await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'expired', message: 'never landed' }));
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n, held: 0n });
+    expect((await b.outbox()).at(-1)).toMatchObject({
+      type: 'withdrawal.failed',
+      data: { withdrawal_id: w.id, error: { code: 'expired' } },
+    });
+  });
+
+  it('do not use up an attempt that no submitter ever took', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const expire = async (attempt: Awaited<ReturnType<Books['attempt']>>) => {
+      b.ledger = attempt.expirationLedger;
+      await b.ingest([], b.ledger);
+      await b.reconcile();
+      expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(true);
+    };
+    const unavailable = await b.attempt(w, 5);
+    for (let i = 0; i < 3; i++) {
+      await recordOutcome(db, unavailable.id, { outcome: 'unavailable', error: 'busy' });
+    }
+    await expire(unavailable);
+    expect(await countAttempts(db, w.id)).toBe(0);
+
+    const taken = await b.attempt(w, 5);
+    await recordOutcome(db, taken.id, { outcome: 'unknown' });
+    await recordOutcome(db, taken.id, { outcome: 'unavailable' });
+    await expire(taken);
+    expect(await countAttempts(db, w.id)).toBe(1);
+
+    // Its process died before recording anything: it may have been sent.
+    await expire(await b.attempt(w, 5));
+    expect(await countAttempts(db, w.id)).toBe(2);
+  });
+
+  it('that landed in the very last valid ledger are not mistaken for expired', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    const event = b.payoutEvent(w, attempt.nonce, { ledger: attempt.expirationLedger });
+    await b.ingest([event], attempt.expirationLedger);
+    await b.reconcile();
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(false);
+    expect((await b.reload(w)).status).toBe('confirmed');
+  });
+
+  it('ask for a reconciliation, but not again and again', async () => {
+    const b = await Books.create(db);
+    const heard: string[] = [];
+    const stop = new AbortController();
+    db.listen('muxledger_reconcile', (payload) => heard.push(payload), stop.signal);
+    await new Promise((r) => setTimeout(r, 300));
+    const ask = async (seconds?: number) => {
+      heard.length = 0;
+      await requestReconciliation(
+        db,
+        b.tenant.id,
+        seconds === undefined ? {} : { unlessSince: { assetId: b.asset.id, seconds } },
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      return heard.filter((t) => t === b.tenant.id).length;
+    };
+    expect(await ask(60)).toBe(1);
+    await b.reconcile();
+    expect(await ask(60)).toBe(0);
+    expect(await ask(0)).toBe(1);
+    expect(await ask()).toBe(1);
+    stop.abort();
+  });
+
+  it('whose event was missed are booked when ingestion is rewound', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const funding = await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    const event = b.payoutEvent(w, attempt.nonce);
+    b.ledger = attempt.expirationLedger + 1;
+    await b.ingest([], b.ledger);
+    await b.reconcile(-40n);
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(false);
+
+    const rewind = (ledger: number) => db.tx((tx) => rewindCursor(tx, b.tenant.id, ledger));
+    expect(await rewind(b.ledger + 1)).toBe(false);
+    expect(await rewind(1_000)).toBe(true);
+    expect(await attemptFate(db, w, attempt)).toBe('open');
+    expect(await b.ingest([funding, event], b.ledger)).toEqual(['duplicate', 'settled']);
+    expect((await b.reload(w)).status).toBe('confirmed');
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 60n, held: 0n });
+    expect((await b.reconcile()).status).toBe('ok');
+  });
+
+  it('are leased to one worker at a time and re-leased after a crash', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const created = await Promise.all(Array.from({ length: 6 }, () => b.withdraw(c, 1n)));
+    const mine = new Set(created.map((w) => w.id));
+    const lease = async (leaseSeconds = 60) =>
+      (await leaseWithdrawals(db, { limit: 100, leaseSeconds })).filter((w) => mine.has(w.id));
+
+    const batches = await Promise.all([lease(), lease(), lease()]);
+    const ids = batches.flat().map((w) => w.id);
+    expect(ids).toHaveLength(6);
+    expect(new Set(ids).size).toBe(6);
+    expect(await lease()).toEqual([]);
+
+    // A worker that is still at it keeps its lease; one that gave it back cannot.
+    await extendLease(db, ids[1]!, 60);
+    expect(await lease()).toEqual([]);
+    await releaseWithdrawal(db, ids[0]!, 0);
+    await extendLease(db, ids[0]!, 60);
+    expect((await lease(0)).map((w) => w.id)).toEqual([ids[0]]);
+    // That lease has already run out, as if its worker had died.
+    expect((await lease()).map((w) => w.id)).toEqual([ids[0]]);
+  });
+
+  it('stop when paused, except those already signed', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const signed = await b.withdraw(c, 1n);
+    await b.attempt(signed);
+    const queued = await b.withdraw(c, 1n);
+    await db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, 'drill', 'ops'));
+
+    await expect(b.withdraw(c, 1n)).rejects.toMatchObject({ code: 'withdrawals_paused' });
+    await expect(b.attempt(queued)).rejects.toThrow('attempt refused');
+    const leased = (await leaseWithdrawals(db, { limit: 100, leaseSeconds: 1 })).map((w) => w.id);
+    expect(leased).toContain(signed.id);
+    expect(leased).not.toContain(queued.id);
+
+    expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops'))).toBe(true);
+    await b.attempt(queued);
+  });
+});
+
+describe('unexpected outflows', () => {
+  it.each(['clawback', 'burn', 'transfer'] as const)(
+    'by %s debit suspense, alert and trip the breaker',
+    async (type) => {
+      const b = await Books.create(db);
+      const c = await b.customer();
+      await b.deposit(c, 100n);
+      const event = b.event({
+        type,
+        from: b.tenant.account,
+        to: type === 'transfer' ? accountAddress() : null,
+        amount: 30n,
+        authNonces: [],
+      });
+      expect(await b.ingest([event])).toEqual(['unexpected']);
+      // The customer is not silently charged; the business sees a shortfall.
+      expect((await balanceOf(b, c.id)).balance).toBe(100n);
+      expect(await totals(b)).toMatchObject({ suspense: -30n, world: -70n });
+      expect((await b.outbox()).at(-1)).toMatchObject({
+        type: 'outflow.unexpected',
+        data: { kind: type, amount: '30', withdrawals_paused: true },
+      });
+      expect((await b.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+      expect(await b.ingest([event])).toEqual(['duplicate']);
+    },
+  );
+
+  it('alert without pausing when the tenant opted out', async () => {
+    const b = await Books.create(db);
+    await updateTenant(db, b.tenant.id, { pauseOnAlert: false });
+    const event = b.event({
+      type: 'clawback',
+      from: b.tenant.account,
+      to: null,
+      amount: 1n,
+      authNonces: [],
+    });
+    await b.ingest([event]);
+    expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
+    expect((await b.outbox()).at(-1)).toMatchObject({
+      type: 'outflow.unexpected',
+      data: { withdrawals_paused: false },
+    });
+  });
+
+  it('from the pool to itself are both an outflow and a deposit, and net to zero', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const event = b.event({
+      from: b.tenant.account,
+      to: b.tenant.account,
+      toMuxedId: c.muxedId,
+      amount: 10n,
+      authNonces: [],
+    });
+    expect(await b.ingest([event])).toEqual(['unexpected', 'credited']);
+    expect(await totals(b)).toMatchObject({ customers: 110n, suspense: -10n, world: -100n });
+  });
+});
+
+describe('opening balances', () => {
+  it('are booked to suspense, and earlier events are not booked again', async () => {
+    const b = await Books.create(db, { openingBalance: 500n });
+    const c = await b.customer();
+    expect(await totals(b)).toMatchObject({ suspense: 500n, world: -500n });
+    const before = b.event({ amount: 5n, toMuxedId: c.muxedId, ledger: b.asset.openingLedger });
+    const after = b.event({ amount: 7n, toMuxedId: c.muxedId });
+    expect(await b.ingest([before, after])).toEqual(['ignored', 'credited']);
+    expect(await ledgerTotalAt(db, b.tenant.id, b.asset.id, b.ledger)).toBe(507n);
+  });
+
+  it('rewind ingestion, and win against a page that was read before', async () => {
+    const b = await Books.create(db);
+    b.ledger = 2_000;
+    await b.ingest([]);
+    const stale = await getCursor(db, b.tenant.id, 'main');
+    await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1_990,
+      }),
+    );
+    expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(1_990);
+    const moved = await db.tx((tx) =>
+      advanceCursor(tx, {
+        tenantId: b.tenant.id,
+        stream: 'main',
+        from: stale.cursor,
+        to: endOfLedgerCursor(2_001),
+        ledgerSeq: 2_001,
+        latestLedger: 2_001,
+      }),
+    );
+    expect(moved).toBe(false);
+  });
+});
+
+describe('reconciliation', () => {
+  const run = (b: Books, onChain: bigint, ledgerSeq = b.ledger) =>
+    recordReconciliation(db, b.asset, { onChain, ledgerSeq });
+
+  it('compares both sides as of one ledger', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const at = b.ledger;
+    await b.deposit(c, 11n);
+    const w = await b.withdraw(c, 40n);
+    const { nonce } = await b.attempt(w);
+    await b.ingest([b.payoutEvent(w, nonce)]);
+
+    expect(await ledgerTotalAt(db, b.tenant.id, b.asset.id, at - 1)).toBe(0n);
+    expect(await run(b, 100n, at)).toMatchObject({ status: 'ok', difference: 0n });
+    expect(await run(b, 111n, at + 1)).toMatchObject({ status: 'ok' });
+    expect(await run(b, 71n)).toMatchObject({ status: 'ok', onChain: 71n, ledgerTotal: 71n });
+  });
+
+  it('is not disturbed by holds, transfers or assignments, which do not touch the chain', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 100n);
+    await b.deposit(null, 50n);
+    await move(b, x.id, y.id, 10n);
+    await b.withdraw(x, 20n);
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
+    await db.tx((tx) =>
+      assignSuspense(tx, b.tenant.id, { id: item!.id, customerId: y.id, actor: 'ops' }),
+    );
+    expect(await run(b, 150n)).toMatchObject({ status: 'ok' });
+  });
+
+  it('alerts and pauses on a new mismatch, not on every run', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const alerts = async () =>
+      (await b.outbox()).filter((e) => e.type === 'reconciliation.mismatch');
+
+    expect(await run(b, 99n)).toMatchObject({ status: 'mismatch', difference: -1n });
+    expect(await alerts()).toMatchObject([
+      { data: { on_chain: '99', ledger_total: '100', difference: '-1', withdrawals_paused: true } },
+    ]);
+    expect((await b.tenantNow()).withdrawalsPausedReason).toContain('mismatch of -1');
+
+    await run(b, 99n);
+    expect(await alerts()).toHaveLength(1);
+    await run(b, 98n);
+    expect(await alerts()).toHaveLength(2);
+    expect(await run(b, 100n)).toMatchObject({ status: 'ok' });
+    // Recovering does not resume payouts by itself: a human should look.
+    expect((await b.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+    await run(b, 98n);
+    expect(await alerts()).toHaveLength(3);
+  });
+});
+
+describe('fees', () => {
+  it('are collected on success and can be moved to a customer', async () => {
+    const b = await Books.create(db);
+    const [c, treasury] = [await b.customer(), await b.customer('treasury')];
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n, { fee: 5n });
+    const { nonce } = await b.attempt(w);
+    await b.ingest([b.payoutEvent(w, nonce)]);
+    await expect(move(b, FEES, treasury.id, 6n)).rejects.toMatchObject({
+      code: 'insufficient_funds',
+    });
+    expect(await move(b, FEES, treasury.id, 5n)).toMatchObject({ fromCustomerId: null });
+    expect(await totals(b)).toMatchObject({ fees: 0n, customers: 60n });
+  });
+});
+
+describe('idempotency', () => {
+  const request = (b: Books, key: string, body: unknown = { a: 1, b: 2 }) => ({
+    tenantId: b.tenant.id,
+    key,
+    method: 'POST',
+    path: '/v1/customers',
+    body,
+  });
+
+  it('runs a mutation once and replays the response, even when racing', async () => {
+    const b = await Books.create(db);
+    let runs = 0;
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        idempotent(db, request(b, 'k'), async (tx) => {
+          runs += 1;
+          const c = await createCustomer(tx, b.tenant.id, 'once');
+          return { status: 201, body: { id: c.id } };
+        }),
+      ),
+    );
+    expect(runs).toBe(1);
+    expect(results.filter((r) => !r.replayed)).toHaveLength(1);
+    expect(new Set(results.map((r) => JSON.stringify(r.body))).size).toBe(1);
+  });
+
+  it('refuses a different request under the same key, but not a reordered one', async () => {
+    const b = await Books.create(db);
+    const ok = async () => ({ status: 200, body: {} });
+    await idempotent(db, request(b, 'k'), ok);
+    await expect(idempotent(db, request(b, 'k', { a: 1, b: 3 }), ok)).rejects.toMatchObject({
+      code: 'idempotency_key_reused',
+    });
+    await expect(
+      idempotent(db, { ...request(b, 'k'), path: '/v1/transfers' }, ok),
+    ).rejects.toMatchObject({ code: 'idempotency_key_reused' });
+    expect((await idempotent(db, request(b, 'k', { b: 2, a: 1 }), ok)).replayed).toBe(true);
+    // Keys belong to a tenant.
+    const other = await Books.create(db);
+    expect((await idempotent(db, request(other, 'k'), ok)).replayed).toBe(false);
+  });
+
+  it('forgets a mutation that was refused', async () => {
+    const b = await Books.create(db);
+    await expect(
+      idempotent(db, request(b, 'k'), async (tx) => {
+        await createCustomer(tx, b.tenant.id, 'rolled-back');
+        throw new Error('refused');
+      }),
+    ).rejects.toThrow('refused');
+    const retry = await idempotent(db, request(b, 'k'), async (tx) => {
+      await createCustomer(tx, b.tenant.id, 'rolled-back');
+      return { status: 201, body: {} };
+    });
+    expect(retry.replayed).toBe(false);
+  });
+});
+
+describe('adjustments', () => {
+  const fix = (b: Books, from: string, to: string, amount: bigint) =>
+    db.tx((tx) =>
+      adjust(tx, b.tenant.id, {
+        asset: b.asset.id,
+        from,
+        to,
+        amount,
+        reason: 'INC-1',
+        actor: 'cli:ops',
+      }),
+    );
+  const refused = { code: 'insufficient_funds' };
+
+  it('give an opening balance its owners', async () => {
+    const b = await Books.create(db, { openingBalance: 100n });
+    const c = await b.customer();
+    const { txnId } = await fix(b, 'suspense', c.id, 70n);
+    await fix(b, 'suspense', 'fees', 30n);
+    await expect(fix(b, 'suspense', c.id, 1n)).rejects.toMatchObject(refused);
+    expect(await totals(b)).toMatchObject({ customers: 70n, suspense: 0n, fees: 30n });
+
+    // A new entry, announced nowhere but on the record.
+    const [entry] = await customerEntries(db, b.tenant.id, c.id, { limit: 1 });
+    expect(entry).toMatchObject({ reason: 'adjust', amount: 70n, txnId, ledgerSeq: null });
+    const { rows } = await db.query(
+      `SELECT actor, action, detail FROM audit_log WHERE tenant_id = $1 AND target = $2`,
+      [b.tenant.id, txnId],
+    );
+    expect(rows).toEqual([
+      {
+        actor: 'cli:ops',
+        action: 'ledger.adjusted',
+        detail: { asset: 'USDC', from: 'suspense', to: c.id, amount: '70', reason: 'INC-1' },
+      },
+    ]);
+    // What the pool should hold is none of its business.
+    expect(await ledgerTotalAt(db, b.tenant.id, b.asset.id, b.ledger)).toBe(100n);
+  });
+
+  it('settle the shortfall after a clawback', async () => {
+    const b = await Books.create(db);
+    const [c, waiting] = [await b.customer(), 25n];
+    await b.deposit(c, 100n);
+    await b.deposit(null, waiting);
+    const event = b.event({
+      type: 'clawback',
+      from: b.tenant.account,
+      to: null,
+      amount: 40n,
+      authNonces: [],
+    });
+    await b.ingest([event]);
+    expect(await totals(b)).toMatchObject({ customers: 100n, suspense: waiting - 40n });
+
+    await expect(fix(b, c.id, 'suspense', 101n)).rejects.toMatchObject(refused);
+    await fix(b, c.id, 'suspense', 40n);
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 60n });
+    expect(await totals(b)).toMatchObject({ customers: 60n, suspense: waiting });
+    expect((await b.reconcile()).status).toBe('ok');
+
+    // The rest of suspense belongs to whoever sent it, and can still be assigned.
+    await expect(fix(b, 'suspense', 'fees', 1n)).rejects.toMatchObject(refused);
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
+    await db.tx((tx) =>
+      assignSuspense(tx, b.tenant.id, { id: item!.id, customerId: c.id, actor: 'ops' }),
+    );
+    expect(await totals(b)).toMatchObject({ customers: 85n, suspense: 0n });
+  });
+
+  it('never touch what is held, nor overdraw anyone', async () => {
+    const b = await Books.create(db);
+    const [c, other] = [await b.customer(), await b.customer()];
+    await b.deposit(c, 100n);
+    await b.withdraw(c, 90n);
+    await expect(fix(b, c.id, other.id, 11n)).rejects.toMatchObject(refused);
+    await expect(fix(b, 'fees', c.id, 1n)).rejects.toMatchObject(refused);
+    await expect(fix(b, c.id, c.id, 1n)).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(fix(b, c.id, 'world', 1n)).rejects.toMatchObject({ code: 'customer_not_found' });
+    await fix(b, c.id, other.id, 10n);
+    const racing = await Promise.allSettled(
+      Array.from({ length: 5 }, () => fix(b, other.id, 'fees', 3n)),
+    );
+    expect(racing.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+  });
+
+  it('cannot reach another tenant', async () => {
+    const [a, b] = [await Books.create(db), await Books.create(db)];
+    const [mine, theirs] = [await a.customer(), await b.customer()];
+    await a.deposit(mine, 10n);
+    await expect(fix(a, mine.id, theirs.id, 1n)).rejects.toMatchObject({
+      code: 'customer_not_found',
+    });
+  });
+});
+
+describe('outbox', () => {
+  const box = new SecretBox('00'.repeat(32));
+
+  it('is not leased without a webhook, then leased once, then again after a crash', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 1n);
+    const lease = async () =>
+      (await leaseOutbox(db, { limit: 100, leaseSeconds: 60 })).filter(
+        (i) => i.tenantId === b.tenant.id,
+      );
+    expect(await lease()).toEqual([]);
+
+    await setWebhook(db, box, b.tenant.id, { url: 'https://example.com/hook' });
+    const batches = await Promise.all([lease(), lease(), lease()]);
+    expect(batches.flat()).toHaveLength(1);
+    expect(await lease()).toEqual([]);
+    // The dispatcher holding the lease died.
+    await db.query(
+      `UPDATE outbox SET lease_until = now() - interval '1 second' WHERE tenant_id = $1`,
+      [b.tenant.id],
+    );
+    const [item] = await lease();
+    expect(item).toMatchObject({ attempts: 2, event: { type: 'deposit.credited' } });
+    expect(await lease()).toEqual([]);
+
+    await markAttemptFailed(db, item!.id, { status: 500, error: 'HTTP 500', retryInSeconds: 0 });
+    const [retry] = await lease();
+    expect(retry!.event.id).toBe(item!.event.id);
+    await markDelivered(db, retry!.id, 200);
+    expect(await lease()).toEqual([]);
+
+    expect(await redeliver(db, b.tenant.id, retry!.event.id)).toBe(true);
+    expect(await lease()).toHaveLength(1);
+    expect(await redeliver(db, b.tenant.id, 'evt_nope')).toBe(false);
+  });
+
+  it('gives up for good when told to', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 1n);
+    await setWebhook(db, box, b.tenant.id, { url: 'https://example.com/hook' });
+    const lease = async () =>
+      (await leaseOutbox(db, { limit: 100, leaseSeconds: 60 })).filter(
+        (i) => i.tenantId === b.tenant.id,
+      );
+    const [item] = await lease();
+    await markAttemptFailed(db, item!.id, { status: null, error: 'gone', retryInSeconds: null });
+    expect(await lease()).toEqual([]);
+  });
+
+  it('keeps signing with the old secret during rotation', async () => {
+    const b = await Books.create(db);
+    const url = 'https://example.com/hook';
+    const decode = (s: string) => Buffer.from(s.replace('whsec_', ''), 'base64url');
+    const first = await setWebhook(db, box, b.tenant.id, { url });
+    expect((await webhookSecrets(db, box, b.tenant.id)).secrets).toEqual([decode(first)]);
+    const second = await setWebhook(db, box, b.tenant.id, { overlapHours: 1 });
+    expect(await webhookSecrets(db, box, b.tenant.id)).toEqual({
+      url,
+      secrets: [decode(second), decode(first)],
+    });
+    const third = await setWebhook(db, box, b.tenant.id, { overlapHours: 0 });
+    expect((await webhookSecrets(db, box, b.tenant.id)).secrets).toEqual([decode(third)]);
+    // Sealed at rest, and bound to the tenant.
+    const { rows } = await db.query<{ webhook_secret: Buffer }>(
+      'SELECT webhook_secret FROM tenants WHERE id = $1',
+      [b.tenant.id],
+    );
+    expect(rows[0]!.webhook_secret.includes(decode(third))).toBe(false);
+    expect(() => box.open(rows[0]!.webhook_secret, 'webhook-secret:someone-else')).toThrow();
+  });
+});
+
+describe('API keys', () => {
+  it('are stored hashed, scoped and revocable', async () => {
+    const b = await Books.create(db);
+    const { id, key } = await createApiKey(db, {
+      tenantId: b.tenant.id,
+      name: 'backend',
+      scopes: ['read'],
+    });
+    expect(await authenticate(db, key)).toMatchObject({ tenantId: b.tenant.id, scopes: ['read'] });
+    const { rows } = await db.query('SELECT * FROM api_keys WHERE id = $1', [id]);
+    expect(JSON.stringify(rows[0])).not.toContain(key);
+    for (const wrong of ['', 'mxl_', `${key}x`, key.slice(0, -1), key.toUpperCase()]) {
+      expect(await authenticate(db, wrong)).toBeNull();
+    }
+    expect(await revokeApiKey(db, b.tenant.id, id)).toBe(true);
+    expect(await authenticate(db, key)).toBeNull();
+    await expect(
+      createApiKey(db, { tenantId: b.tenant.id, name: 'x', scopes: ['admin' as never] }),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+describe('assets', () => {
+  it('resolve by ID, contract, CODE:ISSUER and unambiguous code', async () => {
+    const b = await Books.create(db);
+    const find = (ref: string) => resolveAsset(db, b.tenant.id, ref);
+    for (const ref of [b.asset.id, b.asset.contract, 'USDC', `USDC:${b.asset.issuer}`]) {
+      expect((await find(ref)).id).toBe(b.asset.id);
+    }
+    for (const ref of ['EURC', `USDC:${accountAddress()}`, '', contractId()]) {
+      await expect(find(ref)).rejects.toMatchObject({ code: 'asset_not_found' });
+    }
+    await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'USDC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1_000,
+      }),
+    );
+    await expect(find('USDC')).rejects.toMatchObject({ code: 'asset_ambiguous' });
+    expect((await find(`USDC:${b.asset.issuer}`)).id).toBe(b.asset.id);
+  });
+});
+
+describe('amounts', () => {
+  it.each(['1', '250000000', '170141183460469231731687303715884105727'])('accept %s', (text) => {
+    expect(parseAmount(text)).toBe(BigInt(text));
+  });
+
+  it.each([
+    '0',
+    '-1',
+    '+1',
+    '01',
+    '1.0',
+    '1e3',
+    '0x10',
+    ' 1',
+    '1 ',
+    '',
+    '1_000',
+    '１',
+    '170141183460469231731687303715884105728',
+    '9'.repeat(40),
+    1,
+    1n,
+    null,
+    undefined,
+    {},
+    ['1'],
+  ])('reject %s', (value) => {
+    expect(() => parseAmount(value as never)).toThrow();
+  });
+});
+
+describe('tenants', () => {
+  it('need a contract address and cannot share one', async () => {
+    const account = contractId();
+    const make = (a: string) =>
+      db.tx((tx) => createTenant(tx, { name: 'x', account: a, startLedger: 1 }));
+    await make(account);
+    await expect(make(account)).rejects.toMatchObject({ code: '23505' });
+    await expect(make(accountAddress())).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+});

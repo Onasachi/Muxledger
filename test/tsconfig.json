@@ -1,0 +1,21 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "noEmit": true,
+    "paths": {
+      "@muxledger/core": ["../packages/core/src/index.ts"],
+      "@muxledger/stellar": ["../packages/stellar/src/index.ts"],
+      "@muxledger/ingestor": ["../packages/ingestor/src/index.ts"],
+      "@muxledger/withdrawals": ["../packages/withdrawals/src/index.ts"],
+      "@muxledger/webhooks": ["../packages/webhooks/src/index.ts"],
+      "@muxledger/reconciler": ["../packages/reconciler/src/index.ts"],
+      "@muxledger/api": ["../packages/api/src/index.ts"],
+      "@muxledger/sdk": ["../packages/sdk-js/src/index.ts"]
+    }
+  },
+  "include": ["**/*.ts", "../packages/*/src/**/*.test.ts", "../vitest.config.ts"]
+}

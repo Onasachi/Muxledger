@@ -1,0 +1,113 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { type Database, SecretBox, setWebhook } from '@muxledger/core';
+import { WebhookDispatcher } from '@muxledger/webhooks';
+import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { createDatabase } from '../helpers/db.js';
+import { Books } from '../helpers/fixtures.js';
+import { eventually } from '../helpers/system.js';
+
+const box = new SecretBox('11'.repeat(32));
+const silent = { info() {}, warn() {}, error() {} };
+
+let db: Database;
+let drop: () => Promise<void>;
+const servers: Server[] = [];
+beforeEach(async () => {
+  ({ db, drop } = await createDatabase(inject('databaseUrl')));
+});
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    server.close();
+  }
+  await drop();
+});
+
+/** A business whose endpoint answers, or accepts connections and then says nothing. */
+async function business(answers: boolean) {
+  let now = 0;
+  let most = 0;
+  const seen: string[] = [];
+  const server = createServer(async (request, response) => {
+    most = Math.max(most, ++now);
+    request.socket.once('close', () => now--);
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk as Buffer);
+    seen.push(JSON.parse(Buffer.concat(chunks).toString()).id);
+    if (answers) response.writeHead(204, { connection: 'close' }).end();
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const books = await Books.create(db);
+  await setWebhook(db, box, books.tenant.id, {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+  });
+  return { books, seen, most: () => most };
+}
+
+const pending = async (b: Books) =>
+  Number(
+    (
+      await db.query<{ n: string }>(
+        'SELECT count(*) AS n FROM outbox WHERE tenant_id = $1 AND delivered_at IS NULL',
+        [b.tenant.id],
+      )
+    ).rows[0]!.n,
+  );
+
+const dispatcher = (options: { timeoutMs?: number } = {}) =>
+  new WebhookDispatcher({
+    db,
+    box,
+    logger: silent,
+    policy: { allowHttp: true },
+    concurrency: 12,
+    concurrencyPerTenant: 4,
+    ...options,
+  });
+
+describe('a tenant whose endpoint hangs', () => {
+  it('does not delay the webhooks of others', async () => {
+    const hung = await business(false);
+    const fine = await business(true);
+    for (let i = 0; i < 60; i++) await hung.books.deposit(null, 1n);
+
+    const stop = new AbortController();
+    const running = dispatcher({ timeoutMs: 8_000 }).run(stop.signal);
+    await eventually(async () => hung.seen.length === 4, 'the hung tenant to use its share');
+
+    const started = Date.now();
+    for (let i = 0; i < 30; i++) await fine.books.deposit(null, 1n);
+    await eventually(async () => (await pending(fine.books)) === 0, 'the others to be served');
+    expect(Date.now() - started).toBeLessThan(6_000);
+    expect(fine.seen).toHaveLength(30);
+
+    // It never had more than its share, and nothing of it was lost.
+    expect(hung.most()).toBe(4);
+    expect(await pending(hung.books)).toBe(60);
+    stop.abort();
+    await running;
+  }, 30_000);
+});
+
+it('a tenant alone gets everything, once each', async () => {
+  const b = await business(true);
+  for (let i = 0; i < 50; i++) await b.books.deposit(null, 1n);
+  while ((await pending(b.books)) > 0) await dispatcher().dispatchOnce();
+  expect(b.seen).toHaveLength(50);
+  expect(new Set(b.seen).size).toBe(50);
+  expect(b.most()).toBeLessThanOrEqual(4);
+});
+
+it('several dispatchers share the work without repeating it', async () => {
+  const b = await business(true);
+  for (let i = 0; i < 80; i++) await b.books.deposit(null, 1n);
+  const stop = new AbortController();
+  const all = [1, 2, 3].map(() => dispatcher().run(stop.signal));
+  await eventually(async () => (await pending(b.books)) === 0, 'delivery');
+  stop.abort();
+  await Promise.all(all);
+  expect(b.seen).toHaveLength(80);
+  expect(new Set(b.seen).size).toBe(80);
+}, 30_000);

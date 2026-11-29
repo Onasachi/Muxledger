@@ -1,0 +1,199 @@
+import { randomBytes } from 'node:crypto';
+import {
+  type Asset,
+  advanceCursor,
+  type Booking,
+  beginAttempt,
+  bookEvent,
+  type Customer,
+  createAsset,
+  createCustomer,
+  createTenant,
+  type Database,
+  getCursor,
+  getTenant,
+  getWithdrawal,
+  ledgerTotalAt,
+  type PoolEvent,
+  recordReconciliation,
+  requestWithdrawal,
+  resolveAsset,
+  type Tenant,
+  type Withdrawal,
+} from '@muxledger/core';
+import { endOfLedgerCursor, formatEventId, randomNonce } from '@muxledger/stellar';
+import { hash, Keypair, StrKey } from '@stellar/stellar-sdk';
+
+export const contractId = () => StrKey.encodeContract(randomBytes(32));
+export const accountAddress = () => Keypair.random().publicKey();
+
+/** A tenant with one asset, and a fake chain that emits events into its books. */
+export class Books {
+  /** Tip of the fake chain. */
+  ledger = 1_000;
+  #events = 0;
+
+  constructor(
+    readonly db: Database,
+    readonly tenant: Tenant,
+    readonly asset: Asset,
+  ) {}
+
+  static async create(db: Database, options: { openingBalance?: bigint } = {}): Promise<Books> {
+    const issuer = accountAddress();
+    return db.tx(async (tx) => {
+      const tenant = await createTenant(tx, {
+        name: 'Acme',
+        account: contractId(),
+        startLedger: 1_000,
+      });
+      const asset = await createAsset(tx, {
+        tenantId: tenant.id,
+        contract: contractId(),
+        code: 'USDC',
+        issuer,
+        decimals: 7,
+        openingBalance: options.openingBalance ?? 0n,
+        openingLedger: 1_000,
+      });
+      return new Books(db, tenant, asset);
+    });
+  }
+
+  customer(ref = `user_${randomBytes(4).toString('hex')}`): Promise<Customer> {
+    return this.db.tx((tx) => createCustomer(tx, this.tenant.id, ref));
+  }
+
+  /** A new event on the fake chain, in a new ledger. */
+  event(overrides: Partial<PoolEvent> & { amount: bigint }): PoolEvent {
+    this.ledger += 1;
+    const n = ++this.#events;
+    const base: PoolEvent = {
+      type: 'transfer',
+      from: accountAddress(),
+      to: this.tenant.account,
+      toMuxedId: null,
+      hasUnusableMuxedId: false,
+      asset: `USDC:${this.asset.issuer}`,
+      amount: 0n,
+      ledger: this.ledger,
+      id: '',
+      txHash: Buffer.from(hash(`${this.tenant.id}:${n}`)).toString('hex'),
+      opIndex: 0,
+      eventIndex: 0,
+      closedAt: new Date(1_800_000_000_000 + this.ledger * 1_000),
+      token: this.asset.contract,
+      authNonces: null,
+    };
+    const event = { ...base, ...overrides };
+    return {
+      ...event,
+      id:
+        event.id || formatEventId({ ledger: event.ledger, tx: 1, op: 0, event: event.eventIndex }),
+    };
+  }
+
+  async book(event: PoolEvent): Promise<Booking[]> {
+    return this.db.tx(async (tx) =>
+      bookEvent(tx, this.tenant, await resolveAsset(tx, this.tenant.id, this.asset.id), event),
+    );
+  }
+
+  /** Books events and moves the cursor to the tip, in one transaction, like the ingestor. */
+  async ingest(events: PoolEvent[], through = this.ledger): Promise<Booking[]> {
+    return this.db.tx(async (tx) => {
+      const { cursor } = await getCursor(tx, this.tenant.id, 'main');
+      const asset = await resolveAsset(tx, this.tenant.id, this.asset.id);
+      const bookings: Booking[] = [];
+      for (const event of events)
+        bookings.push(...(await bookEvent(tx, this.tenant, asset, event)));
+      await advanceCursor(tx, {
+        tenantId: this.tenant.id,
+        stream: 'main',
+        from: cursor,
+        to: endOfLedgerCursor(through),
+        ledgerSeq: through,
+        latestLedger: this.ledger,
+      });
+      return bookings;
+    });
+  }
+
+  async deposit(customer: Customer | null, amount: bigint): Promise<PoolEvent> {
+    const event = this.event({ amount, toMuxedId: customer?.muxedId ?? null });
+    await this.ingest([event]);
+    return event;
+  }
+
+  withdraw(
+    customer: Customer,
+    amount: bigint,
+    options: { fee?: bigint; destination?: string; key?: string } = {},
+  ): Promise<Withdrawal> {
+    return this.db.tx((tx) =>
+      requestWithdrawal(tx, this.tenant.id, {
+        customerId: customer.id,
+        asset: this.asset.id,
+        amount,
+        destination: options.destination ?? accountAddress(),
+        idempotencyKey: options.key ?? randomBytes(8).toString('hex'),
+        ...(options.fee !== undefined && { fee: options.fee }),
+      }),
+    );
+  }
+
+  /** Signs an attempt, as the withdrawal worker would. */
+  async attempt(withdrawal: Withdrawal, ttl = 60) {
+    const attempt = await this.db.tx((tx) =>
+      beginAttempt(tx, {
+        withdrawal,
+        nonce: randomNonce(),
+        expirationLedger: this.ledger + ttl,
+        func: 'func',
+        auth: 'auth',
+      }),
+    );
+    if (!attempt) throw new Error('attempt refused');
+    return attempt;
+  }
+
+  /** Records a reconciliation at the tip. The chain agrees, or is off by `difference`. */
+  async reconcile(difference = 0n) {
+    const total = await ledgerTotalAt(this.db, this.tenant.id, this.asset.id, this.ledger);
+    return recordReconciliation(this.db, this.asset, {
+      ledgerSeq: this.ledger,
+      onChain: total + difference,
+    });
+  }
+
+  /** The outflow event a landed attempt produces. */
+  payoutEvent(
+    withdrawal: Withdrawal,
+    nonce: bigint,
+    overrides: Partial<PoolEvent> = {},
+  ): PoolEvent {
+    return this.event({
+      from: this.tenant.account,
+      to: withdrawal.destinationBase,
+      amount: withdrawal.amount,
+      authNonces: [nonce],
+      ...overrides,
+    });
+  }
+
+  reload(withdrawal: Withdrawal): Promise<Withdrawal> {
+    return getWithdrawal(this.db, this.tenant.id, withdrawal.id);
+  }
+
+  tenantNow(): Promise<Tenant> {
+    return getTenant(this.db, this.tenant.id);
+  }
+
+  async outbox(): Promise<{ type: string; data: Record<string, unknown> }[]> {
+    const { rows } = await this.db.query<{ event_type: string; payload: Record<string, unknown> }>(
+      'SELECT event_type, payload FROM outbox WHERE tenant_id = $1 ORDER BY id',
+      [this.tenant.id],
+    );
+    return rows.map((r) => ({ type: r.event_type, data: r.payload }));
+  }
+}
