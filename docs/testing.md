@@ -86,20 +86,24 @@ times in sixty random histories, so most of what it was said to prove, it had ha
 
 ## Large
 
-100,000 customers, 400,000 deposits, 800,000 entries, 200,000 reconciliations in one database. On a
-laptop that was busy with other things, with Postgres in a virtual machine (1.4 ms per round trip):
+100,000 customers, 400,000 deposits, 800,000 entries, 200,000 reconciliations in one database, on a
+laptop, with Postgres in a virtual machine (about a millisecond per round trip):
 
-| What                                       |          |
-| ------------------------------------------ | -------- |
-| Lists, searches, lookups, leases, status   | 1–10 ms  |
-| A transfer, a payout request, a settlement | 10–60 ms |
-| A deposit, in a batch of 200               | 10 ms    |
-| The proof that a payout waits for          | 15 ms    |
-| A reconciliation for the record            | 100 ms   |
-| `verify`                                   | 90 s     |
+| What                                      |            |
+| ----------------------------------------- | ---------- |
+| Lists, searches, lookups, leases, status  | up to 4 ms |
+| A transfer, a payout request              | 17 ms      |
+| A deposit, in a batch of 200              | 2.5 ms     |
+| The proof that a payout waits for         | 4–17 ms    |
+| Comparing 1,000 new events with the chain | 7 ms       |
+| Comparing 400,000 at once                 | 3 s        |
+| A reconciliation for the record           | 30–60 ms   |
+| A digest of the books                     | 4 s        |
+| `verify`                                  | 34 s       |
 
-The first try took 800 ms per deposit, because one lookup read the accounts of all customers. A test
-counts the rows that booking reads since then.
+The first try took 800 ms per deposit, because one lookup read the accounts of all customers. A later one,
+with more checks in the database, became slower with every deposit, because plans that were made when
+tables were empty were kept. Tests count the rows that operations read since then.
 
 ## The Relayer
 
