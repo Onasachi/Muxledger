@@ -44,13 +44,16 @@ export interface ContractInstanceInfo {
   exists: boolean;
   isStellarAsset: boolean;
   wasmHash: string | null;
+  /** When the instance is archived unless it is touched, and the ledger this was read at. */
+  liveUntilLedger: number | null;
+  ledger: number;
 }
 
 export async function readContractInstance(
   rpc: RpcClient,
   contractId: string,
 ): Promise<ContractInstanceInfo> {
-  const { entries } = await rpc.getLedgerEntries([
+  const { entries, latestLedger } = await rpc.getLedgerEntries([
     xdr.LedgerKey.contractData(
       new xdr.LedgerKeyContractData({
         contract: new Address(contractId).toScAddress(),
@@ -61,14 +64,65 @@ export async function readContractInstance(
   ]);
   const data = entries[0]?.data;
   if (data?.type !== 'contractData' || data.contractData.val.type !== 'scvContractInstance') {
-    return { exists: false, isStellarAsset: false, wasmHash: null };
+    return {
+      exists: false,
+      isStellarAsset: false,
+      wasmHash: null,
+      liveUntilLedger: null,
+      ledger: latestLedger,
+    };
   }
   const { executable } = data.contractData.val.instance;
   return {
     exists: true,
     isStellarAsset: executable.type === 'contractExecutableStellarAsset',
     wasmHash: executable.type === 'contractExecutableWasm' ? executable.wasmHash.toString() : null,
+    liveUntilLedger: entries[0]?.liveUntilLedger ?? null,
+    ledger: latestLedger,
   };
+}
+
+/** Names of the functions that contract code exports. */
+export async function readContractExports(rpc: RpcClient, wasmHash: string): Promise<Set<string>> {
+  const { entries } = await rpc.getLedgerEntries([
+    xdr.LedgerKey.contractCode(
+      new xdr.LedgerKeyContractCode({ hash: new xdr.Hash(Buffer.from(wasmHash, 'hex')) }),
+    ),
+  ]);
+  const data = entries[0]?.data;
+  if (data?.type !== 'contractCode') throw new Error(`no code ${wasmHash} on this network`);
+  return wasmExports(data.contractCode.code);
+}
+
+/** Reads the export section of a WebAssembly module, without running or compiling it. */
+export function wasmExports(code: Uint8Array): Set<string> {
+  let at = 8; // magic and version
+  const u32 = () => {
+    let value = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = code[at++];
+      if (byte === undefined || shift > 28) throw new Error('not a WebAssembly module');
+      value |= (byte & 0x7f) << shift;
+      if (byte < 0x80) return value >>> 0;
+    }
+  };
+  const names = new Set<string>();
+  while (at < code.length) {
+    const section = code[at++];
+    const size = u32();
+    if (section !== 7) {
+      at += size;
+      continue;
+    }
+    for (let left = u32(); left > 0; left--) {
+      const length = u32();
+      names.add(Buffer.from(code.subarray(at, at + length)).toString());
+      at += length + 1; // the name, and what kind of thing it is
+      u32();
+    }
+    break;
+  }
+  return names;
 }
 
 export interface TokenBalance {

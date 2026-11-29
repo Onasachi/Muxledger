@@ -24,7 +24,13 @@ Keep an eye on the XLM of the fee accounts, and on RPC errors (`ingest_errors_to
 
 ```sh
 muxledger verify               # re-derives every balance from its entries
-muxledger doctor               # network, keys, limits, lag
+muxledger doctor               # network, keys, limits, lag, how long contracts live
+```
+
+## Every quarter
+
+```sh
+muxledger account extend C...  # contracts that are archived come back when used, but cost more
 ```
 
 ## Runbooks
@@ -60,17 +66,24 @@ muxledger doctor               # network, keys, limits, lag
 | `clawback`         | The issuer took it back. Talk to them.               |
 | `transfer`, `burn` | An admin moved it, or **the operator key is stolen** |
 
-If no admin did it, assume the key. The attacker can spend up to the rolling limit, so be quick:
+If no admin did it, assume the key. The attacker can spend up to the rolling limit, again and again as
+it frees up, so be quick. **Any one guardian** can stop everything but the admins:
 
 ```sh
-muxledger admin build remove-rule --account C... --rule 1 > stop.json   # one per token
+muxledger account freeze C... --key-env MY_GUARDIAN_KEY
+```
+
+Then, with the admins and in their own time, take the key out of every rule. Entries that were signed
+while it was exposed stay valid for up to half a year, so a frozen account is not a finished incident:
+
+```sh
+muxledger admin build remove-rule --account C... --rule 1 > stop.json   # one per payout rule
 muxledger admin sign stop.json --key-env ADMIN_1                         # m admins
 muxledger admin submit stop.json
 ```
 
-That ends the operator's power over that token. Then make a new key and add the token again with
-`admin build add-token`. The shortfall sits in suspense as a negative balance until you decide who
-bears it:
+Make a new key, add the tokens again with `admin build add-token`, and `admin build unfreeze`. The
+shortfall sits in suspense as a negative balance until you decide who bears it:
 
 ```sh
 muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --reason "INC-13"
@@ -141,7 +154,8 @@ make it quiet. Rotating by replacing the rule (`remove-rule`, `add-token`) is ju
 ### An admin key is lost
 
 `admin build remove-signer --rule 0` and `add-signer --rule 0`, signed by the threshold of the
-others. The command refuses to leave fewer admins than the threshold. If more are lost than the
+others. The contract refuses to leave fewer admins than the threshold, whoever asks and in whatever
+order. If more are lost than the
 threshold allows, **nobody can ever change anything again**, and only payouts within the limits
 remain possible. This is why 2 of 3 and not 2 of 2.
 

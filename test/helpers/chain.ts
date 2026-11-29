@@ -245,11 +245,13 @@ export class Chain {
   async deployPool(tokens: string[], limits: Partial<PayoutLimits> = {}): Promise<TestPool> {
     const operator = Keypair.random();
     const admins = [Keypair.random(), Keypair.random(), Keypair.random()];
+    const guardian = await this.fundedAccount();
     const deployed = await deployPooledAccount(this.context(), artifacts(), this.shared, {
       admins: admins.map((a) => a.rawPublicKey()),
       adminThreshold: 2,
       operator: operator.rawPublicKey(),
       salt: hash(Keypair.random().publicKey()),
+      guardians: [guardian.publicKey()],
       payouts: tokens.map((token) => ({
         token,
         limits: {
@@ -265,6 +267,7 @@ export class Chain {
       address: deployed.account,
       operator,
       admins,
+      guardian,
       ruleOf: (token) => deployed.rules.find((r) => r.token === token)!.ruleId,
     };
   }
@@ -281,6 +284,7 @@ export interface TestPool {
   address: string;
   operator: Keypair;
   admins: Keypair[];
+  guardian: Keypair;
   ruleOf(token: string): number;
 }
 

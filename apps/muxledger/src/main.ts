@@ -21,8 +21,10 @@ Run
 Set up a business
   operator show <reference>           address of an operator key, and proof that it signs
   account deploy --admin G.. --admin G.. --threshold 2 --operator G..
-                 --payout ASSET=${account.DESCRIBE_LIMITS}
-  account show <account>
+                 --payout ASSET=${account.DESCRIBE_LIMITS} [--guardian G..]
+  account show <account>              who can move money, and whose code decides it
+  account freeze <account> --key-env NAME   as a guardian: only admins can act from then on
+  account extend <account> [--days 120]     keep its contracts from being archived
   tenant create --name N --account C.. [--operator-key REF]
   tenant list
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
@@ -45,7 +47,7 @@ Operate
 Admin operations (m-of-n, signed offline)
   admin build <${account.ADMIN_ACTIONS.join('|')}> ...
   admin show <intent-file>
-  admin sign <intent-file> --key-env NAME
+  admin sign <intent-file> --key-env NAME [--yes yes]
   admin submit <intent-file>
 
   keygen                              a new ed25519 key pair
@@ -79,6 +81,8 @@ const COMMANDS: Record<string, Command> = {
   'webhook rotate': tenants.webhookRotate,
   'account deploy': account.accountDeploy,
   'account show': account.accountShow,
+  'account freeze': account.accountFreeze,
+  'account extend': account.accountExtend,
   'admin build': account.adminBuild,
   'admin show': account.adminShow,
   'admin sign': account.adminSign,

@@ -69,11 +69,22 @@ export interface Simulation {
 export function parseSimulation(result: SimulateResult): Simulation {
   if (result.error !== undefined) throw new SimulationError(result.error);
   const first = result.results?.[0];
-  if (!first || !result.transactionData) throw new Error('simulation returned no result');
+  if (!first) throw new Error('simulation returned no result');
   return {
+    ...parseResources(result),
     ledger: result.latestLedger,
     value: xdr.ScVal.fromXdr(first.xdr, 'base64'),
     auth: (first.auth ?? []).map((a) => xdr.SorobanAuthorizationEntry.fromXdr(a, 'base64')),
+  };
+}
+
+/** What a transaction needs to declare. Some operations have nothing else to report. */
+export function parseResources(
+  result: SimulateResult,
+): Pick<Simulation, 'transactionData' | 'minResourceFee'> {
+  if (result.error !== undefined) throw new SimulationError(result.error);
+  if (!result.transactionData) throw new Error('simulation returned no result');
+  return {
     transactionData: xdr.SorobanTransactionData.fromXdr(result.transactionData, 'base64'),
     minResourceFee: BigInt(result.minResourceFee ?? '0'),
   };

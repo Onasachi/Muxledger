@@ -155,7 +155,9 @@ export class DirectSubmitter implements Submitter {
  * Between simulation and inclusion another payout may grow the policy's usage
  * record by a bucket. Without headroom that alone would make this one fail.
  */
-export function withHeadroom(simulation: Simulation): xdr.SorobanTransactionData {
+export function withHeadroom(
+  simulation: Pick<Simulation, 'transactionData'>,
+): xdr.SorobanTransactionData {
   const { resources, resourceFee } = simulation.transactionData;
   return new SorobanDataBuilder(simulation.transactionData)
     .setResources(

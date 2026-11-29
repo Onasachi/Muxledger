@@ -4,6 +4,7 @@ import {
   hash,
   type Keypair,
   Operation,
+  SorobanDataBuilder,
   StrKey,
   TransactionBuilder,
   xdr,
@@ -11,12 +12,17 @@ import {
 import { readContractInstance } from './asset.js';
 import { sleep } from './retry.js';
 import type { RpcClient } from './rpc.js';
-import { parseSimulation } from './simulate.js';
+import { parseResources, parseSimulation } from './simulate.js';
 import {
+  ADMIN_RULE_ID,
+  type ContextRule,
   externalSignerScVal,
   type PayoutLimits,
   payoutLimitsScVal,
   readContextRules,
+  readGuardians,
+  readPayoutStatus,
+  readThreshold,
 } from './smart-account.js';
 import { readSequence, withHeadroom } from './submit/direct.js';
 
@@ -35,6 +41,8 @@ export async function sendAndWait(params: {
   networkPassphrase: string;
   source: Keypair;
   operation: xdr.Operation;
+  /** The footprint, for operations that do not imply one. */
+  sorobanData?: xdr.SorobanTransactionData;
   timeoutSeconds?: number;
 }): Promise<TxResult> {
   const { rpc, networkPassphrase, source, operation, timeoutSeconds = 60 } = params;
@@ -49,8 +57,11 @@ export async function sendAndWait(params: {
       .setTimeout(timeoutSeconds)
       .build();
 
-  let tx = build(operation);
-  if (operation.body.type === 'invokeHostFunction') {
+  let tx = build(operation, params.sorobanData);
+  if (params.sorobanData) {
+    const simulated = parseResources(await rpc.simulateTransaction(tx.toXdr()));
+    tx = build(operation, withHeadroom(simulated));
+  } else if (operation.body.type === 'invokeHostFunction') {
     const simulated = parseSimulation(await rpc.simulateTransaction(tx.toXdr()));
     const { hostFunction, auth } = operation.body.invokeHostFunctionOp;
     tx = build(
@@ -210,6 +221,8 @@ export interface PooledAccountConfig {
   /** ed25519 public key of the MuxLedger operator. */
   operator: Uint8Array;
   payouts: { token: string; limits: PayoutLimits }[];
+  /** `G...` or `C...` addresses that can freeze the account, and do nothing else. */
+  guardians: string[];
   /** Distinguishes several accounts of one deployer, e.g. environments. */
   salt: Uint8Array;
 }
@@ -257,11 +270,20 @@ export async function deployPooledAccount(
       map([[address(shared.thresholdPolicy), threshold]]),
       signers([config.operator]),
       map(payouts),
+      xdr.ScVal.scvVec(config.guardians.map(address)),
     ],
   });
 
   // Read the rules back rather than assuming the order the constructor used.
   const rules = await readContextRules(ctx.rpc, ctx.networkPassphrase, deployed.address);
+  if (!deployed.created) {
+    const differences = await differencesFrom(ctx, deployed.address, rules, config);
+    if (differences.length > 0) {
+      throw new Error(
+        `${deployed.address} already exists and is configured differently: ${differences.join('; ')}`,
+      );
+    }
+  }
   return {
     account: deployed.address,
     created: deployed.created,
@@ -271,4 +293,96 @@ export async function deployPooledAccount(
       return { token, ruleId: rule.id };
     }),
   };
+}
+
+/**
+ * Extends the life of a contract's instance and code to at least `ledgers` from now. Does
+ * nothing, and returns null, if they live that long already.
+ */
+export async function extendContract(
+  ctx: DeployContext & { contract: string; ledgers: number },
+): Promise<TxResult | null> {
+  const { rpc, networkPassphrase, source, contract, ledgers } = ctx;
+  const { wasmHash } = await readContractInstance(rpc, contract);
+  if (!wasmHash) throw new Error(`${contract} does not exist`);
+  const keys = [
+    xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: new Address(contract).toScAddress(),
+        key: xdr.ScVal.scvLedgerKeyContractInstance(),
+        durability: xdr.ContractDataDurability.persistent,
+      }),
+    ),
+    xdr.LedgerKey.contractCode(
+      new xdr.LedgerKeyContractCode({ hash: new xdr.Hash(Buffer.from(wasmHash, 'hex')) }),
+    ),
+  ];
+  const { entries, latestLedger } = await rpc.getLedgerEntries(keys);
+  if (entries.every((e) => (e.liveUntilLedger ?? 0) >= latestLedger + ledgers)) return null;
+  return sendAndWait({
+    rpc,
+    networkPassphrase,
+    source,
+    operation: Operation.extendFootprintTtl({ extendTo: ledgers }),
+    sorobanData: new SorobanDataBuilder().setReadOnly(keys).build(),
+  });
+}
+
+/** Where an existing account is not what was asked for. */
+async function differencesFrom(
+  ctx: DeployContext,
+  account: string,
+  rules: ContextRule[],
+  config: PooledAccountConfig,
+): Promise<string[]> {
+  const { rpc, networkPassphrase } = ctx;
+  const keysOf = (rule: ContextRule | undefined) =>
+    (rule?.signers ?? [])
+      .map((s) => (s.kind === 'external' ? Buffer.from(s.publicKey).toString('hex') : s.address))
+      .sort()
+      .join();
+  const hex = (keys: Uint8Array[]) =>
+    keys
+      .map((k) => Buffer.from(k).toString('hex'))
+      .sort()
+      .join();
+
+  const differences: string[] = [];
+  const compare = (what: string, is: unknown, wanted: unknown) => {
+    if (is !== wanted) differences.push(`${what} is ${is}, not ${wanted}`);
+  };
+  const admin = rules.find((r) => r.id === ADMIN_RULE_ID);
+  if (keysOf(admin) !== hex(config.admins)) differences.push('it has other admins');
+  const policy = admin?.policies[0]?.address;
+  if (policy) {
+    const params = { policy, account, ruleId: ADMIN_RULE_ID };
+    const threshold = await readThreshold(rpc, networkPassphrase, params);
+    compare('the admin threshold', threshold, config.adminThreshold);
+  }
+  for (const { token, limits } of config.payouts) {
+    const rule = rules.find((r) => r.contract === token);
+    if (!rule?.policies[0]) {
+      differences.push(`it has no payout rule for ${token}`);
+      continue;
+    }
+    if (keysOf(rule) !== hex([config.operator])) differences.push('it has another operator');
+    const status = await readPayoutStatus(rpc, networkPassphrase, {
+      policy: rule.policies[0].address,
+      account,
+      ruleId: rule.id,
+    });
+    compare('the limit per transfer', status.maxPerTransfer, limits.maxPerTransfer);
+    compare('the limit per window', status.maxPerWindow, limits.maxPerWindow);
+    compare('the window', status.windowSeconds, limits.windowSeconds);
+    compare(
+      'the allow-list',
+      [...status.allowedDestinations].sort().join(),
+      [...limits.allowedDestinations].sort().join(),
+    );
+  }
+  const { guardians } = await readGuardians(rpc, networkPassphrase, account);
+  if ([...guardians].sort().join() !== [...config.guardians].sort().join()) {
+    differences.push('it has other guardians');
+  }
+  return differences;
 }

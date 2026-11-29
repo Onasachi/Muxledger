@@ -41,6 +41,7 @@ describe('operator key in Vault', () => {
       admins: [Keypair.random().rawPublicKey()],
       adminThreshold: 1,
       operator: await signer.publicKey(),
+      guardians: [],
       salt: hash(key),
       payouts: [
         {

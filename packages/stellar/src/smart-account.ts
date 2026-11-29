@@ -14,7 +14,7 @@ import {
 } from '@stellar/stellar-sdk';
 import type { RpcClient } from './rpc.js';
 import type { Ed25519Signer } from './signer/types.js';
-import { type ContractCall, hostFunction, simulateRead } from './simulate.js';
+import { type ContractCall, hostFunction, SimulationError, simulateRead } from './simulate.js';
 
 /** `Signer::External(verifier, public_key)`. */
 export interface ExternalSigner {
@@ -221,14 +221,55 @@ export async function readContextRules(
   const count = scValToNative((await read('get_context_rules_count', [])).value) as number;
   const rules: ContextRule[] = [];
   // IDs are never reused, so removed rules leave gaps; stop once all are found.
-  for (let id = 0; rules.length < count && id < count + 256; id++) {
+  for (let id = 0; rules.length < count && id < count + MAX_RETIRED_RULES; id++) {
     try {
       rules.push(parseContextRule((await read('get_context_rule', [u32(id)])).value));
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes('#3000')) throw error;
+      if (!(error instanceof SimulationError) || error.contractError !== RULE_NOT_FOUND) {
+        throw error;
+      }
     }
   }
+  if (rules.length < count) throw new Error(`only ${rules.length} of ${count} rules were found`);
   return rules;
+}
+
+const RULE_NOT_FOUND = 3000;
+const MAX_RETIRED_RULES = 2_000;
+
+/** Signatures that the admin rule needs, as its policy says. */
+export async function readThreshold(
+  rpc: RpcClient,
+  networkPassphrase: string,
+  params: { policy: string; account: string; ruleId: number },
+): Promise<number | null> {
+  try {
+    const { value } = await simulateRead(rpc, networkPassphrase, {
+      contract: params.policy,
+      method: 'get_threshold',
+      args: [u32(params.ruleId), address(params.account)],
+    });
+    return scValToNative(value) as number;
+  } catch (error) {
+    if (error instanceof SimulationError) return null;
+    throw error;
+  }
+}
+
+/** Who can freeze the account, and whether somebody did. */
+export async function readGuardians(
+  rpc: RpcClient,
+  networkPassphrase: string,
+  account: string,
+): Promise<{ guardians: string[]; frozen: boolean }> {
+  const read = async (method: string) =>
+    scValToNative(
+      (await simulateRead(rpc, networkPassphrase, { contract: account, method, args: [] })).value,
+    ) as unknown;
+  return {
+    guardians: (await read('guardians')) as string[],
+    frozen: (await read('frozen')) as boolean,
+  };
 }
 
 function parseContextRule(value: xdr.ScVal): ContextRule {

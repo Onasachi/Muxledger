@@ -13,7 +13,13 @@ import {
   migrate as runMigrations,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
-import { readContextRules, readPayoutStatus, SimulationError } from '@muxledger/stellar';
+import {
+  readContextRules,
+  readContractInstance,
+  readGuardians,
+  readPayoutStatus,
+  SimulationError,
+} from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
@@ -225,30 +231,50 @@ export const doctor: Command = async (argv) => {
         return StrKey.encodeEd25519PublicKey(operatorKey);
       });
       const rules = await readContextRules(rpc, networkPassphrase, tenant.account).catch(() => []);
+      await report('pooled account', async () => {
+        const { frozen, guardians } = await readGuardians(rpc, networkPassphrase, tenant.account);
+        assert(!frozen, 'frozen by a guardian; only the admins can act');
+        const code = await readContractInstance(rpc, tenant.account);
+        assert(code.exists, 'does not exist, or has been archived');
+        const days = Math.floor(((code.liveUntilLedger ?? 0) - code.ledger) / 17_280);
+        assert(
+          days > 14,
+          `its code and state are archived in about ${days} days; run account extend`,
+        );
+        return `not frozen, ${guardians.length} guardians, archived in no less than ${days} days`;
+      });
       for (const asset of await listAssets(db, tenant.id)) {
         await report(`payout rule for ${asset.code}`, async () => {
-          const rule = rules.find((r) => r.contract === asset.contract);
-          assert(rule !== undefined, 'the account has none');
-          const [signer] = rule!.signers;
-          assert(
-            signer?.kind === 'external' &&
-              operatorKey !== null &&
-              Buffer.from(signer.publicKey).equals(Buffer.from(operatorKey)),
-            'its signer is not the operator key',
-          );
-          for (const policy of rule!.policies) {
-            try {
-              const status = await readPayoutStatus(rpc, networkPassphrase, {
-                policy: policy.address,
-                account: tenant.account,
-                ruleId: rule!.id,
-              });
-              return `rule ${rule!.id}, ${status.maxPerTransfer} per transfer, ${status.remainingInWindow} of ${status.maxPerWindow} left per ${status.windowSeconds}s`;
-            } catch (error) {
-              if (!(error instanceof SimulationError)) throw error;
+          const found: string[] = [];
+          let why = 'the account has none';
+          for (const rule of rules.filter((r) => r.contract === asset.contract)) {
+            const [signer] = rule.signers;
+            if (
+              signer?.kind !== 'external' ||
+              operatorKey === null ||
+              !Buffer.from(signer.publicKey).equals(Buffer.from(operatorKey))
+            ) {
+              why = 'its signer is not the operator key';
+              continue;
+            }
+            for (const policy of rule.policies) {
+              try {
+                const status = await readPayoutStatus(rpc, networkPassphrase, {
+                  policy: policy.address,
+                  account: tenant.account,
+                  ruleId: rule.id,
+                });
+                found.push(
+                  `rule ${rule.id}, ${status.maxPerTransfer} per transfer, ${status.remainingInWindow} of ${status.maxPerWindow} left per ${status.windowSeconds}s`,
+                );
+              } catch (error) {
+                if (!(error instanceof SimulationError)) throw error;
+                why = 'no payout policy: the operator key is not limited';
+              }
             }
           }
-          throw new Error('no payout policy: the operator key is not limited');
+          assert(found.length > 0, why);
+          return found.join('; ');
         });
       }
     }

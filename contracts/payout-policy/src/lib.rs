@@ -6,7 +6,8 @@
 //!
 //! * **transfer only** - any other function (`approve`, `burn`,
 //!   `transfer_from`, ...) is refused;
-//! * **from the pool only** - `from` must be the smart account itself;
+//! * **from the pool only** - `from` must be the smart account itself, and the
+//!   money must go somewhere else;
 //! * **per-transfer cap** - no single transfer above `max_per_transfer`;
 //! * **rolling cap** - no more than `max_per_window` in any `window_seconds`;
 //! * **destination allow-list** (optional) - for treasury sweep rules;
@@ -39,8 +40,13 @@
 //! early, but can never allow more than `max_per_window` inside a true rolling
 //! window.
 //!
+//! Limits belong to a rule. An account with two rules for one token can pay out up
+//! to both, and a rule that is replaced starts with nothing spent. Only the admins
+//! can do either.
+//!
 //! The contract has no admin and cannot be upgraded. State is keyed by
-//! `(smart_account, context_rule_id)`, so a single deployment is shared.
+//! `(smart_account, context_rule_id)`, so a single deployment is shared, and is
+//! kept from being archived by whoever uses it.
 #![no_std]
 
 use soroban_sdk::{
@@ -58,12 +64,15 @@ pub const BUCKETS: u64 = 24;
 /// Upper bound on the allow-list, so a policy entry stays far below the
 /// network's contract data entry size limit.
 pub const MAX_DESTINATIONS: u32 = 64;
-/// Shortest window that still leaves every bucket at least one second wide.
-pub const MIN_WINDOW_SECONDS: u64 = BUCKETS;
+/// Shortest window. Anything shorter than an hour is a mistake in the unit.
+pub const MIN_WINDOW_SECONDS: u64 = 3_600;
 
 const DAY_IN_LEDGERS: u32 = 17_280;
 const TTL_EXTEND: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_THRESHOLD: u32 = TTL_EXTEND - DAY_IN_LEDGERS;
+/// Of this contract's own code, which is much larger. Extended once a month.
+const SHARED_TTL_EXTEND: u32 = 60 * DAY_IN_LEDGERS;
+const SHARED_TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,9 +209,10 @@ impl PayoutPolicy {
     /// token `transfer` means the admin threshold.
     ///
     /// Usage is preserved: changing limits never resets what was already spent.
-    /// When the window length changes, all recorded usage is carried into the
-    /// current bucket of the new window, so shortening and re-lengthening the
-    /// window cannot be used to forget spending either.
+    /// When the window length changes, whatever still counts in the old window is
+    /// carried into the current bucket of the new one. A window that was shorter
+    /// has forgotten what happened before it, and lengthening does not bring that
+    /// back.
     pub fn set_params(
         e: &Env,
         smart_account: Address,
@@ -249,6 +259,9 @@ impl Policy for PayoutPolicy {
     ) {
         // Only the account itself may consume its own limits.
         smart_account.require_auth();
+        e.storage()
+            .instance()
+            .extend_ttl(SHARED_TTL_THRESHOLD, SHARED_TTL_EXTEND);
 
         // Rules that carry policies hand signer validation over to them, so this
         // check is what makes the operator signature mandatory.
@@ -284,6 +297,10 @@ impl Policy for PayoutPolicy {
         let to = MuxedAddress::try_from_val(e, &args.get_unchecked(1))
             .unwrap_or_else(|_| panic_with_error!(e, PayoutPolicyError::NotAllowed))
             .address();
+        // A payment to itself moves nothing, and would credit whoever its ID names.
+        if to == smart_account {
+            panic_with_error!(e, PayoutPolicyError::NotAllowed);
+        }
 
         let amount = i128::try_from_val(e, &args.get_unchecked(2))
             .unwrap_or_else(|_| panic_with_error!(e, PayoutPolicyError::NotAllowed));

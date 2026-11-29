@@ -11,7 +11,7 @@ use stellar_accounts::smart_account::{ContextRule, ContextRuleType, Signer};
 
 use crate::{
     PayoutPolicy, PayoutPolicyClient, PayoutPolicyError, PayoutPolicyParams, BUCKETS,
-    MAX_DESTINATIONS,
+    MAX_DESTINATIONS, MIN_WINDOW_SECONDS,
 };
 
 /// Stand-in for the pooled account: calls the policy as its direct invoker, as
@@ -542,7 +542,7 @@ fn rejects_unusable_params() {
             ..ok.clone()
         },
         PayoutPolicyParams {
-            window_seconds: BUCKETS - 1,
+            window_seconds: MIN_WINDOW_SECONDS - 1,
             ..ok.clone()
         },
     ];
@@ -608,7 +608,7 @@ fn changing_limits_keeps_usage() {
 fn changing_the_window_length_keeps_usage() {
     let f = Fixture::installed(100, 100);
     f.pay(100).unwrap();
-    for window_seconds in [BUCKETS, 3_600, 7 * DAY, DAY] {
+    for window_seconds in [MIN_WINDOW_SECONDS, 5_000, 7 * DAY, DAY] {
         f.set_params(PayoutPolicyParams {
             window_seconds,
             ..f.params(100, 100)
@@ -617,6 +617,16 @@ fn changing_the_window_length_keeps_usage() {
         assert_eq!(f.spent(), 100, "window {window_seconds}");
         assert_eq!(f.pay(1), Err(PayoutPolicyError::WindowLimitExceeded));
     }
+}
+
+#[test]
+fn paying_itself_is_not_a_payout() {
+    let f = Fixture::installed(100, 100);
+    assert_eq!(
+        f.enforce(f.transfer_context(f.account.clone(), 1)),
+        Err(PayoutPolicyError::NotAllowed)
+    );
+    assert_eq!(f.spent(), 0);
 }
 
 #[test]
@@ -647,6 +657,81 @@ fn accounts_and_rules_do_not_share_limits() {
 }
 
 // ---------------------------------------------------------------- property
+
+/// Largest total inside any interval of `window` seconds.
+fn worst_window(paid: &[(u64, i128)], window: u64) -> i128 {
+    let sums = paid.iter().enumerate().map(|(i, (start, _))| {
+        paid[i..]
+            .iter()
+            .filter(|(at, _)| *at < start + window)
+            .map(|(_, amount)| amount)
+            .sum::<i128>()
+    });
+    sums.max().unwrap_or(0)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    /// Any window length, any phase of the clock against the buckets, and a spender who
+    /// takes whatever is left at the worst moments.
+    #[test]
+    fn holds_for_any_window_length_and_phase(
+        window in prop_oneof![
+            3_600u64..3_700, 5_000u64..9_000, 86_300u64..86_500, 604_000u64..605_000
+        ],
+        phase in 0u64..1_000_000,
+        steps in prop::collection::vec((0u64..1_000_000, 0u8..10, 1i128..400), 1..60),
+    ) {
+        const CAP: i128 = 300;
+        let f = Fixture::new();
+        f.at(phase);
+        f.install(PayoutPolicyParams {
+            window_seconds: window,
+            ..f.params(CAP, CAP)
+        }).unwrap();
+        let bucket = window.div_ceil(BUCKETS);
+        let mut now = phase;
+        let mut paid: std::vec::Vec<(u64, i128)> = std::vec::Vec::new();
+        for (jump, kind, amount) in steps {
+            now += match kind {
+                0 => 0,
+                1 => 1,
+                2 => jump % (bucket + 1),
+                3 => bucket - 1,
+                4 => bucket,
+                5 => window - 1,
+                6 => window,
+                7 => window + 1,
+                8 => jump % (2 * window),
+                _ => bucket * (jump % 30),
+            };
+            f.at(now);
+            let amount = if kind % 2 == 0 { f.remaining().max(1) } else { amount };
+            if f.pay(amount).is_ok() {
+                paid.push((now, amount));
+            }
+            let recent: i128 =
+                paid.iter().filter(|(at, _)| *at + window > now).map(|(_, a)| a).sum();
+            prop_assert!(f.spent() >= recent, "{} < {recent}", f.spent());
+        }
+        prop_assert!(worst_window(&paid, window) <= CAP);
+    }
+
+    /// Nothing stays blocked for longer than the window and one bucket.
+    #[test]
+    fn what_was_spent_is_free_again_in_time(window in 3_600u64..1_000_000, phase in 0u64..1_000_000) {
+        let f = Fixture::new();
+        f.at(phase);
+        f.install(PayoutPolicyParams {
+            window_seconds: window,
+            ..f.params(100, 100)
+        }).unwrap();
+        f.pay(100).unwrap();
+        f.at(phase + (BUCKETS + 1) * window.div_ceil(BUCKETS));
+        prop_assert_eq!(f.spent(), 0);
+    }
+}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]

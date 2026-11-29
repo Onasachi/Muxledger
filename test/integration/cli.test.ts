@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,7 @@ let env: Record<string, string>;
 let dropDatabase: () => Promise<void>;
 const operator = Keypair.random();
 const admins = [Keypair.random(), Keypair.random(), Keypair.random()] as const;
+let guardian: Keypair;
 const dir = mkdtempSync(path.join(tmpdir(), 'muxledger-'));
 
 function run(...args: string[]): Promise<{ code: number; out: string; err: string }> {
@@ -44,9 +45,17 @@ async function json<T = Record<string, unknown>>(...args: string[]): Promise<T> 
   return JSON.parse(out) as T;
 }
 
+interface Shown {
+  frozen: boolean;
+  guardians: string[];
+  rules: { rule: number; signers: { key: string }[]; policies: { limits?: object }[] }[];
+  contracts: Record<string, string>;
+}
+
 beforeAll(async () => {
   chain = await Chain.create(inject('rpcUrl'), inject('networkPassphrase'));
   usd = await chain.issueAsset('USDX');
+  guardian = await chain.fundedAccount();
   const name = `cli_${randomBytes(5).toString('hex')}`;
   const admin = async (sql: string) => {
     const client = new pg.Client({ connectionString: inject('databaseUrl') });
@@ -68,6 +77,8 @@ beforeAll(async () => {
     ADMIN_0: admins[0].secret(),
     ADMIN_1: admins[1].secret(),
     ADMIN_2: admins[2].secret(),
+    GUARDIAN: guardian.secret(),
+    NOT_A_GUARDIAN: chain.root.secret(),
   };
 });
 afterAll(() => dropDatabase?.());
@@ -89,7 +100,7 @@ describe('setting up a business from the command line', () => {
   });
 
   it('deploys a pooled account, idempotently', async () => {
-    const deploy = () =>
+    const deploy = (...more: string[]) =>
       json<{ account: string; created: boolean; rules: { ruleId: number }[] }>(
         'account',
         'deploy',
@@ -100,22 +111,58 @@ describe('setting up a business from the command line', () => {
         operator.publicKey(),
         '--payout',
         `USDX:${usd.issuer.publicKey()}=1000/5000`,
+        '--guardian',
+        guardian.publicKey(),
+        ...more,
       );
     const first = await deploy();
     expect(first).toMatchObject({ created: true, rules: [{ ruleId: 1 }] });
     account = first.account;
     expect(await deploy()).toMatchObject({ account, created: false });
 
-    const shown = await json<object[]>('account', 'show', account);
-    expect(shown).toMatchObject([
-      { rule: 0, scope: 'anything', signatures_needed: 2 },
-      {
-        rule: 1,
-        scope: usd.contract,
-        signers: [operator.publicKey()],
-        limits: { maxPerTransfer: '1000', maxPerWindow: '5000', remainingInWindow: '5000' },
-      },
+    // Found again, but not what was asked for: that must not go unnoticed.
+    await expect(deploy('--admin', Keypair.random().publicKey())).rejects.toThrow(
+      'it has other admins',
+    );
+
+    const shown = await json<Shown>('account', 'show', account);
+    expect(shown).toMatchObject({
+      frozen: false,
+      guardians: [guardian.publicKey()],
+      rules: [
+        { rule: 0, scope: 'anything', policies: [{ signatures_needed: 2 }] },
+        {
+          rule: 1,
+          scope: usd.contract,
+          signers: [{ key: operator.publicKey() }],
+          policies: [
+            {
+              limits: { maxPerTransfer: '1000', maxPerWindow: '5000', remainingInWindow: '5000' },
+            },
+          ],
+        },
+      ],
+    });
+    // Nobody's code but ours decides anything.
+    expect(Object.values(shown.contracts).sort()).toEqual([
+      'ed25519 verifier of this build',
+      'payout policy of this build',
+      'pooled account of this build',
+      'threshold policy of this build',
     ]);
+  });
+
+  it('keeps contracts from being archived', async () => {
+    const { extended } = await json<{ extended: { contract: string; tx_hash: string | null }[] }>(
+      'account',
+      'extend',
+      account,
+      '--days',
+      '30',
+    );
+    expect(extended).toHaveLength(4);
+    const again = await json<{ extended: object[] }>('account', 'extend', account, '--days', '29');
+    expect(again.extended.every((e) => (e as { tx_hash: null }).tx_hash === null)).toBe(true);
   });
 
   it('creates a tenant, an asset, a key and a webhook', async () => {
@@ -239,7 +286,7 @@ describe('setting up a business from the command line', () => {
       writeFileSync(file, out);
     };
     const sign = async (i: number) => {
-      const r = await run('admin', 'sign', file, '--key-env', `ADMIN_${i}`);
+      const r = await run('admin', 'sign', file, '--key-env', `ADMIN_${i}`, '--yes', 'yes');
       if (r.code !== 0) throw new Error(r.err);
       return r.out;
     };
@@ -256,14 +303,113 @@ describe('setting up a business from the command line', () => {
       await sign(2);
       const two = await submit();
       expect(two.code, two.err).toBe(0);
-      const [, payout] = await json<{ limits: object }[]>('account', 'show', account);
-      expect(payout!.limits).toMatchObject({
+      const { rules } = await json<Shown>('account', 'show', account);
+      expect(rules[1]!.policies[0]!.limits).toMatchObject({
         maxPerTransfer: '700',
         maxPerWindow: '2000',
         windowSeconds: '3600',
       });
       // Once only.
       expect((await submit()).code).toBe(1);
+      // Nobody signs by accident.
+      const unasked = await run('admin', 'sign', file, '--key-env', 'ADMIN_1');
+      expect(unasked.code).toBe(1);
+      expect(unasked.err).toContain('--yes');
+    });
+
+    it('change limits without touching what was not mentioned', async () => {
+      const treasury = Keypair.random().publicKey();
+      const set = async (...args: string[]) => {
+        await build('set-limits', '--account', account, '--rule', '1', ...args);
+        await sign(0);
+        await sign(1);
+        const r = await submit();
+        expect(r.code, r.err).toBe(0);
+        const { rules } = await json<Shown>('account', 'show', account);
+        return rules[1]!.policies[0]!.limits;
+      };
+      expect(await set('--limits', '700/2000/604800', '--allow', treasury)).toMatchObject({
+        windowSeconds: '604800',
+        allowedDestinations: [treasury],
+      });
+      // Lowering a limit neither opens the allow-list nor shortens the window.
+      expect(await set('--limits', '600/2000')).toMatchObject({
+        maxPerTransfer: '600',
+        windowSeconds: '604800',
+        allowedDestinations: [treasury],
+      });
+      expect(await set('--limits', '1000/5000/86400', '--destinations', 'any')).toMatchObject({
+        windowSeconds: '86400',
+        allowedDestinations: [],
+      });
+      for (const [args, why] of [
+        [['--rule', '', '--limits', '1/1'], 'must be a rule number'],
+        [['--rule', '1', '--limits', '1/1/3600/9'], 'limits must be'],
+        [
+          ['--rule', '1', '--limits', '1/1', '--allow', treasury, '--destinations', 'any'],
+          'contradict',
+        ],
+      ] as const) {
+        const r = await run('admin', 'build', 'set-limits', '--account', account, ...args);
+        expect(r.err).toContain(why);
+      }
+    });
+
+    it('are stopped by one guardian, and restarted by two admins', async () => {
+      const freeze = (name: string) => run('account', 'freeze', account, '--key-env', name);
+      expect((await freeze('NOT_A_GUARDIAN')).err).toContain('is not a guardian');
+      expect((await freeze('GUARDIAN')).code).toBe(0);
+      expect((await freeze('GUARDIAN')).out).toContain('already frozen');
+      const { code, out } = await run('doctor');
+      expect(code).toBe(1);
+      expect(out).toContain('FAIL  pooled account: frozen by a guardian');
+      await build('unfreeze', '--account', account);
+      await sign(0);
+      await sign(1);
+      expect((await submit()).code).toBe(0);
+      expect((await run('doctor')).code).toBe(0);
+    });
+
+    it('replace the code only with code that was seen to run', async () => {
+      const hashOf = (name: string) =>
+        createHash('sha256')
+          .update(readFileSync(path.join(ROOT, `contracts/artifacts/muxledger_${name}.wasm`)))
+          .digest('hex');
+      const upgrade = (wasmHash: string, canary: string) =>
+        ['upgrade', '--account', account, '--wasm-hash', wasmHash, '--canary', canary] as const;
+      const { account: canary } = await json<{ account: string }>(
+        'account',
+        'deploy',
+        '--admin',
+        admins[0].publicKey(),
+        '--threshold',
+        '1',
+        '--operator',
+        operator.publicKey(),
+        '--payout',
+        `USDX:${usd.issuer.publicKey()}=1/1`,
+        '--salt',
+        'canary',
+      );
+      const { contracts } = await json<Shown>('account', 'show', account);
+      const policy = Object.keys(contracts).find((c) => contracts[c]!.startsWith('payout'))!;
+      for (const [wasmHash, address, why] of [
+        [hashOf('payout_policy'), policy, 'has no function __check_auth'],
+        [hashOf('payout_policy'), canary, 'the canary runs'],
+        [hashOf('pooled_account'), policy, 'the canary runs'],
+        ['nonsense', canary, '32 bytes of hex'],
+      ] as const) {
+        const r = await run('admin', 'build', ...upgrade(wasmHash, address));
+        expect(r.code).toBe(1);
+        expect(r.err).toContain(why);
+      }
+      // To the same code, as far as this test goes. The account works afterwards.
+      await build(...upgrade(hashOf('pooled_account'), canary));
+      await sign(0);
+      await sign(1);
+      const r = await submit();
+      expect(r.code, r.err).toBe(0);
+      expect((await run('doctor')).code).toBe(0);
     });
 
     it('refuse an intent that was edited after signing', async () => {
@@ -328,6 +474,20 @@ describe('setting up a business from the command line', () => {
       await sign(1);
       const r = await submit();
       expect(r.code, r.err).toBe(0);
+      const twice = await run(
+        'admin',
+        'build',
+        'add-token',
+        '--account',
+        account,
+        '--asset',
+        `EURX:${eur.issuer.publicKey()}`,
+        '--operator',
+        operatorKey,
+        '--limits',
+        '10/100',
+      );
+      expect(twice.err).toContain('limits of several rules add up');
       await json('asset', 'add', 'Acme', `EURX:${eur.issuer.publicKey()}`);
       const { code, out } = await run('doctor');
       expect(out).toContain('ok    payout rule for EURX: rule 2, 10 per transfer');

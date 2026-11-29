@@ -1,5 +1,7 @@
 extern crate std;
 
+mod guards;
+
 use ed25519_dalek::{Signer as _, SigningKey};
 use muxledger_ed25519_verifier::Ed25519Verifier;
 use muxledger_payout_policy::{
@@ -9,7 +11,7 @@ use muxledger_threshold_policy::{ThresholdPolicy, ThresholdPolicyClient};
 use soroban_sdk::{
     auth::{Context, ContractContext},
     contract, contractimpl, map,
-    testutils::{Address as _, Ledger, MuxedAddress as _},
+    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
     vec,
     xdr::{
@@ -17,33 +19,16 @@ use soroban_sdk::{
         Limits, ScErrorType, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
         SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, VecM, WriteXdr,
     },
-    Address, Bytes, BytesN, Env, Error, IntoVal, Map, MuxedAddress, String, Symbol, TryFromVal,
-    Val, Vec,
+    Address, Bytes, BytesN, Env, Error, IntoVal, Map, String, Symbol, TryFromVal, Val, Vec,
 };
 use stellar_accounts::{
     policies::simple_threshold::{SimpleThresholdAccountParams, SimpleThresholdError},
-    smart_account::{AuthDigestPreimage, AuthPayload, ContextRuleType, Signer, SmartAccountError},
+    smart_account::{
+        AuthDigestPreimage, AuthPayload, ContextRule, ContextRuleType, Signer, SmartAccountError,
+    },
 };
 
 use crate::{PooledAccount, PooledAccountClient, PooledAccountError, ADMIN_RULE_ID};
-
-/// Accepts any base or muxed destination without needing a trustline.
-#[contract]
-struct MuxedToken;
-
-#[contractimpl]
-impl MuxedToken {
-    pub fn transfer(e: Env, from: Address, to: MuxedAddress, amount: i128) {
-        from.require_auth();
-        let key = (to.address(), to.id());
-        let paid: i128 = e.storage().temporary().get(&key).unwrap_or(0);
-        e.storage().temporary().set(&key, &(paid + amount));
-    }
-
-    pub fn paid(e: Env, to: Address, id: Option<u64>) -> i128 {
-        e.storage().temporary().get(&(to, id)).unwrap_or(0)
-    }
-}
 
 const EXPIRATION: u32 = 1_000;
 const PAYOUT_RULE_ID: u32 = 1;
@@ -59,6 +44,7 @@ struct Fixture {
     token: Address,
     admins: [SigningKey; 3],
     operator: SigningKey,
+    guardian: Address,
     nonce: core::cell::Cell<i64>,
 }
 
@@ -125,6 +111,7 @@ impl Fixture {
             )
         ];
 
+        let guardian = Address::generate(&e);
         let account = e.register(
             PooledAccount,
             (
@@ -132,6 +119,7 @@ impl Fixture {
                 admin_policies,
                 vec![&e, signer(&e, &verifier, &operator)],
                 payouts,
+                vec![&e, guardian.clone()],
             ),
         );
         StellarAssetClient::new(&e, &token)
@@ -148,6 +136,7 @@ impl Fixture {
             token,
             admins,
             operator,
+            guardian,
             nonce: core::cell::Cell::new(1),
         }
     }
@@ -333,6 +322,19 @@ impl Fixture {
         }
     }
 
+    /// Like `why`, for calls that can fail in other ways, such as for lack of the rule.
+    fn why_any(
+        &self,
+        contract: &Address,
+        f: &str,
+        args: &Vec<Val>,
+        keys: &[&SigningKey],
+        rule: u32,
+    ) -> Result<(), ()> {
+        self.call(contract, f, args.clone(), keys, rule)
+            .map_err(|_| ())
+    }
+
     /// Asserts that a call is refused for exactly `code`, both by `__check_auth`
     /// alone and when actually submitted.
     #[track_caller]
@@ -383,6 +385,94 @@ impl Fixture {
         )
     }
 
+    /// An operation on the account itself, signed by two admins.
+    fn admin(&self, f: &str, args: Vec<Val>) -> Result<(), Error> {
+        self.call(&self.account, f, args, &self.admins2(), ADMIN_RULE_ID)
+    }
+
+    /// A payout rule for another token, with the usual limits.
+    fn add_rule(&self, token: &Address, operators: &[&SigningKey]) -> Result<(), Error> {
+        let e = &self.e;
+        let mut signers = Vec::new(e);
+        for k in operators {
+            signers.push_back(signer(e, &self.verifier, k));
+        }
+        self.add_context_rule(
+            ContextRuleType::CallContract(token.clone()),
+            signers,
+            map![e, (self.payout_policy.clone(), limits(e).into_val(e))],
+        )
+    }
+
+    fn add_context_rule(
+        &self,
+        context_type: ContextRuleType,
+        signers: Vec<Signer>,
+        policies: Map<Address, Val>,
+    ) -> Result<(), Error> {
+        let e = &self.e;
+        self.admin(
+            "add_context_rule",
+            vec![
+                e,
+                context_type.into_val(e),
+                String::from_str(e, "rule").into_val(e),
+                None::<u32>.into_val(e),
+                signers.into_val(e),
+                policies.into_val(e),
+            ],
+        )
+    }
+
+    fn execute(&self, target: &Address, f: &str, args: Vec<Val>) -> Result<(), Error> {
+        let e = &self.e;
+        self.admin(
+            "execute",
+            vec![
+                e,
+                target.into_val(e),
+                Symbol::new(e, f).into_val(e),
+                args.into_val(e),
+            ],
+        )
+    }
+
+    fn set_threshold_args(&self, threshold: u32, rule: ContextRule) -> Vec<Val> {
+        let e = &self.e;
+        vec![
+            e,
+            threshold.into_val(e),
+            rule.into_val(e),
+            self.account.into_val(e),
+        ]
+    }
+
+    fn threshold(&self) -> u32 {
+        ThresholdPolicyClient::new(&self.e, &self.threshold_policy)
+            .get_threshold(&ADMIN_RULE_ID, &self.account)
+    }
+
+    fn freeze_by(&self, guardian: &Address) -> Result<(), Error> {
+        let e = &self.e;
+        let args: Vec<Val> = vec![e, guardian.into_val(e)];
+        e.mock_auths(&[MockAuth {
+            address: guardian,
+            invoke: &MockAuthInvoke {
+                contract: &self.account,
+                fn_name: "freeze",
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }]);
+        let r = e.try_invoke_contract::<Val, Error>(&self.account, &Symbol::new(e, "freeze"), args);
+        e.set_auths(&[]);
+        match r {
+            Ok(_) => Ok(()),
+            Err(Ok(error)) => Err(error),
+            Err(Err(abort)) => panic!("unexpected abort {abort:?}"),
+        }
+    }
+
     fn admins2(&self) -> [&SigningKey; 2] {
         [&self.admins[0], &self.admins[2]]
     }
@@ -426,7 +516,13 @@ type CtorArgs = (
     Map<Address, Val>,
     Vec<Signer>,
     Map<Address, Map<Address, Val>>,
+    Vec<Address>,
 );
+
+fn asset(e: &Env) -> Address {
+    e.register_stellar_asset_contract_v2(Address::generate(e))
+        .address()
+}
 
 fn ctor_args(e: &Env) -> CtorArgs {
     let verifier = e.register(Ed25519Verifier, ());
@@ -442,13 +538,8 @@ fn ctor_args(e: &Env) -> CtorArgs {
             )
         ],
         vec![e, signer(e, &verifier, &key(9))],
-        map![
-            e,
-            (
-                Address::generate(e),
-                map![e, (payout, limits(e).into_val(e))]
-            )
-        ],
+        map![e, (asset(e), map![e, (payout, limits(e).into_val(e))])],
+        Vec::new(e),
     )
 }
 
@@ -491,7 +582,7 @@ fn constructor_rejects_an_operator_that_is_also_admin() {
 fn constructor_rejects_an_unlimited_operator() {
     let e = Env::default();
     let mut a = ctor_args(&e);
-    a.3 = map![&e, (Address::generate(&e), Map::new(&e))];
+    a.3 = map![&e, (asset(&e), Map::new(&e))];
     e.register(PooledAccount, a);
 }
 
@@ -508,11 +599,15 @@ fn operator_pays_out_within_limits() {
 }
 
 #[test]
-fn admins_allow_list_a_token_and_the_operator_pays_a_muxed_destination() {
+fn admins_allow_list_a_token_and_the_operator_pays_it_out() {
     let f = Fixture::new();
     let e = &f.e;
-    let token = e.register(MuxedToken, ());
-    let to = MuxedAddress::generate(e);
+    let token = asset(e);
+    StellarAssetClient::new(e, &token)
+        .mock_all_auths()
+        .mint(&f.account, &50);
+    e.set_auths(&[]);
+    let to = Address::generate(e);
     let args = f.transfer_args(to.clone(), 10);
 
     // Not allow-listed yet.
@@ -524,30 +619,9 @@ fn admins_allow_list_a_token_and_the_operator_pays_a_muxed_destination() {
         PAYOUT_RULE_ID,
         SmartAccountError::UnvalidatedContext as u32,
     );
-
-    let policies: Map<Address, Val> = map![e, (f.payout_policy.clone(), limits(e).into_val(e))];
-    let add_rule = vec![
-        e,
-        ContextRuleType::CallContract(token.clone()).into_val(e),
-        String::from_str(e, "payout").into_val(e),
-        None::<u32>.into_val(e),
-        vec![e, signer(e, &f.verifier, &f.operator)].into_val(e),
-        policies.into_val(e),
-    ];
-    assert_eq!(
-        f.call(
-            &f.account,
-            "add_context_rule",
-            add_rule,
-            &f.admins2(),
-            ADMIN_RULE_ID
-        ),
-        Ok(())
-    );
-
+    assert_eq!(f.add_rule(&token, &[&f.operator]), Ok(()));
     assert_eq!(f.call(&token, "transfer", args, &[&f.operator], 2), Ok(()));
-    let paid = MuxedTokenClient::new(e, &token);
-    assert_eq!(paid.paid(&to.address(), &to.id()), 10);
+    assert_eq!(TokenClient::new(e, &token).balance(&to), 10);
     let status = PayoutPolicyClient::new(e, &f.payout_policy).status(&f.account, &2);
     assert_eq!(status.spent_in_window, 10);
 }
@@ -769,7 +843,11 @@ fn operator_cannot_escalate() {
         signer(e, &f.verifier, &f.operator).into_val(e),
     ];
     let remove_policy = vec![e, PAYOUT_RULE_ID.into_val(e), 1u32.into_val(e)];
-    let upgrade = vec![e, BytesN::from_array(e, &[0; 32]).into_val(e)];
+    let upgrade = vec![
+        e,
+        BytesN::from_array(e, &[0; 32]).into_val(e),
+        f.account.into_val(e),
+    ];
     let execute = vec![
         e,
         f.token.into_val(e),
@@ -783,6 +861,7 @@ fn operator_cannot_escalate() {
         f.assert_refused(&f.account, "add_signer", &add_signer, &op, rule, code);
         f.assert_refused(&f.account, "remove_policy", &remove_policy, &op, rule, code);
         f.assert_refused(&f.account, "upgrade", &upgrade, &op, rule, code);
+        f.assert_refused(&f.account, "unfreeze", &vec![e], &op, rule, code);
         f.assert_refused(&f.account, "execute", &execute, &op, rule, code);
     }
     assert_eq!(f.client().get_context_rules_count(), 2);

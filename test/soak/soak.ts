@@ -200,6 +200,7 @@ async function main() {
     admins: [Keypair.random().rawPublicKey()],
     adminThreshold: 1,
     operator: operator.rawPublicKey(),
+    guardians: [],
     salt: hash(operator.publicKey()),
     payouts: [
       {

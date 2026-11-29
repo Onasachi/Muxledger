@@ -65,19 +65,25 @@ muxledger operator show vault:transit/muxledger-operator     # or aws-kms:<key i
 ```sh
 muxledger account deploy \
   --admin GADMIN1... --admin GADMIN2... --admin GADMIN3... --threshold 2 \
-  --operator GOPERATOR... \
+  --operator GOPERATOR... --guardian GONCALL... \
   --payout USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN=10000000000/100000000000
 ```
 
 `--payout ASSET=maxPerTransfer/maxPerWindow[/windowSeconds]`, in the smallest unit (here 1,000
-and 10,000 USDC per 24 hours). Repeat it per asset. `DEPLOYER_SECRET_KEY` is any funded account; it
-pays and has no power afterwards. Running the command again is safe.
+and 10,000 USDC per 24 hours). Repeat it per asset. A guardian is a funded account of somebody on
+call who can freeze the account and do nothing else; name several. `DEPLOYER_SECRET_KEY` is any funded
+account; it pays, and has no key to anything afterwards. Running the command again is safe, and fails
+if what is there is not what you asked for.
 
-**Read the result back from the chain** and compare it with what you meant:
+**Read the result back from the chain, on another machine,** and compare it with what you meant. The
+machine that deployed chose the code:
 
 ```sh
 muxledger account show CACCOUNT...
 ```
+
+Every line under `contracts` must say `of this build`. Anything else means that somebody else's code
+decides who can move the money.
 
 ## 5. Create the tenant
 

@@ -48,6 +48,7 @@ impl Policy for ThresholdPolicy {
         context_rule: ContextRule,
         smart_account: Address,
     ) {
+        keep_alive(e);
         simple_threshold::enforce(
             e,
             &context,
@@ -69,4 +70,13 @@ impl Policy for ThresholdPolicy {
     fn uninstall(e: &Env, context_rule: ContextRule, smart_account: Address) {
         simple_threshold::uninstall(e, &context_rule, &smart_account)
     }
+}
+
+const DAY_IN_LEDGERS: u32 = 17_280;
+
+/// One deployment serves every account, and lives as long as somebody uses it.
+fn keep_alive(e: &Env) {
+    e.storage()
+        .instance()
+        .extend_ttl(30 * DAY_IN_LEDGERS, 60 * DAY_IN_LEDGERS);
 }
