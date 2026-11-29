@@ -49,15 +49,17 @@ muxledger account extend C...  # contracts that are archived come back when used
 
 `reconciliation.mismatch`. Payouts are paused. Do not resume because it "looks fine".
 
-1. `GET /v1/reconciliation`: which asset, how much, in which direction, since which ledger.
+1. `GET /v1/reconciliation`: which asset, how much, in which direction, since which ledger. `detail.events`
+   names the events that only one side has, also if the totals agree; one that the two disagree about is
+   there twice. Look them up on an explorer, to find out which side is wrong.
 2. `muxledger verify`. If it reports anything, the ledger contradicts itself: somebody wrote to
    the database, or it was restored. Stop here and find out.
 3. **The chain has less than the books.** Something left that was not ingested.
    **The chain has more.** Something arrived that was not ingested.
    Either way, compare the pool's transfers on an explorer with the entries around the last
    ledger that reconciled.
-4. If an event is missing, the RPC did not serve it. Point `STELLAR_RPC_URL` at another provider and
-   read again:
+4. If an event is missing (`not_in_books`), the RPC did not serve it. Point `STELLAR_RPC_URL` at another
+   provider and read again:
 
    ```sh
    muxledger rewind Acme --to-ledger <last ledger that reconciled> --reason "INC-12"
@@ -65,19 +67,30 @@ muxledger account extend C...  # contracts that are archived come back when used
 
    What was booked before is recognised; what was missed is booked; payouts that were frozen
    settle.
-5. If an event was booked that the explorer does not have, the RPC made it up, or got it wrong. The
-   chain is asked again, through `RECONCILE_RPC_URL`, before anything is undone:
+5. If an event was booked that the explorer does not have (`not_on_chain`), the RPC made it up, or got it
+   wrong. The chain is asked again, through `RECONCILE_RPC_URL`, before anything is undone:
 
    ```sh
    muxledger event void Acme <event id> --direction in --reason "INC-12"
    ```
 
    A customer who was credited pays it back as far as they still can; the rest is a negative balance in
-   suspense. If the chain has something else in that place, `rewind` to before it afterwards.
+   suspense. If the chain has something else in that place, `rewind` to before it afterwards. If the
+   explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it.
 6. If the books of an asset have never matched, not even once, it was listed with a wrong opening
    balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
 7. `muxledger reconcile Acme`. When it says ok: `muxledger withdrawals resume Acme`. It refuses while the
    books are wrong.
+
+### Events cannot be compared
+
+The reconciler's log says `events after ledger N cannot be compared`, and payouts wait. Its RPC does not
+have these ledgers any more: the reconciler did not run for a week, or an old backup was restored. With
+`BACKFILL_RPC_URL` it looks there. If no RPC has them, somebody has to say so:
+
+```sh
+muxledger event accept Acme --asset USDC --through-ledger N --reason "INC-14, compared with the explorer"
+```
 
 ### Money left that we did not send
 

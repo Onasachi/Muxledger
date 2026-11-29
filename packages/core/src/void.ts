@@ -2,6 +2,7 @@ import type { Asset } from './assets.js';
 import { type Actor, audit } from './audit.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
+import { compareAgain } from './event-audit.js';
 import { accountId, type Leg, lockAvailable, post } from './ledger.js';
 
 export interface BookedEvent {
@@ -13,6 +14,9 @@ export interface BookedEvent {
   token: string;
   ledger: number;
   txHash: string;
+  type: string;
+  from: string | null;
+  to: string | null;
   amount: bigint;
   toMuxedId: bigint | null;
   customerId: string | null;
@@ -33,13 +37,16 @@ export async function getBookedEvent(
     token_c: string;
     ledger_seq: string;
     tx_hash: string;
+    event_type: string;
+    from_addr: string | null;
+    to_addr: string | null;
     amount: string;
     to_muxed_id: string | null;
     customer_id: string | null;
     withdrawal_id: string | null;
   }>(
-    `SELECT id, status, asset_id, token_c, ledger_seq, tx_hash, amount, to_muxed_id, customer_id,
-            withdrawal_id
+    `SELECT id, status, asset_id, token_c, ledger_seq, tx_hash, event_type, from_addr, to_addr,
+            amount, to_muxed_id, customer_id, withdrawal_id
        FROM chain_events WHERE tenant_id = $1 AND event_id = $2 AND direction = $3
       ORDER BY status = 'void', id DESC LIMIT 1`,
     [tenantId, eventId, direction],
@@ -55,6 +62,9 @@ export async function getBookedEvent(
         token: r.token_c,
         ledger: Number(r.ledger_seq),
         txHash: r.tx_hash,
+        type: r.event_type,
+        from: r.from_addr,
+        to: r.to_addr,
         amount: BigInt(r.amount),
         toMuxedId: r.to_muxed_id === null ? null : BigInt(r.to_muxed_id),
         customerId: r.customer_id,
@@ -135,6 +145,7 @@ export async function voidEvent(
     legs,
   });
   await tx.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [event.row]);
+  await compareAgain(tx, tenantId, event.ledger - 1, event.assetId);
   await audit(tx, tenantId, {
     actor,
     action: 'event.voided',

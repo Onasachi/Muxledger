@@ -2,6 +2,7 @@ import { endOfLedgerCursor, parseAddress, type TokenEvent } from '@muxledger/ste
 import type { Asset } from './assets.js';
 import { type Customer, findByMuxedIds } from './customers.js';
 import type { Queryable, Tx } from './db.js';
+import { compareAgain } from './event-audit.js';
 import { accountId, customerAccounts, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { raiseAlert, type Tenant } from './tenants.js';
@@ -513,7 +514,8 @@ export async function assertPlausible(
 
 /**
  * Moves ingestion back, so that it reads ledgers again. Events that were booked before are
- * recognised as duplicates; events that were missed are booked.
+ * recognised as duplicates; events that were missed are booked. Afterwards the events of
+ * these ledgers are compared with the chain again.
  */
 export async function rewindCursor(tx: Tx, tenantId: string, toLedger: number): Promise<boolean> {
   const { rowCount } = await tx.query(
@@ -521,6 +523,7 @@ export async function rewindCursor(tx: Tx, tenantId: string, toLedger: number): 
       WHERE tenant_id = $1 AND stream = 'main' AND ledger_seq > $3`,
     [tenantId, endOfLedgerCursor(toLedger), toLedger],
   );
+  if (rowCount) await compareAgain(tx, tenantId, toLedger);
   return rowCount === 1;
 }
 

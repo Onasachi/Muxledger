@@ -36,21 +36,22 @@ belongs to and refuses any other.
 
 Each service gets what it needs and no more:
 
-| Service       | Database                                                            | Secrets                                    | Reaches                   |
-| ------------- | ------------------------------------------------------------------- | ------------------------------------------ | ------------------------- |
-| `migrate`     | Owns the tables                                                     |                                            | Postgres                  |
-| `api`         | Customers, transfers, payout requests. No proofs, keys or settings. | None                                       | Postgres                  |
-| `ingestor`    | Books what came from the chain. No proofs, no payout requests.      | None                                       | Postgres, RPC             |
-| `reconciler`  | Writes the proofs that payouts wait for, and no entries.            | None                                       | Postgres, RPC             |
-| `withdrawals` | Payouts and their signatures. No entries, no proofs.                | Operator key or access to it, fee accounts | Postgres, RPC, Vault, KMS |
-| `webhooks`    | Webhooks, and nothing else                                          | `MUXLEDGER_ENCRYPTION_KEY`                 | Postgres, the internet    |
-| `cli`         | All of this together, and settings                                  | What the commands need                     | Postgres, RPC             |
-| `dashboard`   | None                                                                | `DASHBOARD_SECRET`                         | `api`                     |
-| `pay`         | None                                                                | None                                       | `api`, RPC                |
+| Service       | Database                                                                            | Secrets                                    | Reaches                   |
+| ------------- | ----------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------- |
+| `migrate`     | Owns the tables                                                                     |                                            | Postgres                  |
+| `api`         | Customers, transfers, payout requests. No proofs, keys or settings.                 | None                                       | Postgres                  |
+| `ingestor`    | Books what came from the chain, and nothing else. No proofs, no payout requests.    | None                                       | Postgres, RPC             |
+| `reconciler`  | Writes the proofs that payouts wait for, and no entries. Looks at the chain itself. | None                                       | Postgres, RPC             |
+| `withdrawals` | Payouts and their signatures. No entries, no proofs.                                | Operator key or access to it, fee accounts | Postgres, RPC, Vault, KMS |
+| `webhooks`    | Webhooks, and nothing else                                                          | `MUXLEDGER_ENCRYPTION_KEY`                 | Postgres, the internet    |
+| `cli`         | All of this together, and settings                                                  | What the commands need                     | Postgres, RPC             |
+| `dashboard`   | None                                                                                | `DASHBOARD_SECRET`                         | `api`                     |
+| `pay`         | None                                                                                | None                                       | `api`, RPC                |
 
 Postgres has no way out of its network. No service can change or remove an entry of the ledger, or
 switch off the triggers that keep it: it does not have the rights. Whoever takes over the one that reads
-the chain can invent deposits, but not the proof without which nothing is paid.
+the chain can invent deposits, but the reconciler compares every event with what it reads itself, and
+nothing is paid before. So give the two different providers: `STELLAR_RPC_URL` and `RECONCILE_RPC_URL`.
 
 ## 3. Create the operator key
 
@@ -219,7 +220,7 @@ own review.
 | `STELLAR_RPC_URL`                                     | required          |                                                                                                    |
 | `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                                                 |
 | `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`            |                   | RPC with full history, for outages longer than the event window                                    |
-| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances are read, and where the chain is asked whether a payout happened                    |
+| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances and events are read a second time, and whether a payout happened. Another provider. |
 | `STELLAR_NETWORK_PASSPHRASE`                          | required          |                                                                                                    |
 | `MUXLEDGER_ENCRYPTION_KEY`                            | required          | 32 bytes, hex or base64; `webhooks` and the CLI only. Several, separated by commas, while rotating |
 | `SUBMITTER`                                           | `none`            | `direct`, `relayer`, `none`                                                                        |

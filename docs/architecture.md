@@ -66,8 +66,10 @@ to zero. Account kinds, per asset:
 Postgres enforces this, not the application: triggers reject a transaction that does not
 balance, any update or delete of an entry, and any direct write to a balance or a hold. An
 available balance below zero violates a check constraint. `world` moves only for what came from the
-chain, a withdrawal is only confirmed by an event, and nothing that says where money came from can be
-deleted. `muxledger verify` derives everything again without relying on those triggers, in both
+chain; a deposit is credited once, to the customer whose ID its event has, and in full; a withdrawal is
+only confirmed by an event on its terms; and nothing that says where money came from can be deleted.
+Each service has a role of its own, and can write the entries that are its business.
+`muxledger verify` derives everything again without relying on those triggers, in both
 directions: every event, payout, transfer and fee has its entries, and every entry has its reason.
 
 The entries of an account form a chain of hashes. Whoever changes one, with every right there is,
@@ -123,8 +125,8 @@ The rule everything follows: **once a signature exists, only the chain decides.*
    cannot work fails here, quickly and with a reason. Of several payout rules for a token, the
    first whose limits allow the payout is used. Nothing is signed while ingestion is behind,
    because what it has not seen yet may be a reason not to pay, nor before the books were
-   **proven against the chain** at or after the moment the payout was requested: money that a wrong
-   RPC made up is noticed before it can leave.
+   **proven against the chain** (below) through everything the payout can be paid from: money that a
+   wrong RPC made up, or gave to somebody else, is noticed before it can leave.
 3. It builds `transfer(pool, destination, amount)` with the payout's nonce and an expiry a few
    minutes away, has the operator key sign it, and **commits the signed authorization** before
    anything leaves the process. A payout has one nonce, derived from its account and idempotency
@@ -166,9 +168,19 @@ ledger      = -world               as of ledger L
 
 Movements on the chain are stamped with their ledger, so the books can be evaluated at
 exactly the ledger the balance was read at. There is no window in which a healthy system
-reports a difference. A mismatch is stored, announced (`reconciliation.mismatch`) and pauses
-payouts, unless the tenant turned that off. It also takes back every proof up to its ledger: until the
-books were found right at a later one, nothing is signed, whoever resumes.
+reports a difference.
+
+That the totals are equal does not say that the books are right. They stay equal if a deposit is credited
+to the wrong customer, or if two events are made up that cancel out. So the reconciler also reads the
+**events** up to L, from its own RPC, and compares each with the one that was booked: transaction, parties,
+amount, ID. What was compared is settled: the database accepts no event for those ledgers any more.
+
+A payout is signed only when both were found right at or after the last movement in the books at the moment
+it was requested. Everything it can be paid from is in there.
+
+A mismatch is stored, announced (`reconciliation.mismatch`) and pauses payouts, unless the tenant turned
+that off. It also takes back every proof up to its ledger: until the books were found right at a later
+one, nothing is signed, whoever resumes.
 
 Agreement counts only if it is recent. A balance from a ledger long before the one that was ingested,
 or from a chain that has not moved for two minutes, proves nothing, and an RPC that claims ledgers
@@ -176,9 +188,9 @@ which cannot have closed yet is not followed.
 
 ## Circuit breaker
 
-A reconciliation mismatch or an unexpected outflow pauses a tenant's payouts. So can a human.
-While paused, nothing new is signed and nothing signed is sent again. Deposits, transfers and
-reads continue. Only a human resumes.
+A reconciliation mismatch or an unexpected outflow pauses a tenant's payouts; for the latter the database
+sees to it, whoever books it. So can a human. While paused, nothing new is signed and nothing signed is
+sent again. Deposits, transfers and reads continue. Only a human resumes.
 
 ## Webhooks
 

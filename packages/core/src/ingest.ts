@@ -1,3 +1,4 @@
+import { isAfter } from '@muxledger/stellar';
 import { listAssets } from './assets.js';
 import {
   advanceCursor,
@@ -47,6 +48,7 @@ export function ledgerSink(
       const committed = await db
         .tx(async (tx) => {
           for (const key of Object.keys(counts)) delete counts[key];
+          assertWithin(batch);
           await assertPlausible(tx, tenantId, batch);
           // First, so that a lost race costs nothing. From here on no asset can be added.
           const moved = await advanceCursor(tx, {
@@ -90,6 +92,17 @@ export function ledgerSink(
       return committed;
     },
   };
+}
+
+/**
+ * Events lie between the cursors of their batch. One from the future would be in balances
+ * already, and in no comparison with the chain.
+ */
+function assertWithin(batch: IngestBatch): void {
+  const stray = batch.events.find((e) => !isAfter(e.id, batch.from) || isAfter(e.id, batch.to));
+  if (stray) {
+    throw new Error(`the RPC served event ${stray.id} between ${batch.from} and ${batch.to}`);
+  }
 }
 
 /** Undoes the progress of a batch that has to be read again. */

@@ -55,17 +55,6 @@ export async function transfer(
   if (available < params.amount) throw insufficient(available);
 
   const id = uuid();
-  await post(tx, {
-    tenantId,
-    txnId: id,
-    reason: 'transfer',
-    refType: 'transfer',
-    refId: id,
-    legs: [
-      { account: source, amount: -params.amount },
-      { account: target, amount: params.amount },
-    ],
-  });
   await tx.query(
     `INSERT INTO transfers (id, tenant_id, asset_id, from_customer_id, to_customer_id, amount, memo)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -79,6 +68,17 @@ export async function transfer(
       params.memo ?? null,
     ],
   );
+  await post(tx, {
+    tenantId,
+    txnId: id,
+    reason: 'transfer',
+    refType: 'transfer',
+    refId: id,
+    legs: [
+      { account: source, amount: -params.amount },
+      { account: target, amount: params.amount },
+    ],
+  });
   return getTransfer(tx, tenantId, id);
 }
 

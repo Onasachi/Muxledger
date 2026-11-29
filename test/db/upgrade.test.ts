@@ -15,7 +15,7 @@ import {
   migrate,
   recordReconciliation,
 } from '@muxledger/core';
-import { encodeMuxedContract } from '@muxledger/stellar';
+import { encodeMuxedContract, formatEventId } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { expect, inject, it } from 'vitest';
@@ -249,7 +249,7 @@ it('a database from before comes through all migrations with everything it had',
   const [usdc] = await listAssets(db, tenant);
   expect((await getWithdrawal(db, tenant, submitted)).nonce).toBe(5n);
   const landed = {
-    id: 'event-99',
+    id: formatEventId({ ledger: 940, tx: 1, op: 0, event: 0 }),
     ledger: 940,
     txHash: 'late',
     opIndex: 0,
@@ -271,6 +271,7 @@ it('a database from before comes through all migrations with everything it had',
   const books = new Books(db, acme, usdc!);
   books.ledger = 950;
   await run(`UPDATE ingest_cursor SET ledger_seq = 950 WHERE tenant_id = $1`, tenant);
+  await books.compared(950);
   await recordReconciliation(db, usdc!, { ledgerSeq: 950, onChain: 1_447n });
   const w = await getWithdrawal(db, tenant, pending);
   const attempt = await db.tx((tx) =>

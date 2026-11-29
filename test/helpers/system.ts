@@ -13,7 +13,7 @@ import {
 } from '@muxledger/core';
 import { MuxLedger, verifyWebhook, type WebhookEvent } from '@muxledger/sdk';
 import { LocalSigner, readTokenBalance, sleep } from '@muxledger/stellar';
-import { Address } from '@stellar/stellar-sdk';
+import { Address, nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import type { Config } from '../../apps/muxledger/src/config.js';
 import { Metrics } from '../../apps/muxledger/src/metrics.js';
@@ -40,6 +40,8 @@ export class ChaosRpc {
   failTransferSimulations = 0;
   /** Silently leave transfers from these addresses out of getEvents. */
   loseTransfersFrom: string[] = [];
+  /** Say that deposits for one ID were for another. */
+  swapIds: { from: string; to: string } | null = null;
   readonly calls = new Map<string, number>();
   #lastPage: string | undefined;
 
@@ -123,6 +125,13 @@ export class ChaosRpc {
         }
         text = JSON.stringify(answer);
       }
+      if (call.method === 'getEvents' && this.swapIds) {
+        const { from, to } = this.swapIds;
+        const answer = JSON.parse(text) as { result?: { events: { value: string }[] } };
+        for (const event of answer.result?.events ?? [])
+          event.value = swapId(event.value, from, to);
+        text = JSON.stringify(answer);
+      }
       if (call.method === 'sendTransaction' && this.loseSendResponses > 0) {
         this.loseSendResponses -= 1;
         return void request.socket.destroy();
@@ -142,6 +151,23 @@ export class ChaosRpc {
     this.#server.closeAllConnections();
     this.#server.close();
   }
+}
+
+function swapId(value: string, from: string, to: string): string {
+  const data = xdr.ScVal.fromXdr(value, 'base64');
+  if (data.type !== 'scvMap') return value;
+  const { amount, to_muxed_id: id } = scValToNative(data) as Record<string, unknown>;
+  if (String(id) !== from) return value;
+  return xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('amount'),
+      val: nativeToScVal(amount, { type: 'i128' }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('to_muxed_id'),
+      val: nativeToScVal(BigInt(to), { type: 'u64' }),
+    }),
+  ]).toXdr('base64');
 }
 
 /** The business's webhook endpoint. */
@@ -229,7 +255,8 @@ export class System {
       rpcHeaders: {},
       backfillRpcUrl: chain.rpcUrl,
       backfillRpcHeaders: {},
-      reconcileRpcUrl: null,
+      // Of another provider.
+      reconcileRpcUrl: chain.rpcUrl,
       reconcileRpcHeaders: {},
       networkPassphrase: chain.networkPassphrase,
       encryptionKey: randomBytes(32).toString('hex'),

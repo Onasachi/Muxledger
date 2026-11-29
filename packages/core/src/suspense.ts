@@ -143,6 +143,11 @@ export async function assignSuspense(
 
   const amount = BigInt(item.amount);
   const scope = { tenantId, assetId: item.asset_id };
+  await tx.query(
+    `UPDATE chain_events SET status = 'credited', customer_id = $2, resolved_at = now()
+      WHERE id = $1`,
+    [item.id, customer.id],
+  );
   await post(tx, {
     tenantId,
     reason: 'assignment',
@@ -156,11 +161,6 @@ export async function assignSuspense(
       },
     ],
   });
-  await tx.query(
-    `UPDATE chain_events SET status = 'credited', customer_id = $2, resolved_at = now()
-      WHERE id = $1`,
-    [item.id, customer.id],
-  );
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'suspense.assigned',

@@ -197,7 +197,7 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 | `deposit.suspense`        | A deposit arrived that belongs to nobody                                                                                                                        |
 | `withdrawal.confirmed`    | A payout was seen on-chain                                                                                                                                      |
 | `withdrawal.failed`       | A payout will not happen                                                                                                                                        |
-| `reconciliation.mismatch` | Books and chain disagree                                                                                                                                        |
+| `reconciliation.mismatch` | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                       |
 | `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours. |
 
 ```json

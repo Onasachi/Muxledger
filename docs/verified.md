@@ -109,8 +109,12 @@ and `wallet-backend` had it right all along.
 
 **Paying out what was never there.** Not in the plan. A wrong or malicious RPC can invent a deposit,
 and a limit of a day's payouts is a lot to lose before the next reconciliation. No payout is signed
-until the books were found to equal the chain at or after the ledger that ingestion had reached when
-it was requested.
+until the books were found to equal the chain through everything it can be paid from.
+
+**Comparing totals (6.5).** Not enough. An earlier version did only that, with a second RPC, and two
+reviews broke it in ways that totals cannot show: an event dated in the future is in the balance and in
+no comparison; a deposit that is said to be for somebody else leaves the total as it is. Now every event
+is compared as well (Run, `test/db/liars.test.ts`, `test/integration/system.test.ts`).
 
 **Recording the hash after submitting.** If the process dies in between, a payout is on its
 way that the database does not know about. The signed authorization is committed _before_

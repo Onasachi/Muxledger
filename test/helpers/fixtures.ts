@@ -21,11 +21,18 @@ import {
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
-import { endOfLedgerCursor, formatEventId, parseAddress } from '@muxledger/stellar';
+import { endOfLedgerCursor, formatEventId, parseAddress, parseEventId } from '@muxledger/stellar';
 import { hash, Keypair, StrKey } from '@stellar/stellar-sdk';
 
 export const contractId = () => StrKey.encodeContract(randomBytes(32));
 export const accountAddress = () => Keypair.random().publicKey();
+
+/** The next event of the same operation, otherwise the same. */
+export function another(event: PoolEvent): PoolEvent {
+  const eventIndex = event.eventIndex + 1;
+  const id = formatEventId({ ...parseEventId(event.id), event: eventIndex });
+  return { ...event, eventIndex, id };
+}
 
 /** A tenant with one asset, and a fake chain that emits events into its books. */
 export class Books {
@@ -158,8 +165,17 @@ export class Books {
     return attempt;
   }
 
+  /** The reconciler found that the events in the books are the ones on the chain. */
+  async compared(through = this.ledger): Promise<void> {
+    await this.db.query(
+      'UPDATE event_audits SET ledger_seq = $2 WHERE asset_id = $1 AND ledger_seq < $2',
+      [this.asset.id, through],
+    );
+  }
+
   /** Records a reconciliation at the tip. The chain agrees, or is off by `difference`. */
   async reconcile(difference = 0n) {
+    await this.compared();
     const total = await ledgerTotalAt(this.db, this.tenant.id, this.asset.id, this.ledger);
     return recordReconciliation(this.db, this.asset, {
       ledgerSeq: this.ledger,

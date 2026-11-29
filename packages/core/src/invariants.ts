@@ -176,8 +176,8 @@ export async function checkInvariants(
                       WHERE c.withdrawal_id = w.id AND c.status IN ('settled','void')) ev,
             LATERAL (SELECT count(*) AS n FROM withdrawal_attempts t
                       WHERE t.withdrawal_id = w.id AND t.state = 'landed') att
-      WHERE (w.status = 'confirmed') <> (ev.n = 1 AND att.n = 1)
-         OR ev.n > 1 OR att.n > 1`,
+      WHERE CASE WHEN w.status = 'confirmed' THEN (ev.n, att.n) <> (1, 1)
+                 ELSE (ev.n, att.n) <> (0, 0) END`,
   );
   await check(
     'every settling event is the payout it settled',

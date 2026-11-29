@@ -1,16 +1,35 @@
 import {
   type Asset,
+  comparedThrough,
+  compareEvents,
   type Database,
+  type EventDifference,
   getCursor,
   getTenant,
   ledgerTotalAt,
   listAssets,
   listTenants,
+  type Movement,
+  movements,
   parseReconciliationRequest,
   type Reconciliation,
   recordReconciliation,
 } from '@muxledger/core';
-import { Alarm, closeTime, type RpcClient, readTokenBalance, sleep } from '@muxledger/stellar';
+import {
+  Alarm,
+  balanceEventFilters,
+  type ContractEvent,
+  closeTime,
+  decodeTokenEvent,
+  type EventSource,
+  EventWindowExpiredError,
+  endOfLedgerCursor,
+  RpcBehindError,
+  type RpcClient,
+  RpcEventSource,
+  readTokenBalance,
+  sleep,
+} from '@muxledger/stellar';
 
 export interface Logger {
   info(data: object, message: string): void;
@@ -27,6 +46,8 @@ export interface ReconcilerOptions {
   rpc: RpcClient;
   networkPassphrase: string;
   logger: Logger;
+  /** Older events than `rpc` has. */
+  archive?: EventSource;
   /** Time between full runs. */
   intervalMs?: number;
   /** How long to wait for ingestion to reach the ledger a balance was read at. */
@@ -40,7 +61,7 @@ export type ReconcileResult =
   | Reconciliation
   /** Ingestion has not reached the ledger of the balance yet. */
   | { status: 'lagging'; behind: number }
-  /** The RPC serves an old balance. That it fits the books says nothing about now. */
+  /** The RPC serves an old balance, or cannot say what happened. That it fits proves nothing. */
   | { status: 'stale'; reason: string };
 
 /** A chain that has not moved for so long is an RPC that is stuck. */
@@ -53,7 +74,7 @@ const GATHER_MS = 200;
 
 /**
  * Compares what the pool holds on-chain with what the books say it should hold, both
- * as of the same ledger.
+ * as of the same ledger, and every event up to that ledger with the one in the books.
  *
  * Payouts wait for it: none is signed before the books were proven at or after the
  * ledger at which it was requested.
@@ -61,10 +82,12 @@ const GATHER_MS = 200;
 export class Reconciler {
   readonly #o: ReconcilerOptions;
   readonly #concurrency: number;
+  readonly #events: EventSource;
 
   constructor(options: ReconcilerOptions) {
     this.#o = options;
     this.#concurrency = options.concurrency ?? 8;
+    this.#events = new RpcEventSource({ rpc: options.rpc });
   }
 
   /** Runs on a schedule, when a payout needs it, and after payouts settle. */
@@ -157,14 +180,19 @@ export class Reconciler {
 
     // The books can only be judged at a ledger they have reached.
     const behind = await this.#waitFor(tenant.id, reading.ledger, options.signal);
+    const early = behind > 0 || reading.ledger < asset.openingLedger;
     const stale = await this.#staleness(tenant.id, reading.ledger, options.signal);
+    const events = early
+      ? { differences: [] }
+      : await this.#compareEvents(tenant.account, asset, reading.ledger, options.signal);
+    const doubt = stale ?? events.unknown;
     let result: ReconcileResult;
-    if (behind > 0 || reading.ledger < asset.openingLedger) {
+    if (early) {
       result = { status: 'lagging', behind };
       logger.warn({ tenant: tenant.id, behind }, 'ingestion is behind; not reconciling');
-    } else if (stale && (await this.#fits(asset, reading))) {
-      result = { status: 'stale', reason: stale };
-      logger.error({ tenant: tenant.id, asset: asset.code, stale }, 'cannot reconcile');
+    } else if (doubt && events.differences.length === 0 && (await this.#fits(asset, reading))) {
+      result = { status: 'stale', reason: doubt };
+      logger.error({ tenant: tenant.id, asset: asset.code, reason: doubt }, 'cannot reconcile');
     } else {
       result = await recordReconciliation(
         db,
@@ -172,6 +200,7 @@ export class Reconciler {
         {
           ledgerSeq: reading.ledger,
           onChain: reading.amount,
+          differences: events.differences,
           detail: {
             authorized: reading.authorized,
             live_until_ledger: reading.liveUntilLedger,
@@ -185,12 +214,84 @@ export class Reconciler {
         ledger: reading.ledger,
         onChain: reading.amount.toString(),
         difference: result.difference.toString(),
+        ...(events.differences.length > 0 && { events: events.differences.slice(0, 20) }),
       };
       if (result.status === 'ok') logger.info(log, 'reconciled');
       else logger.error(log, 'RECONCILIATION MISMATCH');
     }
     this.#o.onResult?.(result, asset);
     return result;
+  }
+
+  /**
+   * Compares the events that were booked up to a ledger with those that this RPC has. One
+   * that invents a deposit, says that it was for somebody else, or leaves something out,
+   * would otherwise only be noticed if the total changes.
+   */
+  async #compareEvents(
+    account: string,
+    asset: Asset,
+    through: number,
+    signal?: AbortSignal,
+  ): Promise<{ differences: EventDifference[]; unknown?: string }> {
+    const { db, archive } = this.#o;
+    const filters = balanceEventFilters(account, [asset.contract]);
+    const deadline = Date.now() + (this.#o.catchUpMs ?? 30_000);
+    let from = await comparedThrough(db, asset);
+    let cursor = endOfLedgerCursor(from);
+    let source = this.#events;
+    /** Seen, in a ledger that has not been read to its end. */
+    let seen: Movement[] = [];
+    while (from < through) {
+      const page = await source.read(cursor, filters, signal).catch((error: unknown) => {
+        if (error instanceof EventWindowExpiredError || error instanceof RpcBehindError) {
+          return error;
+        }
+        throw error;
+      });
+      if (page instanceof EventWindowExpiredError) {
+        if (archive && source !== archive) {
+          source = archive;
+          continue;
+        }
+        const unknown = `events after ledger ${from} cannot be compared: the RPC has them from ${page.oldestLedger}`;
+        return { differences: [], unknown };
+      }
+      const progress = !(page instanceof RpcBehindError) && page.cursor !== cursor;
+      if (!progress) {
+        // Another node behind the same address, a little later than the one with the balance.
+        if (Date.now() >= deadline) {
+          const unknown = `the RPC has balances of ledger ${through}, and events only through ${from}`;
+          return { differences: [], unknown };
+        }
+        await sleep(200, signal);
+        continue;
+      }
+      seen.push(...page.events.flatMap((event) => understand(account, asset, event)));
+      cursor = page.cursor;
+      const upTo = Math.min(page.scannedThrough, through);
+      if (upTo <= from) continue;
+      const result = await compareEvents(db, asset, {
+        from,
+        through: upTo,
+        movements: seen.filter((m) => m.ledger <= upTo),
+      });
+      if (result === 'behind') {
+        return { differences: [], unknown: `events are not booked through ledger ${upTo} yet` };
+      }
+      if (result === 'moved') {
+        // Somebody else was faster, or wants them compared again.
+        from = await comparedThrough(db, asset);
+        cursor = endOfLedgerCursor(from);
+        seen = [];
+        source = this.#events;
+        continue;
+      }
+      if (result.length > 0) return { differences: result };
+      from = upTo;
+      seen = seen.filter((m) => m.ledger > upTo);
+    }
+    return { differences: [] };
   }
 
   /** Why a balance of this ledger is too old to prove anything, if it is. */
@@ -222,4 +323,24 @@ export class Reconciler {
       await sleep(100, signal);
     }
   }
+}
+
+/** An event that cannot be understood is like no event in the books. */
+function understand(account: string, asset: Asset, event: ContractEvent): Movement[] {
+  if (event.contractId !== asset.contract) return [];
+  const decoded = decodeTokenEvent(event.topics, event.data);
+  if (decoded.ok) return movements(account, { ...event, ...decoded.event });
+  return [
+    {
+      eventId: event.id,
+      ledger: event.ledger,
+      txHash: event.txHash,
+      direction: 'in',
+      type: decoded.reason,
+      from: null,
+      to: account,
+      amount: 0n,
+      muxedId: null,
+    },
+  ];
 }

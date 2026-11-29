@@ -70,18 +70,11 @@ import {
   voidEvent,
   webhookSecrets,
 } from '@muxledger/core';
-import { Reconciler } from '@muxledger/reconciler';
-import {
-  encodeMuxedContract,
-  endOfLedgerCursor,
-  payoutNonce,
-  RpcClient,
-  U64_MAX,
-} from '@muxledger/stellar';
-import { nativeToScVal, SorobanDataBuilder } from '@stellar/stellar-sdk';
+import { encodeMuxedContract, endOfLedgerCursor, payoutNonce, U64_MAX } from '@muxledger/stellar';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, MIGRATIONS, type RoleName } from '../helpers/db.js';
-import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
+import { FakeRpc, reconciler } from '../helpers/fake-rpc.js';
+import { accountAddress, another, Books, contractId } from '../helpers/fixtures.js';
 
 /** What services have. */
 let db: Database;
@@ -606,6 +599,28 @@ describe('the database', () => {
     }
   });
 
+  it('cannot attach what triggers do to tables of their own', async () => {
+    const { rows: functions } = await owner.query<{ name: string }>(
+      `SELECT proname AS name FROM pg_proc p
+        WHERE pronamespace = 'public'::regnamespace AND prorettype = 'trigger'::regtype`,
+    );
+    expect(functions.length).toBeGreaterThan(15);
+    await owner.query(`DO $$ BEGIN
+      EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO muxledger_webhooks', current_database());
+    END $$`);
+    for (const { name } of functions) {
+      const attach = as('webhooks').tx(async (tx) => {
+        await tx.query(
+          'CREATE TEMPORARY TABLE mine ON COMMIT DROP AS SELECT now() AS created_at WHERE false',
+        );
+        await tx.query(
+          `CREATE TRIGGER mine AFTER INSERT ON mine FOR EACH ROW EXECUTE FUNCTION public.${name}()`,
+        );
+      });
+      await expect(attach, name).rejects.toThrow('permission denied for function');
+    }
+  });
+
   it('is not fooled by temporary tables that look like its own', async () => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -913,7 +928,7 @@ describe('deposits', () => {
     const b = await Books.create(db);
     const c = await b.customer();
     const first = b.event({ amount: 1n, toMuxedId: c.muxedId });
-    await b.ingest([first, { ...first, eventIndex: 1, id: `${first.id}x` }]);
+    await b.ingest([first, another(first)]);
     expect((await balanceOf(b, c.id)).balance).toBe(2n);
   });
 
@@ -977,12 +992,12 @@ describe('deposits', () => {
     const { nonce } = await a.attempt(w);
     // One on-chain event: same transaction, same index.
     const out = a.payoutEvent(w, nonce);
+    b.ledger = out.ledger - 1;
     const incoming = b.event({
       ...out,
       to: b.tenant.account,
       from: a.tenant.account,
       toMuxedId: payee.muxedId,
-      ledger: b.ledger + 1,
       token: b.asset.contract,
     });
     expect(await a.ingest([out])).toEqual(['settled']);
@@ -1166,8 +1181,7 @@ describe('withdrawals', () => {
     const nonces = [(await b.attempt(ws[0]!)).nonce, (await b.attempt(ws[1]!)).nonce];
     // Someone batched both entries into one transaction.
     const first = b.payoutEvent(ws[0]!, 0n, { spentNonces: nonces });
-    const second = { ...first, eventIndex: 1, id: `${first.id}x` };
-    expect(await b.ingest([first, second])).toEqual(['settled', 'settled']);
+    expect(await b.ingest([first, another(first)])).toEqual(['settled', 'settled']);
     for (const w of ws) expect((await b.reload(w)).status).toBe('confirmed');
   });
 
@@ -1331,6 +1345,9 @@ describe('withdrawals', () => {
     const quick = (onChain: bigint) =>
       recordReconciliation(db, b.asset, { ledgerSeq: b.ledger, onChain }, { forTheRecord: false });
     expect(await quick(150n)).toMatchObject({ status: 'ok', ledgerSeq: b.ledger, onChain: 150n });
+    // That the total is right is not enough.
+    expect(await isBacked(db, w)).toBe(false);
+    await b.compared();
     expect(await isBacked(db, w)).toBe(true);
     expect(await rows()).toBe(1);
     expect((await latestReconciliations(db, b.tenant.id))[0]).toMatchObject({
@@ -1531,7 +1548,6 @@ describe('withdrawals', () => {
     ['another amount', { amount: 41n }],
     ['another place', { to: accountAddress() }],
     ['nobody: it was clawed back', { type: 'clawback', to: null, spentNonces: [] }],
-    ['the same place, but before there was a signature', { ledger: 1_001 }],
   ] as const)('are not held up by an outflow to %s', async (_, what) => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -1541,6 +1557,24 @@ describe('withdrawals', () => {
     const w = await b.withdraw(c, 40n);
     const attempt = await b.attempt(w, 10);
     await b.ingest([b.payoutEvent(w, 12345n, what as Partial<PoolEvent>)]);
+    expect(await fittingOutflow(db, w, attempt)).toBeNull();
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([], b.ledger);
+    await b.reconcile();
+    const close = db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
+    expect(await close).toBe(true);
+  });
+
+  it('are not held up by an outflow from before there was a signature', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 200n);
+    const w = await b.withdraw(c, 40n);
+    await b.ingest([b.payoutEvent(w, 12345n)]);
+    b.ledger += 10;
+    await b.ingest([], b.ledger);
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const attempt = await b.attempt(w, 10);
     expect(await fittingOutflow(db, w, attempt)).toBeNull();
     b.ledger = attempt.expirationLedger;
     await b.ingest([], b.ledger);
@@ -2088,32 +2122,12 @@ describe('reconciliation', () => {
 
   describe('by the reconciler', () => {
     /** An RPC that says how old it is, and that the pool is empty. */
-    const reconciler = (tip: { ledger: number; age?: number }) =>
-      new Reconciler({
-        db,
-        networkPassphrase: 'test',
-        logger: { info() {}, warn() {}, error() {} },
-        catchUpMs: 0,
-        rpc: new RpcClient({
-          url: 'http://rpc.invalid',
-          fetch: async (_, init) => {
-            const { id, method } = JSON.parse(String(init?.body));
-            const seconds = Math.floor((Date.now() - (tip.age ?? 1_000)) / 1_000);
-            const zero = nativeToScVal(0n, { type: 'i128' }).toXdr('base64');
-            const result = {
-              latestLedger: tip.ledger,
-              ...(method === 'getHealth' && { latestLedgerCloseTime: String(seconds) }),
-              ...(method === 'getLedgerEntries' && { entries: [] }),
-              ...(method === 'simulateTransaction' && {
-                results: [{ xdr: zero, auth: [] }],
-                minResourceFee: '1',
-                transactionData: new SorobanDataBuilder().build().toXdr('base64'),
-              }),
-            };
-            return new Response(JSON.stringify({ jsonrpc: '2.0', id, result }));
-          },
-        }),
-      });
+    const look = (b: Books, tip: { ledger: number; age?: number }) => {
+      const rpc = FakeRpc.of(b);
+      rpc.ledger = tip.ledger;
+      rpc.ageMs = tip.age ?? 1_000;
+      return reconciler(db, rpc).reconcileTenant(b.tenant.id);
+    };
     const checks = async (b: Books) =>
       (await db.query('SELECT 1 FROM reconciliations WHERE tenant_id = $1', [b.tenant.id]))
         .rowCount;
@@ -2126,25 +2140,33 @@ describe('reconciliation', () => {
       b.ledger += 200;
       await b.ingest([], b.ledger);
       const ledger = b.ledger - behind;
-      const [result] = await reconciler({ ledger, ...tip }).reconcileTenant(b.tenant.id);
+      const [result] = await look(b, { ledger, ...tip });
       expect(result).toMatchObject({ status: 'stale' });
       expect(await checks(b)).toBe(0);
       expect(
         (await db.query('SELECT 1 FROM books_proofs WHERE tenant_id = $1', [b.tenant.id])).rowCount,
       ).toBe(0);
       // Bad news counts, however old.
+      await owner.query('UPDATE event_audits SET ledger_seq = $2 WHERE asset_id = $1', [
+        b.asset.id,
+        ledger - 2,
+      ]);
       const c = await b.customer();
       const event = b.event({ amount: 5n, toMuxedId: c.muxedId, ledger: ledger - 1 });
       await b.ingest([event]);
-      const [bad] = await reconciler({ ledger, ...tip }).reconcileTenant(b.tenant.id);
-      expect(bad).toMatchObject({ status: 'mismatch', difference: -5n });
+      const [bad] = await look(b, { ledger, ...tip });
+      expect(bad).toMatchObject({
+        status: 'mismatch',
+        difference: -5n,
+        detail: { events: [{ what: 'not_on_chain', event_id: event.id }] },
+      });
     });
 
     it('is satisfied by a recent one', async () => {
       const b = await Books.create(db);
       b.ledger += 200;
       await b.ingest([], b.ledger);
-      const [result] = await reconciler({ ledger: b.ledger - 20 }).reconcileTenant(b.tenant.id);
+      const [result] = await look(b, { ledger: b.ledger - 20 });
       expect(result).toMatchObject({ status: 'ok', ledgerSeq: b.ledger - 20 });
       expect(await checks(b)).toBe(1);
     });
@@ -2304,11 +2326,11 @@ describe('ingestion', () => {
     );
     const sink = ledgerSink(db, b.tenant.id);
     for (let batch = 0; batch < 12; batch++) {
-      const events = Array.from({ length: 40 }, () =>
-        b.event({ amount: 1n, toMuxedId: pick().muxedId }),
-      ).map((e) => ({ ...e, ledger: 2_000 + batch }));
-      const { cursor, tokens } = await sink.target();
       const ledger = 2_000 + batch;
+      const events = Array.from({ length: 40 }, () =>
+        b.event({ amount: 1n, toMuxedId: pick().muxedId, ledger }),
+      );
+      const { cursor, tokens } = await sink.target();
       await db.query('UPDATE ingest_cursor SET latest_ledger = $2 WHERE tenant_id = $1', [
         b.tenant.id,
         ledger,
@@ -2467,7 +2489,11 @@ describe('ingestion', () => {
     // Another business that saw the same event reports it under an ID of its own.
     const other = await Books.create(db);
     await db.tx((tx) =>
-      bookEvent(tx, other.tenant, other.asset, { ...stray, to: other.tenant.account }),
+      bookEvent(tx, other.tenant, other.asset, {
+        ...stray,
+        to: other.tenant.account,
+        token: other.asset.contract,
+      }),
     );
     const { rows } = await db.query<{ event_id: string }>(
       'SELECT event_id FROM outbox WHERE tenant_id = $1',

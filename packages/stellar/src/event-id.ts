@@ -38,6 +38,15 @@ export function parseEventId(id: string): EventPosition {
   };
 }
 
+/** Whether an event, or a cursor, comes after another. */
+export function isAfter(id: string, other: string): boolean {
+  const [a, b] = [parseEventId(id), parseEventId(other)];
+  for (const part of ['ledger', 'tx', 'op', 'event'] as const) {
+    if (a[part] !== b[part]) return a[part] > b[part];
+  }
+  return false;
+}
+
 /** The cursor that means "everything up to and including `ledger` has been read". */
 export function endOfLedgerCursor(ledger: number): string {
   return formatEventId({ ledger, tx: TX_MAX, op: OP_MAX, event: EVENT_MAX });

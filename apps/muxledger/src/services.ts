@@ -248,6 +248,9 @@ const reconciler: Service = async (ctx, signal) => {
   await new Reconciler({
     db,
     rpc: rpcFor(config, 'reconcile'),
+    ...(config.backfillRpcUrl && {
+      archive: new LedgerMetaSource({ rpc: rpcFor(config, 'backfill') }),
+    }),
     networkPassphrase: config.networkPassphrase,
     logger,
     intervalMs: config.reconcileIntervalMs,

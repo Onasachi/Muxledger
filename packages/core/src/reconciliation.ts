@@ -1,5 +1,6 @@
 import type { Asset } from './assets.js';
 import type { Database, Queryable, Tx } from './db.js';
+import type { EventDifference } from './event-audit.js';
 import { type AssetTotals, assetTotals } from './ledger.js';
 import { raiseAlert } from './tenants.js';
 
@@ -90,8 +91,13 @@ export async function recordReconciliation(
 export interface BalanceReading {
   ledgerSeq: number;
   onChain: bigint;
+  /** What is wrong about the events up to that ledger. */
+  differences?: EventDifference[];
   detail?: Record<string, unknown>;
 }
+
+/** More than that is not worth reading. */
+const SHOWN = 20;
 
 interface Books {
   total: bigint;
@@ -110,7 +116,8 @@ function readBooks(
   return db.tx(async (tx) => {
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const total = await ledgerTotalAt(tx, tenantId, id, reading.ledgerSeq);
-    if (total === reading.onChain && !full) return { total, parts: null };
+    const fits = total === reading.onChain && !reading.differences?.length;
+    if (fits && !full) return { total, parts: null };
     const totals = await assetTotals(tx, tenantId, id);
     return { total, parts: { totals, errors: await internalErrors(tx, tenantId, id, totals) } };
   });
@@ -144,7 +151,9 @@ async function recordVerdict(
   }
 
   const { totals, errors } = parts;
-  const status = reading.onChain === total && errors.length === 0 ? 'ok' : 'mismatch';
+  const events = reading.differences ?? [];
+  const fits = reading.onChain === total && errors.length === 0 && events.length === 0;
+  const status = fits ? 'ok' : 'mismatch';
   // Good news about an earlier ledger, from an answer that took long, is no news.
   if (status === 'ok' && previous && reading.ledgerSeq < previous.ledgerSeq) return previous;
 
@@ -165,6 +174,10 @@ async function recordVerdict(
         fees: totals.fees.toString(),
         held: totals.held.toString(),
         ...(errors.length > 0 && { errors }),
+        ...(events.length > 0 && {
+          events: events.slice(0, SHOWN),
+          events_that_differ: events.length,
+        }),
         ...reading.detail,
       }),
     ],
@@ -175,11 +188,16 @@ async function recordVerdict(
 
   const isNews =
     status === 'mismatch' &&
-    (previous?.status !== 'mismatch' || previous.difference !== current.difference);
+    (previous?.status !== 'mismatch' ||
+      previous.difference !== current.difference ||
+      !sameEvents(previous, current));
   if (isNews) {
     await raiseAlert(tx, tenantId, {
       type: 'reconciliation.mismatch',
-      reason: `reconciliation mismatch of ${current.difference} ${asset.code}`,
+      reason:
+        events.length > 0
+          ? `${events.length} events of ${asset.code} differ between the books and the chain`
+          : `reconciliation mismatch of ${current.difference} ${asset.code}`,
       data: {
         reconciliation_id: rows[0]!.id,
         asset: asset.code,
@@ -189,10 +207,17 @@ async function recordVerdict(
         difference: current.difference.toString(),
         ledger: reading.ledgerSeq,
         ...(errors.length > 0 && { errors }),
+        ...(events.length > 0 && { events: events.slice(0, SHOWN) }),
       },
     });
   }
   return current;
+}
+
+function sameEvents(a: Reconciliation, b: Reconciliation): boolean {
+  const ids = ({ detail }: Reconciliation) =>
+    ((detail['events'] ?? []) as EventDifference[]).map((e) => `${e.what} ${e.event_id}`).join();
+  return ids(a) === ids(b);
 }
 
 /** Until the books have been found right at a later ledger, nothing is signed. */

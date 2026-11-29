@@ -1,18 +1,22 @@
 import {
+  acceptEvents,
   adjust,
   audit,
   booksDigest,
   checkInvariants,
+  comparedThrough,
   declareUnpaid,
   failWithdrawal,
   getBookedEvent,
   getCursor,
   getWithdrawal,
+  latestReconciliations,
   listAssets,
   listTenants,
   listUnexpectedOutflows,
   parseAmount,
   pinNetwork,
+  resolveAsset,
   rewindCursor,
   migrate as runMigrations,
   spentBy,
@@ -22,6 +26,7 @@ import { Reconciler } from '@muxledger/reconciler';
 import {
   decodeTokenEvent,
   findEvent,
+  LedgerMetaSource,
   readContextRules,
   readContractInstance,
   readGuardians,
@@ -36,7 +41,7 @@ import { loadConfig, migrationsDir, read, required } from '../config.js';
 import { rpcFor } from '../services.js';
 import { resolveSigner } from '../signers.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
-import { chain } from './tenants.js';
+import { connect } from './tenants.js';
 
 export const migrate: Command = async (argv) => {
   parse(argv, {}, []);
@@ -79,12 +84,14 @@ export const verify: Command = async (argv) => {
 export const reconcile: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
   // The one that the service asks. Another opinion would overrule it.
-  const { rpc, networkPassphrase } = chain('reconcile');
+  const { rpc, networkPassphrase } = await connect('reconcile');
+  const archive = read(process.env, 'BACKFILL_RPC_URL') ? (await connect('backfill')).rpc : null;
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const reconciler = new Reconciler({
       db,
       rpc,
+      ...(archive && { archive: new LedgerMetaSource({ rpc: archive }) }),
       networkPassphrase,
       logger: pino({ level: 'silent' }),
     });
@@ -132,7 +139,7 @@ export const rewind: Command = async (argv) => {
         `nothing before ledger ${opened} is booked, so there is nothing to read`,
       );
     }
-    const { oldestLedger } = await chain().rpc.getHealth();
+    const { oldestLedger } = await (await connect()).rpc.getHealth();
     if (toLedger + 1 < oldestLedger && !read(process.env, 'BACKFILL_RPC_URL')) {
       throw new UsageError(
         `the RPC only has ledgers from ${oldestLedger}; set BACKFILL_RPC_URL to read earlier ones`,
@@ -176,7 +183,8 @@ export const eventVoid: Command = async (argv) => {
     if (!booked) throw new UsageError('no such event');
     let note = '';
     if (options.unverified !== 'yes') {
-      const found = await findEvent(chain('reconcile').rpc, tenant.account, {
+      const { rpc } = await connect('reconcile');
+      const found = await findEvent(rpc, tenant.account, {
         id: eventId,
         token: booked.token,
       });
@@ -184,6 +192,9 @@ export const eventVoid: Command = async (argv) => {
       const same =
         decoded?.ok &&
         found?.txHash === booked.txHash &&
+        decoded.event.type === booked.type &&
+        decoded.event.from === booked.from &&
+        decoded.event.to === booked.to &&
         decoded.event.amount === booked.amount &&
         decoded.event.toMuxedId === booked.toMuxedId;
       if (same) throw new UsageError('the chain has this event, so it cannot be undone');
@@ -200,6 +211,28 @@ export const eventVoid: Command = async (argv) => {
       moved_to_suspense: moved.suspense,
       ...(note && { note }),
     });
+  });
+};
+
+/**
+ * A human's word that events were booked as they happened, for ledgers that no RPC has any
+ * more. The reconciler compares what comes after them.
+ */
+export const eventAccept: Command = async (argv) => {
+  const { options, args } = parse(argv, { asset: {}, 'through-ledger': {}, reason: {} }, [
+    'tenant',
+  ]);
+  const through = Number(options['through-ledger']);
+  if (!Number.isSafeInteger(through) || through < 1) {
+    throw new UsageError('--through-ledger must be a ledger number');
+  }
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const asset = await resolveAsset(db, tenant.id, options.asset);
+    const { from } = await db.tx((tx) =>
+      acceptEvents(tx, asset, { through, reason: options.reason, actor: operator() }),
+    );
+    print({ asset: asset.code, accepted_after_ledger: from, accepted_through_ledger: through });
   });
 };
 
@@ -257,7 +290,8 @@ export const withdrawalUnpaid: Command = async (argv) => {
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
-    const { spent } = await readNonce(chain('reconcile').rpc, tenant.account, withdrawal.nonce);
+    const { rpc } = await connect('reconcile');
+    const { spent } = await readNonce(rpc, tenant.account, withdrawal.nonce);
     if (spent && !(await spentBy(db, tenant.id, withdrawal.nonce))) {
       throw new UsageError(
         'the chain says that this payout was made, but its event was not read; use another RPC and rewind',
@@ -405,6 +439,17 @@ export const doctor: Command = async (argv) => {
         return `not frozen, ${guardians.length} guardians, archived in no less than ${days} days`;
       });
       for (const asset of await listAssets(db, tenant.id)) {
+        await report(`books of ${asset.code}`, async () => {
+          const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+          const compared = await comparedThrough(db, asset);
+          const [last] = await latestReconciliations(db, tenant.id, asset.id);
+          assert(last?.status !== 'mismatch', 'do not match the chain; see reconcile');
+          assert(
+            ledgerSeq - compared < 4_320,
+            `events are compared with the chain only through ledger ${compared}; see reconcile`,
+          );
+          return `match the chain; events compared through ${ledgerSeq - compared} ledgers ago`;
+        });
         await report(`payout rule for ${asset.code}`, async () => {
           const found: string[] = [];
           let why = 'the account has none';

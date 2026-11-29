@@ -57,6 +57,7 @@ beforeEach(() => {
   system.rpc.loseTransfersFrom = [];
   system.rpc.failTransferSimulations = 0;
   system.rpc.inventDeposits = null;
+  system.rpc.swapIds = null;
 });
 
 // After every scenario: the books agree with themselves and with the chain.
@@ -703,6 +704,10 @@ describe('attacks and crashes', () => {
       }),
       async (worker) => {
         system.rpc.loseTransfersFrom = [acme.pool.address, accomplice.publicKey()];
+        // Nobody else is asked about events and balances. Only about the nonce.
+        await system.stop();
+        system.config.reconcileRpcUrl = null;
+        system.start(['api', 'ingestor', 'webhooks', 'reconciler']);
         const w = await withdraw(c, 60n, recipient.publicKey());
         await eventually(async () => {
           await worker.processOnce();
@@ -730,6 +735,9 @@ describe('attacks and crashes', () => {
         expect(await balance(c)).toMatchObject({ balance: '100', held: '60' });
 
         system.rpc.loseTransfersFrom = [];
+        await system.stop();
+        system.config.reconcileRpcUrl = system.chain.rpcUrl;
+        system.start(['api', 'ingestor', 'webhooks', 'reconciler']);
         await system.db.tx((tx) => rewindCursor(tx, acme.tenant.id, before));
         const done = await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
         expect(done.status).toBe('confirmed');
@@ -739,6 +747,60 @@ describe('attacks and crashes', () => {
       },
       { authTtlLedgers: 6 },
     );
+  });
+
+  it('a deposit that the RPC gave to somebody else cannot be paid out, although the total is right', async () => {
+    const b = await system.business([usd], { maxPerTransfer: 10_000n, maxPerWindow: 10_000n });
+    const [victim, thief] = [await customer(b), await customer(b)];
+    const recipient = await system.chain.holder(usd, 0n);
+    const before = (await getCursor(system.db, b.tenant.id, 'main')).ledgerSeq;
+    system.rpc.swapIds = { from: victim.muxed_id, to: thief.muxed_id };
+    await deposit(victim.address_w, 300n);
+    await balanceIs(thief, 300n, b);
+    const { withdrawal_id: id } = await withdraw(thief, 300n, recipient.publicKey(), b);
+
+    const alert = await webhook('reconciliation.mismatch', () => true, b);
+    expect(alert.data).toMatchObject({
+      difference: '0',
+      withdrawals_paused: true,
+      events: [
+        { what: 'not_on_chain', amount: '300', muxed_id: thief.muxed_id },
+        { what: 'not_in_books', amount: '300', muxed_id: victim.muxed_id },
+      ],
+    });
+    for (let i = 0; i < 10; i++) {
+      await system.db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [id]);
+      await sleep(200);
+    }
+    expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
+    expect(await tokenBalance(recipient.publicKey())).toBe(0n);
+    await expect(b.mux.withdrawals.resume()).rejects.toMatchObject({ code: 'books_mismatch' });
+
+    // Undone, and read again from an RPC that tells the truth.
+    system.rpc.swapIds = null;
+    await system.db.tx((tx) => failWithdrawal(tx, id, { code: 'cancelled', message: 'test' }));
+    const { rows } = await system.db.query<{ event_id: string }>(
+      `SELECT event_id FROM chain_events WHERE tenant_id = $1 AND customer_id = $2`,
+      [b.tenant.id, thief.customer_id],
+    );
+    await system.db.tx(async (tx) => {
+      await voidEvent(tx, b.tenant.id, {
+        eventId: rows[0]!.event_id,
+        direction: 'in',
+        reason: 'test',
+        actor: 'cli:ops',
+      });
+      await rewindCursor(tx, b.tenant.id, before);
+    });
+    await balanceIs(victim, 300n, b);
+    await balanceIs(thief, 0n, b);
+    await reconciled(b);
+    await b.mux.withdrawals.resume();
+    const honestly = await withdraw(victim, 300n, recipient.publicKey(), b);
+    expect((await b.mux.withdrawals.waitFor(honestly.withdrawal_id, { pollMs: 200 })).status).toBe(
+      'confirmed',
+    );
+    expect(await tokenBalance(recipient.publicKey())).toBe(300n);
   });
 
   it('a deposit that the RPC made up cannot be paid out, not even once', async () => {

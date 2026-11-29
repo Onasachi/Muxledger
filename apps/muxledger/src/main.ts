@@ -46,6 +46,8 @@ Operate
   outflows <tenant> [--limit N]       money that left without being a payout of ours
   event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       undo an event that the chain does not have
+  event accept <tenant> --asset A --through-ledger N --reason R
+                                      events were booked right, in ledgers that no RPC has any more
   customer restore <tenant> --ref R --address W..
                                       bring back a customer that the database has lost
   withdrawals pause <tenant> --reason R
@@ -74,6 +76,7 @@ const COMMANDS: Record<string, Command> = {
   adjust: ops.adjustBooks,
   outflows: ops.outflows,
   'event void': ops.eventVoid,
+  'event accept': ops.eventAccept,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,
   'withdrawal fail': ops.withdrawalFail,

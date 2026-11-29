@@ -7,15 +7,20 @@ import {
   type Customer,
   checkInvariants,
   closeDeadAttempt,
+  compareAgain,
+  comparedThrough,
+  compareEvents,
   customerBalances,
   type Database,
   failWithdrawal,
   getWithdrawal,
   isBacked,
   LedgerError,
+  latestReconciliations,
   ledgerTotalAt,
   listSuspense,
   liveAttempt,
+  movements,
   type PoolEvent,
   recordReconciliation,
   requestWithdrawal,
@@ -61,6 +66,8 @@ type Step =
       /** Leave out a payout, and perhaps a deposit that hides its absence. */
       lose: { which: number; compensate: boolean } | null;
       invent: { who: number; amount: bigint } | null;
+      /** Say that a deposit was for somebody else. */
+      swap: { which: number; who: number } | null;
     }
   | { kind: 'redeliver'; count: number }
   | { kind: 'reconcile' }
@@ -125,6 +132,7 @@ const step: fc.Arbitrary<Step> = fc.oneof(
       crashAfter: rarely(15, fc.nat(2)),
       lose: rarely(45, fc.record({ which: fc.nat(2), compensate: fc.boolean() })),
       invent: rarely(7, fc.record({ who, amount: large })),
+      swap: rarely(30, fc.record({ which: fc.nat(2), who })),
     }),
   },
   { weight: 2, arbitrary: fc.record({ kind: kind('redeliver'), count: fc.nat(4) }) },
@@ -154,8 +162,16 @@ class World {
   readonly landedAt = new Map<bigint, number>();
   /** Events that happened, but that the RPC never told the books about. */
   readonly lost: PoolEvent[] = [];
-  /** Deposits that the RPC told the books about, but that never happened. */
+  /** Deposits that the RPC told the books about, but that never happened, or not like that. */
   readonly invented: PoolEvent[] = [];
+  /** What it told, where that is not what happened. */
+  readonly told = new Map<PoolEvent, PoolEvent>();
+  /**
+   * Whether events are compared with those of another RPC, which is honest. Otherwise what is
+   * wrong with one is wrong with both, and the other defences are on their own. (Balances are
+   * always the right ones.)
+   */
+  secondLook = false;
   /** Where payouts go: an account, and one exchange under two IDs and none. */
   readonly destinations: string[];
   ingested: number;
@@ -163,8 +179,8 @@ class World {
   constructor(
     readonly books: Books,
     readonly customers: Customer[],
-    /** What is wrong with the RPC: it leaves out payouts, or makes up deposits. */
-    readonly rpc: 'honest' | 'loses' | 'invents',
+    /** What is wrong with the RPC: it leaves out payouts, or makes up deposits, or swaps them. */
+    readonly rpc: 'honest' | 'loses' | 'invents' | 'swaps',
   ) {
     this.ingested = books.ledger;
     this.balanceAt.set(books.ledger, 0n);
@@ -202,6 +218,15 @@ class World {
       this.landedAt.set(attempt.nonce, this.books.ledger);
       this.paid.set(withdrawal.id, (this.paid.get(withdrawal.id) ?? 0) + 1);
     }
+  }
+
+  /** What the reconciler finds. */
+  look(): PoolEvent[] {
+    if (this.secondLook || this.rpc === 'honest') return this.events;
+    return [
+      ...this.events.filter((e) => !this.lost.includes(e)).map((e) => this.told.get(e) ?? e),
+      ...(this.rpc === 'invents' ? this.invented : []),
+    ];
   }
 
   emit(overrides: Partial<PoolEvent> & { amount: bigint }): void {
@@ -297,7 +322,8 @@ async function apply(w: World, s: Step): Promise<void> {
         }),
       );
       if (attempt) {
-        // Nothing that was requested after a deposit was made up may ever be signed.
+        // Nothing that was requested after a deposit was made up, or given to somebody else, may
+        // ever be signed.
         for (const e of w.invented) {
           expect(e.ledger).toBeGreaterThan(withdrawal.requestedLedger);
         }
@@ -364,19 +390,48 @@ async function apply(w: World, s: Step): Promise<void> {
           }
         }
       }
+      if (w.rpc === 'swaps' && s.swap !== null) {
+        const ids = customers.map((c) => c.muxedId);
+        const real = pick(
+          batch.filter((e) => e.toMuxedId !== null && ids.includes(e.toMuxedId)),
+          s.swap.which,
+        );
+        const thief = customers[s.swap.who]!;
+        if (real && real.toMuxedId !== thief.muxedId) {
+          const told = { ...real, toMuxedId: thief.muxedId };
+          w.told.set(real, told);
+          w.invented.push(told);
+          batch = batch.map((e) => (e === real ? told : e));
+        }
+      }
       await books.ingest(batch, through);
       w.ingested = through;
       return;
     }
-    case 'reconcile':
+    case 'reconcile': {
+      const from = await comparedThrough(db, books.asset);
+      const differences =
+        from < w.ingested
+          ? await compareEvents(db, books.asset, {
+              from,
+              through: w.ingested,
+              movements: w
+                .look()
+                .filter((e) => e.ledger > from && e.ledger <= w.ingested)
+                .flatMap((e) => movements(books.tenant.account, e)),
+            })
+          : [];
+      if (typeof differences === 'string') throw new Error(differences);
       await recordReconciliation(db, books.asset, {
         ledgerSeq: w.ingested,
         onChain: w.onChain(),
+        differences,
       });
       return;
+    }
     case 'redeliver':
       for (const e of w.events
-        .filter((x) => x.ledger <= w.ingested && !w.lost.includes(x))
+        .filter((x) => x.ledger <= w.ingested && !w.lost.includes(x) && !w.told.has(x))
         .slice(-s.count - 1)) {
         expect(new Set(await books.book(e))).toEqual(new Set(['duplicate']));
       }
@@ -401,7 +456,7 @@ async function apply(w: World, s: Step): Promise<void> {
         books.ledger = tip;
         w.balanceAt.set(tip, w.balance);
       }
-      const rest = { upTo: 10_000, crashAfter: null, lose: null, invent: null };
+      const rest = { upTo: 10_000, crashAfter: null, lose: null, invent: null, swap: null };
       await apply(w, { kind: 'ingest', ...rest });
       await apply(w, { kind: 'reconcile' });
       await apply(w, { kind: 'sweep' });
@@ -455,11 +510,12 @@ async function giveUp(w: World): Promise<void> {
   }
 }
 
-async function run(steps: Step[], rpc: World['rpc']): Promise<World> {
+async function run(steps: Step[], rpc: World['rpc'], secondLook = false): Promise<World> {
   const books = await Books.create(db);
   await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [books.tenant.id]);
   const customers = [await books.customer(), await books.customer(), await books.customer()];
   const w = new World(books, customers, rpc);
+  w.secondLook = secondLook;
   for (const s of steps) {
     await apply(w, s);
     if (w.lost.length + w.invented.length === 0) await checkAgainstChain(w);
@@ -576,7 +632,15 @@ it('nothing is paid twice, or refunded after it was paid, even by an RPC that lo
       }
 
       // Reading the lost ledgers again, from an RPC that has them, repairs the books.
+      const before = Math.min(...w.lost.map((e) => e.ledger)) - 1;
+      if (w.lost.length > 0) {
+        await db.tx((tx) => compareAgain(tx, w.books.tenant.id, before));
+      }
       for (const event of w.lost) await w.books.book(event);
+      w.secondLook = true;
+      w.books.ledger += 1;
+      await w.books.ingest([], w.books.ledger);
+      w.ingested = w.books.ledger;
       await checkAgainstChain(w);
       for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
       await giveUp(w);
@@ -586,6 +650,36 @@ it('nothing is paid twice, or refunded after it was paid, even by an RPC that lo
     parameters,
   );
   coverage.expectPerRun({ signed: 1.5, paid: 1, lost: 0.5 });
+}, 900_000);
+
+it('what an RPC left out is noticed, also if the total is right', async () => {
+  const coverage = new Coverage();
+  await fc.assert(
+    fc.asyncProperty(steps, async (history) => {
+      const w = await run(history, 'loses', true);
+      const [last] = await latestReconciliations(db, w.books.tenant.id);
+      expect(last!.status).toBe(w.lost.length > 0 ? 'mismatch' : 'ok');
+      await coverage.add(w);
+    }),
+    { ...parameters, numRuns: Math.ceil(numRuns / 3) },
+  );
+  coverage.expectPerRun({ lost: 0.1 });
+}, 900_000);
+
+it('a deposit that an RPC gave to somebody else is never paid out', async () => {
+  const coverage = new Coverage();
+  await fc.assert(
+    fc.asyncProperty(steps, async (history) => {
+      // The property itself is checked at every signature, in `apply`.
+      const w = await run(history, 'swaps', true);
+      const [last] = await latestReconciliations(db, w.books.tenant.id);
+      expect(last!.status).toBe(w.invented.length > 0 ? 'mismatch' : 'ok');
+      expect(await checkInvariants(db, w.books.tenant.id)).toEqual([]);
+      await coverage.add(w);
+    }),
+    parameters,
+  );
+  coverage.expectPerRun({ signed: 1, invented: 0.2 });
 }, 900_000);
 
 it('money that an RPC made up is never paid out', async () => {

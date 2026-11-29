@@ -200,14 +200,12 @@ export async function pauseWithdrawals(
   reason: string,
   actor: Actor,
 ): Promise<boolean> {
-  const { rowCount } = await tx.query(
-    `UPDATE tenants SET withdrawals_paused_at = now(), withdrawals_paused_reason = $2
-     WHERE id = $1 AND withdrawals_paused_at IS NULL`,
-    [tenantId, reason],
+  // Services may call this, and not write what it writes: they could start payouts again.
+  const { rows } = await tx.query<{ paused: boolean }>(
+    'SELECT pause_withdrawals($1, $2, $3) AS paused',
+    [tenantId, reason, actor],
   );
-  if (!rowCount) return false;
-  await audit(tx, tenantId, { actor, action: 'withdrawals.paused', detail: { reason } });
-  return true;
+  return rows[0]!.paused;
 }
 
 /** Allows payouts again. Not while the books are known to be wrong, unless somebody insists. */

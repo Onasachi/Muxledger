@@ -36,16 +36,26 @@ import { parse, UsageError } from '../args.js';
 import { headers, read, required } from '../config.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 
-export function chain(use: 'live' | 'reconcile' = 'live') {
-  const own = use === 'reconcile' && read(process.env, 'RECONCILE_RPC_URL') !== undefined;
-  const prefix = own ? 'RECONCILE' : 'STELLAR';
+export function chain(use: 'live' | 'reconcile' | 'backfill' = 'live') {
+  const prefix = use === 'live' ? 'STELLAR' : use.toUpperCase();
+  const own = read(process.env, `${prefix}_RPC_URL`) !== undefined ? prefix : 'STELLAR';
   return {
     rpc: new RpcClient({
-      url: required(process.env, `${prefix}_RPC_URL`),
-      headers: headers(process.env, `${prefix}_RPC_HEADERS`),
+      url: required(process.env, `${own}_RPC_URL`),
+      headers: headers(process.env, `${own}_RPC_HEADERS`),
     }),
     networkPassphrase: required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
   };
+}
+
+/** Before taking an RPC's word for what did not happen: on another network, nothing did. */
+export async function connect(use: 'live' | 'reconcile' | 'backfill' = 'live') {
+  const { rpc, networkPassphrase } = chain(use);
+  const { passphrase } = await rpc.getNetwork();
+  if (passphrase !== networkPassphrase) {
+    throw new UsageError(`the ${use} RPC is on "${passphrase}", not "${networkPassphrase}"`);
+  }
+  return { rpc, networkPassphrase };
 }
 
 export const tenantCreate: Command = async (argv) => {
@@ -54,15 +64,10 @@ export const tenantCreate: Command = async (argv) => {
     { name: {}, account: {}, 'operator-key': { optional: true } },
     [],
   );
-  const { rpc, networkPassphrase } = chain();
-  const network = await rpc.getNetwork();
-  if (network.passphrase !== networkPassphrase) {
-    throw new UsageError(`RPC is on "${network.passphrase}", not "${networkPassphrase}"`);
-  }
-  if (network.protocolVersion < 30) {
-    throw new UsageError(
-      `W... addresses need Protocol 30; this network is on ${network.protocolVersion}`,
-    );
+  const { rpc, networkPassphrase } = await connect();
+  const { protocolVersion } = await rpc.getNetwork();
+  if (protocolVersion < 30) {
+    throw new UsageError(`W... addresses need Protocol 30; this network is on ${protocolVersion}`);
   }
   const instance = await readContractInstance(rpc, options.account);
   if (!instance.exists) throw new UsageError(`${options.account} does not exist on this network`);
@@ -152,7 +157,7 @@ export const customerRestore: Command = async (argv) => {
 export const assetAdd: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant', 'asset']);
   // What the pool holds already comes from where it will be compared with.
-  const { rpc, networkPassphrase } = chain('reconcile');
+  const { rpc, networkPassphrase } = await connect('reconcile');
   const identity = parseAsset(args.asset);
   // Derived, not asked for: nothing but this asset's SAC can live at this address.
   const contract = assetContractId(identity, networkPassphrase);
@@ -198,7 +203,7 @@ export const assetCorrectOpening: Command = async (argv) => {
     // Two opinions, if there are two to be had.
     const differences: bigint[] = [];
     for (const use of ['live', 'reconcile'] as const) {
-      const { rpc } = chain(use);
+      const { rpc } = await connect(use);
       const balance = await readTokenBalance(
         rpc,
         asset.contract,

@@ -41,6 +41,7 @@ const CHANGE = [
   'withdrawal_attempts',
   'outbox',
   'books_proofs',
+  'event_audits',
 ];
 /** Bounded, so old rows have to go. */
 const PRUNE = ['unlisted_tokens', 'ignored_events'];
@@ -53,13 +54,17 @@ const TENANT =
 /** Rows can be locked with that, and no more. Who they belong to cannot change. */
 const lock = (...tables: string[]) => tables.map((t) => `UPDATE (id) ON ${t}`);
 const insert = (...tables: string[]) => tables.map((t) => `INSERT ON ${t}`);
-/** Everybody can trip the breaker, and report it. */
+/** Everybody can trip the breaker, and report it. Not reset it. */
 const ALARM = [
   `SELECT (${TENANT}) ON tenants`,
-  'UPDATE (withdrawals_paused_at, withdrawals_paused_reason) ON tenants',
-  ...insert('audit_log', 'outbox'),
+  'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
+  ...insert('outbox'),
   'SELECT (event_id) ON outbox',
 ];
+/** What became of a webhook. Not what it says. */
+const DELIVERY =
+  'UPDATE (attempts, next_try_at, first_try_at, lease_until, delivered_at, failed_at, ' +
+  'last_status, last_error) ON outbox';
 /** What the gauges on /metrics are read from. */
 const GAUGES = ['SELECT ON withdrawals, chain_events, outbox, ingest_cursor'];
 const ALL_SEQUENCES = 'USAGE ON ALL SEQUENCES IN SCHEMA public';
@@ -73,10 +78,12 @@ const GRANTS: Record<Role, string[]> = {
     ...lock('ledger_accounts'),
     ...PRUNE.map((t) => `DELETE ON ${t}`),
     'EXECUTE ON FUNCTION last_settled_entry()',
+    'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
   ],
   api: [
     START,
     ...ALARM,
+    'UPDATE (withdrawals_paused_at, withdrawals_paused_reason) ON tenants',
     'SELECT (nonce_key) ON tenants',
     'SELECT ON api_keys, customers, deposit_id_counters, assets, ledger_accounts, ledger_entries, ' +
       'ingest_cursor, chain_events, unlisted_tokens, ignored_events, transfers, withdrawals, ' +
@@ -84,13 +91,13 @@ const GRANTS: Record<Role, string[]> = {
     ALL_SEQUENCES,
     ...insert(
       ...['customers', 'ledger_accounts', 'ledger_entries', 'transfers', 'withdrawals'],
-      'idempotency_keys',
+      ...['idempotency_keys', 'audit_log'],
     ),
     'UPDATE (last_used_at) ON api_keys',
     'UPDATE (status) ON customers',
     'UPDATE (next) ON deposit_id_counters',
     'UPDATE (status, customer_id, resolved_at) ON chain_events',
-    'UPDATE ON outbox',
+    DELIVERY,
     ...lock('ledger_accounts'),
   ],
   ingestor: [
@@ -114,21 +121,23 @@ const GRANTS: Record<Role, string[]> = {
     START,
     ...ALARM,
     ...GAUGES,
-    'SELECT ON assets, customers, withdrawal_attempts, books_proofs',
+    'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
     'UPDATE (status, error_code, error, lease_until, next_attempt_at, updated_at) ON withdrawals',
     'UPDATE ON withdrawal_attempts',
-    ...lock('assets', 'customers'),
+    ...lock('tenants', 'assets', 'customers'),
   ],
   reconciler: [
     START,
     ...ALARM,
     ...GAUGES,
-    'SELECT ON assets, ledger_accounts, ledger_entries, reconciliations, books_proofs',
+    'SELECT ON assets, ledger_accounts, ledger_entries, reconciliations, books_proofs, ' +
+      'event_audits',
     ALL_SEQUENCES,
     ...insert('reconciliations', 'books_proofs'),
     'UPDATE ON books_proofs',
+    'UPDATE (ledger_seq, compared_at) ON event_audits',
     'EXECUTE ON FUNCTION last_settled_entry()',
   ],
   // Talks to strangers, and needs next to nothing.
@@ -136,7 +145,7 @@ const GRANTS: Record<Role, string[]> = {
     START,
     'SELECT ON outbox',
     'SELECT (id, webhook_url, webhook_secret, webhook_secret_prev, webhook_secret_prev_until) ON tenants',
-    'UPDATE ON outbox',
+    DELIVERY,
   ],
 };
 
@@ -149,7 +158,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('last_settled_entry()') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('pause_withdrawals(uuid, text, text)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.
@@ -163,7 +172,6 @@ export async function applyGrants(db: Database): Promise<string[]> {
   for (const [service, role] of Object.entries(ROLES) as [Role, string][]) {
     if (!(await exists(db, role))) continue;
     await db.tx(async (tx) => {
-      await tx.query('REVOKE ALL ON FUNCTION last_settled_entry() FROM PUBLIC');
       await tx.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${role}`);
       await tx.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${role}`);
       await tx.query(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM ${role}`);
