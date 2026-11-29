@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { type Actor, audit } from './audit.js';
 import { sha256 } from './crypto.js';
 import type { Queryable } from './db.js';
 import { uuid } from './ids.js';
@@ -21,15 +22,35 @@ export interface ApiKey {
  */
 export async function createApiKey(
   db: Queryable,
-  params: { tenantId: string; name: string; scopes: Scope[] },
+  params: {
+    tenantId: string;
+    name: string;
+    scopes: Scope[];
+    expiresAt?: Date | null;
+    actor?: Actor;
+  },
 ): Promise<{ id: string; key: string }> {
   const key = `mxl_${randomBytes(32).toString('base64url')}`;
   const id = uuid();
   await db.query(
-    `INSERT INTO api_keys (id, tenant_id, name, prefix, hash, scopes)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [id, params.tenantId, params.name, key.slice(0, 10), sha256(key), params.scopes],
+    `INSERT INTO api_keys (id, tenant_id, name, prefix, hash, scopes, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      id,
+      params.tenantId,
+      params.name,
+      key.slice(0, 10),
+      sha256(key),
+      params.scopes,
+      params.expiresAt ?? null,
+    ],
   );
+  await audit(db, params.tenantId, {
+    actor: params.actor ?? 'system',
+    action: 'api_key.created',
+    target: id,
+    detail: { name: params.name, scopes: params.scopes, expires_at: params.expiresAt ?? null },
+  });
   return { id, key };
 }
 
@@ -44,7 +65,8 @@ export async function authenticate(db: Queryable, key: string): Promise<ApiKey |
   }>(
     `SELECT id, tenant_id, name, scopes,
             (last_used_at IS NULL OR last_used_at < now() - interval '1 minute') AS stale
-       FROM api_keys WHERE hash = $1 AND revoked_at IS NULL`,
+       FROM api_keys
+      WHERE hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`,
     [sha256(key)],
   );
   const row = rows[0];
@@ -62,19 +84,27 @@ export async function listApiKeys(db: Queryable, tenantId: string) {
     scopes: Scope[];
     created_at: Date;
     last_used_at: Date | null;
+    expires_at: Date | null;
     revoked_at: Date | null;
   }>(
-    `SELECT id, name, prefix, scopes, created_at, last_used_at, revoked_at
+    `SELECT id, name, prefix, scopes, created_at, last_used_at, expires_at, revoked_at
        FROM api_keys WHERE tenant_id = $1 ORDER BY created_at`,
     [tenantId],
   );
   return rows;
 }
 
-export async function revokeApiKey(db: Queryable, tenantId: string, id: string): Promise<boolean> {
+export async function revokeApiKey(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+  actor: Actor = 'system',
+): Promise<boolean> {
   const { rowCount } = await db.query(
     'UPDATE api_keys SET revoked_at = now() WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL',
     [tenantId, id],
   );
-  return rowCount === 1;
+  if (!rowCount) return false;
+  await audit(db, tenantId, { actor, action: 'api_key.revoked', target: id });
+  return true;
 }

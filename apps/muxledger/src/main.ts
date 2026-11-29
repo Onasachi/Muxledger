@@ -30,7 +30,7 @@ Set up a business
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
   asset add <tenant> <native|CODE:ISSUER>
   asset list|enable|disable ...
-  key create <tenant> --name N --scopes read,write,withdraw
+  key create <tenant> --name N --scopes read,write,withdraw [--expires-days D]
   key list <tenant> | key revoke <tenant> <key-id>
   webhook set <tenant> --url URL | webhook rotate <tenant>
 

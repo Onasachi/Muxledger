@@ -40,7 +40,7 @@ export interface Config {
   webhookAllowHttp: boolean;
   publicPay: boolean;
   rateLimitPerMinute: number;
-  trustProxy: boolean;
+  trustProxy: false | number | string;
 }
 
 /**
@@ -103,8 +103,23 @@ export function loadConfig(env: Env = process.env): Config {
     webhookAllowHttp: flag(env, 'WEBHOOK_ALLOW_HTTP', false),
     publicPay: flag(env, 'PUBLIC_PAY', false),
     rateLimitPerMinute: integer(env, 'RATE_LIMIT_PER_MINUTE', 600, 1, 1_000_000),
-    trustProxy: flag(env, 'TRUST_PROXY', false),
+    trustProxy: proxies(env),
   };
+}
+
+/**
+ * How many proxies are in front, or their addresses. Believing everybody would let anyone
+ * choose the address that limits apply to.
+ */
+function proxies(env: Env): Config['trustProxy'] {
+  const value = read(env, 'TRUST_PROXY')?.toLowerCase() ?? 'false';
+  if (['false', 'no', 'off', '0'].includes(value)) return false;
+  if (['true', 'yes', 'on'].includes(value)) return 1;
+  if (/^\d$/.test(value)) return Number(value);
+  if (!value.split(',').every((part) => /^\s*[0-9a-f.:]+(\/\d{1,3})?\s*$/.test(part))) {
+    throw new ConfigError('TRUST_PROXY must be false, a number of proxies, or their addresses');
+  }
+  return value;
 }
 
 export function migrationsDir(env: Env = process.env): string {

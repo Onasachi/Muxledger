@@ -110,11 +110,16 @@ export const tenantUpdate: Command = async (argv) => {
   }
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    await updateTenant(db, tenant.id, {
-      ...(options.name && { name: options.name }),
-      ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
-      ...(pause && { pauseOnAlert: pause === 'on' }),
-    });
+    await updateTenant(
+      db,
+      tenant.id,
+      {
+        ...(options.name && { name: options.name }),
+        ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
+        ...(pause && { pauseOnAlert: pause === 'on' }),
+      },
+      operator(),
+    );
     print('updated');
   });
 };
@@ -165,6 +170,7 @@ export const assetAdd: Command = async (argv) => {
         decimals: SAC_DECIMALS,
         openingBalance: balance.amount,
         openingLedger: balance.ledger,
+        actor: operator(),
       }),
     );
     print({
@@ -191,7 +197,7 @@ const setEnabled =
     await withDatabase(async (db) => {
       const tenant = await findTenant(db, args.tenant);
       const asset = await resolveAsset(db, tenant.id, args.asset);
-      await setAssetEnabled(db, tenant.id, asset.id, enabled);
+      await setAssetEnabled(db, tenant.id, asset.id, enabled, operator());
       print(enabled ? 'enabled' : 'disabled');
     });
   };
@@ -199,7 +205,15 @@ export const assetEnable = setEnabled(true);
 export const assetDisable = setEnabled(false);
 
 export const keyCreate: Command = async (argv) => {
-  const { options, args } = parse(argv, { name: {}, scopes: { default: 'read' } }, ['tenant']);
+  const { options, args } = parse(
+    argv,
+    { name: {}, scopes: { default: 'read' }, 'expires-days': { optional: true } },
+    ['tenant'],
+  );
+  const days = options['expires-days'];
+  if (days !== undefined && !(Number(days) > 0)) {
+    throw new UsageError('--expires-days must be a positive number');
+  }
   const scopes = options.scopes.split(',').map((s) => s.trim());
   const unknown = scopes.filter((s) => !SCOPES.includes(s as Scope));
   if (unknown.length > 0) throw new UsageError(`unknown scopes: ${unknown.join(', ')}`);
@@ -209,6 +223,8 @@ export const keyCreate: Command = async (argv) => {
       tenantId: tenant.id,
       name: options.name,
       scopes: scopes as Scope[],
+      expiresAt: days === undefined ? null : new Date(Date.now() + Number(days) * 86_400_000),
+      actor: operator(),
     });
     print({ key_id: created.id, api_key: created.key, note: 'shown once; store it now' });
   });
@@ -225,7 +241,7 @@ export const keyRevoke: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant', 'key-id']);
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    const revoked = await revokeApiKey(db, tenant.id, args['key-id']);
+    const revoked = await revokeApiKey(db, tenant.id, args['key-id'], operator());
     if (!revoked) throw new UsageError('no such active key');
     print('revoked');
   });
@@ -250,6 +266,7 @@ async function issueSecret(ref: string, url: string | undefined, overlapHours: n
     const tenant = await findTenant(db, ref);
     const secret = await setWebhook(db, box, tenant.id, {
       overlapHours,
+      actor: operator(),
       ...(url !== undefined && { url }),
     });
     print({ webhook_secret: secret, note: 'shown once; store it now' });

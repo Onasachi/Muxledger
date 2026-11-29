@@ -150,7 +150,7 @@ async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
           mode: 'incoming',
           pollMs: Math.max(10_000, config.ingestPollMs * 10),
           sink: unlistedSink(db, tenant.id),
-          onError: (error) => log.debug({ err: error }, 'watching unlisted tokens failed'),
+          onError: (error) => log.warn({ err: error }, 'watching unlisted tokens failed'),
         }).run(signal),
       );
     }

@@ -123,7 +123,7 @@ muxledger.internal {
 ```
 
 The proxy must pass the original `Host` header, as Caddy does (nginx: `proxy_set_header Host
-$host`); the dashboard refuses forms whose `Origin` is another host. Set `TRUST_PROXY=true`, so that
+$host`); the dashboard refuses forms whose `Origin` is another host. Set `TRUST_PROXY=1` (one proxy), so that
 rate limits see the caller's address. The session cookie requires https;
 `DASHBOARD_INSECURE_COOKIE=true` is for trying things out on your own machine. People sign in to the
 dashboard with an API key, and can do what its scopes allow.
@@ -203,7 +203,7 @@ own review.
 | `WEBHOOK_ALLOW_HTTP`                                  | false             | For receivers on a private network                                            |
 | `PUBLIC_PAY`                                          | false             | Serve the hosted pay page's data                                              |
 | `RATE_LIMIT_PER_MINUTE`                               | 600               | Per API key, or per address without one                                       |
-| `TRUST_PROXY`                                         | false             |                                                                               |
+| `TRUST_PROXY`                                         | false             | How many proxies are in front, or their addresses                             |
 | `HOST`, `PORT`                                        | 0.0.0.0, 8080     | API                                                                           |
 | `METRICS_PORT`                                        |                   | Prometheus metrics at `/metrics`                                              |
 | `LOG_LEVEL`                                           | info              | JSON logs                                                                     |

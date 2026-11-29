@@ -72,12 +72,7 @@ const idempotencyHeader = Type.Object({
 export function registerRoutes(app: App, options: ApiOptions): void {
   const { db } = options;
 
-  /** Runs a mutation at most once per Idempotency-Key. */
-  async function mutate(
-    request: FastifyRequest,
-    reply: FastifyReply,
-    fn: (tx: Tx, key: string) => Promise<IdempotentResponse>,
-  ): Promise<never> {
+  function idempotencyKey(request: FastifyRequest): string {
     const key = request.headers['idempotency-key'];
     if (typeof key !== 'string' || key.length < 1 || key.length > 255) {
       throw new LedgerError(
@@ -85,11 +80,22 @@ export function registerRoutes(app: App, options: ApiOptions): void {
         'this call requires an Idempotency-Key header of 1 to 255 characters',
       );
     }
+    return key;
+  }
+
+  /** Runs a mutation at most once per Idempotency-Key. */
+  async function mutate(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    fn: (tx: Tx, key: string) => Promise<IdempotentResponse>,
+  ): Promise<never> {
+    const key = idempotencyKey(request);
     const response = await idempotent(
       db,
       {
         tenantId: request.apiKey.tenantId,
         key,
+        route: `${request.method} ${request.routeOptions.url}`,
         method: request.method,
         path: request.url,
         body: request.body,
@@ -386,19 +392,23 @@ export function registerRoutes(app: App, options: ApiOptions): void {
       config: requires('withdraw'),
       schema: {
         summary: 'Stop all payouts',
-        description: 'Payouts that are already signed are still followed to their end.',
+        description:
+          'Payouts that are already signed are still followed to their end. Takes effect ' +
+          'every time, also when a key is used again: an old answer must not pass for a stop.',
         tags: ['withdrawals'],
         headers: idempotencyHeader,
         body: s.Pause,
         response: { 200: s.PauseState, ...errors },
       },
     },
-    (request, reply) =>
-      mutate(request, reply, async (tx) => {
-        const { tenantId } = request.apiKey;
+    async (request) => {
+      idempotencyKey(request);
+      const { tenantId } = request.apiKey;
+      return db.tx(async (tx) => {
         await pauseWithdrawals(tx, tenantId, request.body.reason, actor(request));
-        return { status: 200, body: present.pauseState(await getTenant(tx, tenantId)) };
-      }),
+        return present.pauseState(await getTenant(tx, tenantId));
+      });
+    },
   );
 
   app.post(
@@ -712,6 +722,8 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     app.get(
       '/v1/public/pay/:id',
       {
+        // The pay page asks on behalf of everybody who opens it.
+        config: { rateLimit: { max: 10 * (options.rateLimitPerMinute ?? 600) } },
         schema: {
           summary: 'What a payer needs to know about a deposit address',
           tags: ['public'],

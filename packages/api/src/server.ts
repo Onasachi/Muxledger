@@ -33,15 +33,20 @@ export interface ApiOptions {
   reconcileStaleMs?: number;
   /** Serve what the hosted pay page needs without authentication. */
   publicPay?: boolean;
-  /** Addresses of proxies whose forwarding headers are believed. */
-  trustProxy?: boolean | string;
+  /** Proxies whose forwarding headers are believed: how many, or their addresses. */
+  trustProxy?: false | number | string;
 }
 
 export async function buildServer(options: ApiOptions) {
   const app = Fastify({
     loggerInstance: options.logger,
     bodyLimit: 64 * 1024,
-    trustProxy: options.trustProxy ?? false,
+    // Whoever sends slowly does not get to keep a connection.
+    requestTimeout: 30_000,
+    trustProxy:
+      typeof options.trustProxy === 'number'
+        ? (_, hop) => hop < (options.trustProxy as number)
+        : (options.trustProxy ?? false),
     requestIdHeader: false,
     genReqId: () => `req_${crypto.randomUUID()}`,
   })
@@ -69,27 +74,58 @@ export async function buildServer(options: ApiOptions) {
     },
   });
 
+  const perMinute = options.rateLimitPerMinute ?? 600;
+  const tooMany = () => new LedgerError('rate_limited', 'too many requests');
   await app.register(rateLimit, {
-    max: options.rateLimitPerMinute ?? 600,
+    max: perMinute,
     timeWindow: 60_000,
-    // Per key where there is one. Hashed, so keys do not sit in the limiter's memory.
+    // After authentication: what counts is the key, not whatever was sent as one.
+    hook: 'preParsing',
     keyGenerator: (request) =>
-      request.headers.authorization
-        ? sha256(request.headers.authorization).toString('base64')
-        : request.ip,
-    errorResponseBuilder: () => new LedgerError('rate_limited', 'too many requests'),
+      request.apiKey ? `key:${request.apiKey.id}` : `address:${request.ip}`,
+    errorResponseBuilder: tooMany,
   });
+  const failures = app.createRateLimit({
+    max: Math.min(60, perMinute),
+    timeWindow: 60_000,
+    keyGenerator: (request) => `failed:${request.ip}`,
+  });
+  /** Keys that have worked. Whoever shares an address with somebody who guesses can go on. */
+  const working = new Set<string>();
 
-  app.addHook('onRequest', async (request) => {
+  app.addHook('onRequest', async (request, reply) => {
     const { scope } = request.routeOptions.config;
     if (!scope) return;
-    const match = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '');
-    const key = match && (await authenticate(options.db, match[1]!));
-    if (!key) throw new LedgerError('unauthorized', 'missing or invalid API key');
+    const token = /^Bearer (\S{1,200})$/.exec(request.headers.authorization ?? '')?.[1];
+    const digest = token ? sha256(token).toString('base64') : '';
+    if (!working.has(digest)) {
+      const limit = await failures(request, { increment: false });
+      if (!limit.isAllowed && limit.isExceeded) {
+        reply.header('retry-after', limit.ttlInSeconds);
+        throw tooMany();
+      }
+    }
+    const key = token ? await authenticate(options.db, token) : null;
+    if (!key) {
+      working.delete(digest);
+      await failures(request);
+      throw new LedgerError('unauthorized', 'missing or invalid API key');
+    }
+    if (working.size >= 10_000) working.clear();
+    working.add(digest);
     if (!key.scopes.includes(scope)) {
       throw new LedgerError('forbidden', `this API key lacks the "${scope}" scope`);
     }
     request.apiKey = key;
+  });
+
+  // Text that Postgres cannot store as it is. Refused here, as the mistake that it is.
+  app.addHook('preValidation', async (request) => {
+    for (const part of [request.params, request.query, request.body]) {
+      if (!isStorable(part)) {
+        throw new LedgerError('invalid_request', 'text contains characters that are not valid');
+      }
+    }
   });
 
   app.addHook('onSend', async (request, reply) => {
@@ -115,7 +151,7 @@ export async function buildServer(options: ApiOptions) {
     return send(500, 'internal', 'internal error');
   });
 
-  app.setNotFoundHandler((request, reply) =>
+  app.setNotFoundHandler({ preHandler: app.rateLimit() }, (request, reply) =>
     reply.status(404).send({
       error: { code: 'not_found', message: 'no such endpoint' },
       request_id: request.id,
@@ -125,6 +161,13 @@ export async function buildServer(options: ApiOptions) {
   registerRoutes(app, options);
   await app.ready();
   return app;
+}
+
+/** No NUL, and no half of a surrogate pair, anywhere in it. */
+function isStorable(value: unknown): boolean {
+  if (typeof value === 'string') return value.isWellFormed() && !value.includes('\0');
+  if (value === null || typeof value !== 'object') return true;
+  return Object.entries(value).every(([k, v]) => isStorable(k) && isStorable(v));
 }
 
 export type ApiServer = Awaited<ReturnType<typeof buildServer>>;

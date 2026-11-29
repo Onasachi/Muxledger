@@ -6,9 +6,13 @@ import {
   createAsset,
   type Database,
   recordReconciliation,
+  revokeApiKey,
   type Scope,
   SecretBox,
+  setAssetEnabled,
   setWebhook,
+  sha256,
+  updateTenant,
 } from '@muxledger/core';
 import { encodeMuxedContract } from '@muxledger/stellar';
 import pino from 'pino';
@@ -440,7 +444,7 @@ describe('withdrawals', () => {
     expect(resumed.body).toEqual({ paused: false, reason: null, since: null });
     expect((await call('POST', '/v1/withdrawals', { body })).status).toBe(202);
     const { rows } = await db.query(
-      `SELECT action, actor FROM audit_log WHERE tenant_id = $1 ORDER BY id`,
+      `SELECT action, actor FROM audit_log WHERE tenant_id = $1 AND action LIKE 'withdrawals.%' ORDER BY id`,
       [books.tenant.id],
     );
     expect(rows.map((r) => r.action)).toEqual(['withdrawals.paused', 'withdrawals.resumed']);
@@ -736,6 +740,179 @@ describe('robustness', () => {
     expect((await get(await newKey(books, ['read']))).statusCode).toBe(200);
     expect((await limited.inject({ url: '/healthz' })).statusCode).toBe(200);
     await limited.close();
+  });
+});
+
+describe('limits', () => {
+  const server = (options: Partial<Parameters<typeof buildServer>[0]> = {}) =>
+    buildServer({
+      db,
+      networkPassphrase: PASSPHRASE,
+      logger: pino({ level: 'silent' }),
+      rateLimitPerMinute: 4,
+      ...options,
+    });
+  const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  it('do not let anyone guess keys, however often they change them', async () => {
+    const limited = await server();
+    const get = async (token: string) => {
+      const r = await limited.inject({ url: '/v1/customers', headers: bearer(token) });
+      return r.statusCode;
+    };
+    const used = await newKey(books, ['read']);
+    expect(await get(used)).toBe(200);
+    const codes: number[] = [];
+    for (let i = 0; i < 6; i++) codes.push(await get(`mxl_${randomUUID()}`));
+    expect(codes).toEqual([401, 401, 401, 401, 429, 429]);
+    // Whoever works from the same address can go on.
+    expect(await get(used)).toBe(200);
+    const refused = await limited.inject({ url: '/v1/customers' });
+    expect(refused.statusCode).toBe(429);
+    expect(Number(refused.headers['retry-after'])).toBeGreaterThan(0);
+    // Until their key is revoked.
+    await db.query('UPDATE api_keys SET revoked_at = now() WHERE hash = $1', [sha256(used)]);
+    expect(await get(used)).toBe(401);
+    expect(await get(used)).toBe(429);
+    await limited.close();
+  });
+
+  it('apply to what does not exist', async () => {
+    const limited = await server();
+    const codes: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      codes.push((await limited.inject({ url: `/nowhere/${i}` })).statusCode);
+    }
+    expect(codes).toEqual([404, 404, 404, 404, 429, 429]);
+    await limited.close();
+  });
+
+  it.each([
+    ['the one proxy in front', 1, '9.9.9.9'],
+    ['the addresses of proxies', '127.0.0.1', '9.9.9.9'],
+  ] as const)('believe %s, and nobody behind it', async (_, trustProxy, real) => {
+    const limited = await server({ trustProxy });
+    const from = async (forwarded: string) =>
+      (
+        await limited.inject({
+          url: '/v1/customers',
+          headers: { ...bearer('mxl_x'), 'x-forwarded-for': forwarded },
+        })
+      ).statusCode;
+    const codes: number[] = [];
+    // The payer adds what they like. The proxy adds where they came from.
+    for (let i = 0; i < 6; i++) codes.push(await from(`10.0.0.${i}, ${real}`));
+    expect(codes).toEqual([401, 401, 401, 401, 429, 429]);
+    expect(await from('10.0.0.1, 8.8.8.8')).toBe(401);
+    await limited.close();
+  });
+
+  it('believe nobody by default', async () => {
+    const limited = await server();
+    const codes: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const headers = { ...bearer('mxl_x'), 'x-forwarded-for': `10.0.0.${i}` };
+      codes.push((await limited.inject({ url: '/v1/customers', headers })).statusCode);
+    }
+    expect(codes).toEqual([401, 401, 401, 401, 429, 429]);
+    await limited.close();
+  });
+});
+
+describe('keys', () => {
+  it('can run out', async () => {
+    const expired = await createApiKey(db, {
+      tenantId: books.tenant.id,
+      name: 'old',
+      scopes: ['read'],
+      expiresAt: new Date(Date.now() - 1_000),
+    });
+    const valid = await createApiKey(db, {
+      tenantId: books.tenant.id,
+      name: 'new',
+      scopes: ['read'],
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    expect((await call('GET', '/v1/customers', { key: expired.key })).status).toBe(401);
+    expect((await call('GET', '/v1/customers', { key: valid.key })).status).toBe(200);
+  });
+});
+
+describe('text', () => {
+  it.each([
+    ['NUL', '"a\\u0000b"'],
+    ['half a character', '"a\\ud800b"'],
+    ['the other half', '"\\udc00"'],
+  ])('with %s is refused as the mistake that it is', async (_, json) => {
+    const raw = `{"external_ref":${json}}`;
+    const r = await call('POST', '/v1/customers', { raw });
+    expect(r).toMatchObject({ status: 400, body: { error: { code: 'invalid_request' } } });
+    expect((await call('GET', '/v1/customers?search=a%00b')).status).toBe(400);
+    expect((await call('GET', '/v1/customers/a%00b')).status).toBe(400);
+    // A whole one is fine.
+    const ok = await call('POST', '/v1/customers', { raw: '{"external_ref":"a\\ud83d\\ude00"}' });
+    expect(ok).toMatchObject({ status: 201, body: { external_ref: 'a😀' } });
+  });
+});
+
+describe('pausing', () => {
+  it('takes effect every time, also with a key that was used before', async () => {
+    const pause = () =>
+      call('POST', '/v1/withdrawals/pause', { body: { reason: 'INC-1' }, idem: 'panic' });
+    expect(await pause()).toMatchObject({ status: 200, body: { paused: true } });
+    await call('POST', '/v1/withdrawals/resume', { idem: 'calm' });
+    expect((await books.tenantNow()).withdrawalsPausedAt).toBeNull();
+    expect(await pause()).toMatchObject({ status: 200, body: { paused: true } });
+    expect((await books.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+    // But an old request to resume, repeated by a network, does not.
+    expect((await call('POST', '/v1/withdrawals/resume', { idem: 'calm' })).status).toBe(200);
+    expect((await books.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+    // And it still wants a key, like everything that changes something.
+    const r = await call('POST', '/v1/withdrawals/pause', { body: { reason: 'x' }, idem: null });
+    expect(r).toMatchObject({ body: { error: { code: 'idempotency_key_required' } } });
+  });
+});
+
+describe('the audit log', () => {
+  it('says who changed what', async () => {
+    const { id } = books.tenant;
+    const actor = 'cli:ops';
+    const { id: keyId } = await createApiKey(db, {
+      tenantId: id,
+      name: 'k',
+      scopes: ['read'],
+      actor,
+    });
+    await revokeApiKey(db, id, keyId, actor);
+    await revokeApiKey(db, id, keyId, actor); // nothing changed
+    await setAssetEnabled(db, id, books.asset.id, false, actor);
+    await setAssetEnabled(db, id, books.asset.id, false, actor); // nothing changed
+    await setAssetEnabled(db, id, books.asset.id, true, actor);
+    await updateTenant(db, id, { pauseOnAlert: false }, actor);
+    const box = new SecretBox('00'.repeat(32));
+    await setWebhook(db, box, id, { url: 'https://x.test/', actor });
+    await setWebhook(db, box, id, { actor });
+    const { rows } = await db.query<{ action: string; detail: object }>(
+      'SELECT action, detail FROM audit_log WHERE tenant_id = $1 AND actor = $2 ORDER BY id',
+      [id, actor],
+    );
+    expect(rows.map((r) => r.action)).toEqual([
+      'api_key.created',
+      'api_key.revoked',
+      'asset.disabled',
+      'asset.enabled',
+      'tenant.updated',
+      'webhook.set',
+      'webhook.secret_rotated',
+    ]);
+    expect(rows[4]!.detail).toEqual({ pauseOnAlert: false });
+    expect(JSON.stringify(rows)).not.toContain('whsec_');
+    // Adding an asset was recorded as well, when the fixture did it.
+    const { rowCount } = await db.query(
+      `SELECT 1 FROM audit_log WHERE tenant_id = $1 AND action = 'asset.added'`,
+      [id],
+    );
+    expect(rowCount).toBe(1);
   });
 });
 

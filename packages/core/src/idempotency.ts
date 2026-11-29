@@ -17,14 +17,24 @@ export interface IdempotentResponse {
  */
 export async function idempotent(
   db: Database,
-  params: { tenantId: string; key: string; method: string; path: string; body: unknown },
+  params: {
+    tenantId: string;
+    key: string;
+    /** The endpoint. A key means something only together with it. */
+    route: string;
+    method: string;
+    path: string;
+    body: unknown;
+  },
   fn: (tx: Tx) => Promise<IdempotentResponse>,
 ): Promise<IdempotentResponse & { replayed: boolean }> {
   const hash = sha256(JSON.stringify([params.method, params.path, canonical(params.body ?? null)]));
   return db.tx(async (tx) => {
     // Concurrent requests with one key queue up here and then see the stored response.
-    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 1))', [
-      `${params.tenantId}:${params.key}`,
+    // (In a lock space of their own: nobody can choose a key that collides with the locks
+    // that services hold.)
+    await tx.query('SELECT pg_advisory_xact_lock(1, hashtext($1))', [
+      `${params.tenantId}:${params.route}:${params.key}`,
     ]);
     const { rows } = await tx.query<{
       request_hash: Buffer;
@@ -32,8 +42,9 @@ export async function idempotent(
       response_body: unknown;
     }>(
       `SELECT request_hash, response_status, response_body
-         FROM idempotency_keys WHERE tenant_id = $1 AND key = $2`,
-      [params.tenantId, params.key],
+         FROM idempotency_keys WHERE tenant_id = $1 AND key = $2 AND route IN ($3, '')
+        ORDER BY route DESC LIMIT 1`,
+      [params.tenantId, params.key, params.route],
     );
     const stored = rows[0];
     if (stored) {
@@ -48,9 +59,17 @@ export async function idempotent(
 
     const response = await fn(tx);
     await tx.query(
-      `INSERT INTO idempotency_keys (tenant_id, key, request_hash, response_status, response_body)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [params.tenantId, params.key, hash, response.status, JSON.stringify(response.body)],
+      `INSERT INTO idempotency_keys
+         (tenant_id, key, route, request_hash, response_status, response_body)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        params.tenantId,
+        params.key,
+        params.route,
+        hash,
+        response.status,
+        JSON.stringify(response.body),
+      ],
     );
     return { ...response, replayed: false };
   });

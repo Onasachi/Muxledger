@@ -33,7 +33,7 @@ with `asset_ambiguous`.
 `Idempotent-Replayed: true`, and does nothing else. Using a key for a different request is
 refused. A request that was _refused_ leaves no trace and can be repeated with the same key.
 Derive keys from your own data (an order ID), so that they survive a crash of your process.
-Keys do not expire.
+Keys do not expire. A key belongs to one endpoint. Pausing takes effect every time, also under a key that was used before.
 
 **Paging.** Lists take `limit` (1 to 200, default 50) and `cursor`, and return `next_cursor`,
 which is null on the last page.

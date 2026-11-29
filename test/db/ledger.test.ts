@@ -1673,6 +1673,7 @@ describe('idempotency', () => {
   const request = (b: Books, key: string, body: unknown = { a: 1, b: 2 }) => ({
     tenantId: b.tenant.id,
     key,
+    route: 'POST /v1/customers',
     method: 'POST',
     path: '/v1/customers',
     body,
@@ -1706,9 +1707,43 @@ describe('idempotency', () => {
       idempotent(db, { ...request(b, 'k'), path: '/v1/transfers' }, ok),
     ).rejects.toMatchObject({ code: 'idempotency_key_reused' });
     expect((await idempotent(db, request(b, 'k', { b: 2, a: 1 }), ok)).replayed).toBe(true);
-    // Keys belong to a tenant.
+    // Keys belong to a tenant and an endpoint.
     const other = await Books.create(db);
     expect((await idempotent(db, request(other, 'k'), ok)).replayed).toBe(false);
+    const elsewhere = { ...request(b, 'k'), route: 'POST /v1/transfers' };
+    expect((await idempotent(db, elsewhere, ok)).replayed).toBe(false);
+    // Those from before that was so apply everywhere.
+    await db.query(`UPDATE idempotency_keys SET route = '' WHERE tenant_id = $1 AND route = $2`, [
+      other.tenant.id,
+      'POST /v1/customers',
+    ]);
+    expect((await idempotent(db, request(other, 'k'), ok)).replayed).toBe(true);
+    await expect(
+      idempotent(db, { ...request(other, 'k', { c: 1 }), route: 'POST /v1/transfers' }, ok),
+    ).rejects.toMatchObject({ code: 'idempotency_key_reused' });
+  });
+
+  it('cannot be made to wait for the locks of services', async () => {
+    const b = await Books.create(db);
+    // Whoever holds every lock a service could hold (there are 2^64).
+    await db.tryLock('muxledger:ingestor', async () => {
+      const { rows } = await db.query<{ locktype: string; objsubid: number }>(
+        `SELECT locktype, objsubid FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1`,
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      let mine: unknown[] = [];
+      await idempotent(db, request(b, 'k'), async (tx) => {
+        mine = (
+          await tx.query(
+            `SELECT objsubid FROM pg_locks
+              WHERE locktype = 'advisory' AND pid = pg_backend_pid()`,
+          )
+        ).rows;
+        return { status: 200, body: {} };
+      });
+      // A space of its own.
+      expect(mine).toEqual([{ objsubid: 2 }]);
+    });
   });
 
   it('forgets a mutation that was refused', async () => {

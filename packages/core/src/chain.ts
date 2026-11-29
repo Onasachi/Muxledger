@@ -510,7 +510,8 @@ export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent):
     [
       tenantId,
       event.token,
-      event.asset?.slice(0, 80) ?? null,
+      // Anybody can claim anything, also what Postgres cannot store.
+      event.asset?.replaceAll('\0', '').toWellFormed().slice(0, 80).toWellFormed() ?? null,
       event.ledger,
       event.id,
       event.txHash,

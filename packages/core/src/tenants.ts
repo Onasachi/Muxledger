@@ -86,6 +86,7 @@ export async function updateTenant(
   db: Queryable,
   id: string,
   patch: { name?: string; operatorKeyRef?: string | null; pauseOnAlert?: boolean },
+  actor: Actor = 'system',
 ): Promise<void> {
   await db.query(
     `UPDATE tenants SET
@@ -101,6 +102,7 @@ export async function updateTenant(
       patch.pauseOnAlert ?? null,
     ],
   );
+  await audit(db, id, { actor, action: 'tenant.updated', detail: { ...patch } });
 }
 
 // ---------------------------------------------------------------- webhook secrets
@@ -117,7 +119,7 @@ export async function setWebhook(
   db: Queryable,
   box: SecretBox,
   tenantId: string,
-  params: { url?: string | null; overlapHours?: number },
+  params: { url?: string | null; overlapHours?: number; actor?: Actor },
 ): Promise<string> {
   const secret = randomBytes(32);
   await db.query(
@@ -136,6 +138,11 @@ export async function setWebhook(
       box.seal(secret, secretContext(tenantId)),
     ],
   );
+  await audit(db, tenantId, {
+    actor: params.actor ?? 'system',
+    action: params.url === undefined ? 'webhook.secret_rotated' : 'webhook.set',
+    detail: { ...(params.url !== undefined && { url: params.url }) },
+  });
   return `whsec_${secret.toString('base64url')}`;
 }
 

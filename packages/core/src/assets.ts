@@ -1,4 +1,5 @@
 import { endOfLedgerCursor } from '@muxledger/stellar';
+import { type Actor, audit } from './audit.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
@@ -57,6 +58,7 @@ export async function createAsset(
     decimals: number;
     openingBalance: bigint;
     openingLedger: number;
+    actor?: Actor;
   },
 ): Promise<Asset> {
   const { tenantId } = params;
@@ -104,6 +106,17 @@ export async function createAsset(
     tenantId,
     params.contract,
   ]);
+  await audit(tx, tenantId, {
+    actor: params.actor ?? 'system',
+    action: 'asset.added',
+    target: id,
+    detail: {
+      code: params.code,
+      contract: params.contract,
+      opening_balance: params.openingBalance.toString(),
+      opening_ledger: params.openingLedger,
+    },
+  });
   return fromRow(rows[0]!);
 }
 
@@ -146,10 +159,16 @@ export async function setAssetEnabled(
   tenantId: string,
   id: string,
   enabled: boolean,
+  actor: Actor = 'system',
 ): Promise<void> {
-  await db.query('UPDATE assets SET enabled = $3 WHERE tenant_id = $1 AND id = $2', [
-    tenantId,
-    id,
-    enabled,
-  ]);
+  const { rowCount } = await db.query(
+    'UPDATE assets SET enabled = $3 WHERE tenant_id = $1 AND id = $2 AND enabled <> $3',
+    [tenantId, id, enabled],
+  );
+  if (!rowCount) return;
+  await audit(db, tenantId, {
+    actor,
+    action: enabled ? 'asset.enabled' : 'asset.disabled',
+    target: id,
+  });
 }
