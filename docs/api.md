@@ -110,15 +110,15 @@ Idempotency-Key: signup-8841
 {
   "customer_id": "01a22486-e85e-78ea-bf5f-3e22ded88d28",
   "external_ref": "user_8841",
-  "address_w": "WDOROGOUTWNWG4KHCSXJEWA7XFMAQIZ6N4QCSVTXP6LPZRHSJ22KAAAAAAAAAAAAAEZJG",
-  "muxed_id": "1",
+  "address_w": "WDOROGOUTWNWG4KHCSXJEWA7XFMAQIZ6N4QCSVTXP6LPZRHSJ22KAAAAAFMSEC6SKU7SQ",
+  "muxed_id": "1482334917205",
   "status": "active",
   "created_at": "2026-11-28T23:40:21.114Z"
 }
 ```
 
-The address never changes and works for every listed asset. IDs count up from 1 per tenant;
-0 is reserved and means nobody.
+The address never changes and works for every listed asset. IDs are the number of the customer, from 1
+per tenant, followed by nine random digits; 0 is reserved and means nobody.
 
 ### Transfer
 
@@ -182,6 +182,7 @@ meantime.
 | `window_limit_exceeded`         | Above what is left of the on-chain rolling limit                                                  |
 | `destination_not_allowed`       | Not on the on-chain allow-list                                                                    |
 | `simulation_failed`             | Refused before it was signed; see the message                                                     |
+| `already_paid`                  | A payout with this key was made before, on other terms; see the message                           |
 | `rejected`, `failed_on_chain`   | Signed several times, refused or failed on-chain every time; see the message                      |
 | `not_landed`                    | Signed several times, never landed                                                                |
 | `cancelled`                     | By an operator, before it was signed                                                              |
@@ -190,18 +191,18 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 
 ## Webhooks
 
-| Type                      | When                                                              |
-| ------------------------- | ----------------------------------------------------------------- |
-| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense |
-| `deposit.suspense`        | A deposit arrived that belongs to nobody                          |
-| `withdrawal.confirmed`    | A payout was seen on-chain                                        |
-| `withdrawal.failed`       | A payout will not happen                                          |
-| `reconciliation.mismatch` | Books and chain disagree                                          |
-| `outflow.unexpected`      | Money left the pool that MuxLedger did not send                   |
+| Type                      | When                                                                                                                                                            |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense                                                                                               |
+| `deposit.suspense`        | A deposit arrived that belongs to nobody                                                                                                                        |
+| `withdrawal.confirmed`    | A payout was seen on-chain                                                                                                                                      |
+| `withdrawal.failed`       | A payout will not happen                                                                                                                                        |
+| `reconciliation.mismatch` | Books and chain disagree                                                                                                                                        |
+| `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours. |
 
 ```json
 {
-  "id": "evt_01KE4ZJ0X5R4T2Q7N9V8B3M6YC",
+  "id": "evt_7N9V8B3M6YC01KE4ZJ0X5R4T2Q",
   "type": "deposit.credited",
   "created_at": "2026-11-27T12:20:00.123Z",
   "data": {
@@ -210,7 +211,7 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
     "asset": "USDC",
     "asset_contract": "CCW67TSZ...",
     "amount": "250000000",
-    "muxed_id": "1",
+    "muxed_id": "1482334917205",
     "from": "GA5ZSEJY...",
     "tx_hash": "ab12...",
     "ledger": 5912345,
@@ -223,7 +224,8 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 from seconds up to an hour apart, for 24 hours. After that the event is marked failed and can
 be sent again from the dashboard or the API.
 
-**Deduplicate** on `id`. Delivery is at least once.
+**Deduplicate** on `id`. Delivery is at least once. What can only happen once (a deposit, a payout) has the
+same `id` even if the database was restored from a backup and reports it again.
 
 **Do not rely on order.** Use `ledger` and the API if order matters.
 
@@ -243,4 +245,4 @@ const event = await verifyWebhook({
 ```
 
 Webhooks are only sent over https unless `WEBHOOK_ALLOW_HTTP=true`, never follow redirects,
-and never reach link-local addresses.
+and never reach link-local addresses or the metadata services of clouds.
