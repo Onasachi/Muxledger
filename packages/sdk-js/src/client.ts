@@ -4,6 +4,7 @@ import type {
   Customer,
   Delivery,
   Entry,
+  IgnoredEvent,
   Page,
   PauseState,
   Reconciliation,
@@ -201,6 +202,12 @@ export class MuxLedger {
 
     unlisted: async (): Promise<UnlistedToken[]> =>
       (await this.#get<{ data: UnlistedToken[] }>('/v1/unlisted-tokens')).data,
+
+    /** The latest payments in tokens that are not allow-listed. */
+    ignored: async (
+      params: { limit?: number; tx_hash?: string; token?: string } = {},
+    ): Promise<IgnoredEvent[]> =>
+      (await this.#get<{ data: IgnoredEvent[] }>('/v1/ignored-events', { ...params })).data,
   };
 
   readonly webhooks = {

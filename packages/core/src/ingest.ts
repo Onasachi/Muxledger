@@ -3,9 +3,10 @@ import {
   advanceCursor,
   assertPlausible,
   bookEvent,
-  countUnlisted,
   getCursor,
+  lockForBooking,
   type PoolEvent,
+  recordIgnored,
 } from './chain.js';
 import type { Database } from './db.js';
 import { getTenant } from './tenants.js';
@@ -16,6 +17,8 @@ export interface IngestBatch {
   ledger: number;
   latestLedger: number;
   latestClosedAt?: Date | null;
+  /** What was looked for. */
+  tokens: string[];
   events: PoolEvent[];
 }
 
@@ -30,49 +33,63 @@ export function ledgerSink(
 ) {
   return {
     async target() {
+      // One statement would do as well, but a batch that was read with an old answer is
+      // refused below.
+      const { cursor } = await getCursor(db, tenantId, 'main');
       const tenant = await getTenant(db, tenantId);
       const assets = await listAssets(db, tenantId);
-      const { cursor } = await getCursor(db, tenantId, 'main');
       // Disabled assets are followed too: their money is still in the pool.
       return { account: tenant.account, tokens: assets.map((a) => a.contract), cursor };
     },
 
     async commit(batch: IngestBatch): Promise<boolean> {
       const counts: Record<string, number> = {};
-      const committed = await db.tx(async (tx) => {
-        for (const key of Object.keys(counts)) delete counts[key];
-        await assertPlausible(tx, tenantId, batch);
-        // First, so that a lost race costs nothing.
-        const moved = await advanceCursor(tx, {
-          tenantId,
-          stream: 'main',
-          from: batch.from,
-          to: batch.to,
-          ledgerSeq: batch.ledger,
-          latestLedger: batch.latestLedger,
-          latestClosedAt: batch.latestClosedAt ?? null,
-        });
-        if (!moved) return false;
-        if (batch.events.length === 0) return true;
+      const committed = await db
+        .tx(async (tx) => {
+          for (const key of Object.keys(counts)) delete counts[key];
+          await assertPlausible(tx, tenantId, batch);
+          // First, so that a lost race costs nothing. From here on no asset can be added.
+          const moved = await advanceCursor(tx, {
+            tenantId,
+            stream: 'main',
+            from: batch.from,
+            to: batch.to,
+            ledgerSeq: batch.ledger,
+            latestLedger: batch.latestLedger,
+            latestClosedAt: batch.latestClosedAt ?? null,
+          });
+          if (!moved) return false;
 
-        const tenant = await getTenant(tx, tenantId);
-        const assets = new Map((await listAssets(tx, tenantId)).map((a) => [a.contract, a]));
-        for (const event of batch.events) {
-          const asset = assets.get(event.token);
-          if (!asset) continue;
-          for (const booking of await bookEvent(tx, tenant, asset, event)) {
-            counts[booking] = (counts[booking] ?? 0) + 1;
+          const assets = new Map((await listAssets(tx, tenantId)).map((a) => [a.contract, a]));
+          // Nobody looked for what was added meanwhile. Its events would be passed over.
+          const looked = new Set(batch.tokens);
+          if ([...assets.keys()].some((contract) => !looked.has(contract))) throw new StaleBatch();
+          if (batch.events.length === 0) return true;
+
+          const tenant = await getTenant(tx, tenantId);
+          const events = batch.events.filter((e) => assets.has(e.token));
+          await lockForBooking(tx, tenant, assets, events);
+          for (const event of events) {
+            for (const booking of await bookEvent(tx, tenant, assets.get(event.token)!, event)) {
+              counts[booking] = (counts[booking] ?? 0) + 1;
+            }
           }
-        }
-        return true;
-      });
+          return true;
+        })
+        .catch((error: unknown) => {
+          if (error instanceof StaleBatch) return false;
+          throw error;
+        });
       if (committed) onBooked?.(counts);
       return committed;
     },
   };
 }
 
-/** Counts incoming tokens that are not allow-listed. Best effort, books nothing. */
+/** Undoes the progress of a batch that has to be read again. */
+class StaleBatch extends Error {}
+
+/** Records incoming events of tokens that are not allow-listed. Books nothing. */
 export function unlistedSink(db: Database, tenantId: string) {
   return {
     async target() {
@@ -93,9 +110,11 @@ export function unlistedSink(db: Database, tenantId: string) {
         });
         if (!moved) return false;
         const listed = new Set((await listAssets(tx, tenantId)).map((a) => a.contract));
-        for (const event of batch.events) {
-          if (!listed.has(event.token)) await countUnlisted(tx, tenantId, event);
-        }
+        await recordIgnored(
+          tx,
+          tenantId,
+          batch.events.filter((e) => !listed.has(e.token)),
+        );
         return true;
       });
     },

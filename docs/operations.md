@@ -25,8 +25,15 @@ Keep an eye on the XLM of the fee accounts, and on RPC errors (`ingest_errors_to
 ## Every week
 
 ```sh
-muxledger verify               # re-derives every balance from its entries
+muxledger verify               # re-derives every balance from its entries, and checks why it moved
 muxledger doctor               # network, keys, limits, lag, how long contracts live
+```
+
+`verify` ends with a digest of everything that was ever booked, and the reconciler writes one into its
+log every day. Keep them where whoever can change the database cannot change them. If there is doubt:
+
+```sh
+muxledger verify --against 120345:9c1f...    # is everything up to entry 120345 still what it was?
 ```
 
 ## Every quarter
@@ -57,7 +64,19 @@ muxledger account extend C...  # contracts that are archived come back when used
 
    What was booked before is recognised; what was missed is booked; payouts that were frozen
    settle.
-5. `muxledger reconcile Acme`. When it says ok: `muxledger withdrawals resume Acme`.
+5. If an event was booked that the explorer does not have, the RPC made it up, or got it wrong. The
+   chain is asked again, through `RECONCILE_RPC_URL`, before anything is undone:
+
+   ```sh
+   muxledger event void Acme <event id> --direction in --reason "INC-12"
+   ```
+
+   A customer who was credited pays it back as far as they still can; the rest is a negative balance in
+   suspense. If the chain has something else in that place, `rewind` to before it afterwards.
+6. If the books of an asset have never matched, not even once, it was listed with a wrong opening
+   balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
+7. `muxledger reconcile Acme`. When it says ok: `muxledger withdrawals resume Acme`. It refuses while the
+   books are wrong.
 
 ### Money left that we did not send
 
@@ -138,8 +157,9 @@ from you: `--despite <event id>`. Then the payout is made again, unless you canc
 Ask for the transaction hash. Look at:
 
 1. Suspense in the dashboard: no ID, unknown ID, disabled customer, disabled asset.
-2. Tokens not listed: they sent something you do not take. The pool has it. Admins can send it
-   back with `admin build transfer`.
+2. Tokens not listed, on the overview: they sent something you do not take. The pool has it. Admins can
+   send it back with `admin build transfer`. The latest 20 payments per token are kept one by one;
+   `GET /v1/ignored-events?tx_hash=` finds theirs.
 3. The transaction itself: did it succeed, and was the destination the pool?
 
 Assign from suspense only with evidence that the sender is the customer. The hash is public;

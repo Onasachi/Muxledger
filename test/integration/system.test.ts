@@ -1,7 +1,15 @@
-import { checkInvariants, getCursor, rewindCursor } from '@muxledger/core';
+import {
+  checkInvariants,
+  failWithdrawal,
+  getCursor,
+  resumeWithdrawals,
+  rewindCursor,
+  voidEvent,
+} from '@muxledger/core';
 import type { Customer, WebhookEvent } from '@muxledger/sdk';
 import {
   DirectSubmitter,
+  findEvent,
   RpcClient,
   type Submitter,
   simulateRead,
@@ -705,7 +713,10 @@ describe('attacks and crashes', () => {
     expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
     expect(await tokenBalance(recipient.publicKey())).toBe(10n);
     // Resuming does not help either: the books still do not match.
-    await b.mux.withdrawals.resume();
+    await expect(b.mux.withdrawals.resume()).rejects.toMatchObject({ code: 'books_mismatch' });
+    await system.db.tx((tx) =>
+      resumeWithdrawals(tx, b.tenant.id, 'cli:ops', { despiteMismatch: true }),
+    );
     for (let i = 0; i < 10; i++) {
       await system.db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [id]);
       await sleep(300);
@@ -716,6 +727,40 @@ describe('attacks and crashes', () => {
       (await system.db.query('SELECT 1 FROM withdrawal_attempts WHERE withdrawal_id = $1', [id]))
         .rowCount,
     ).toBe(0);
+
+    // The chain knows one of the two deposits. The other is undone, and all is well again.
+    const { rows } = await system.db.query<{ event_id: string; token_c: string }>(
+      `SELECT event_id, token_c FROM chain_events
+        WHERE tenant_id = $1 AND customer_id = $2 AND direction = 'in' ORDER BY event_id`,
+      [b.tenant.id, thief.customer_id],
+    );
+    const known = await Promise.all(
+      rows.map((e) =>
+        findEvent(system.chain.rpc, b.pool.address, { id: e.event_id, token: e.token_c }),
+      ),
+    );
+    expect(known.map((e) => e?.id ?? null)).toEqual([rows[0]!.event_id, null]);
+    const undo = () =>
+      system.db.tx((tx) =>
+        voidEvent(tx, b.tenant.id, {
+          eventId: rows[1]!.event_id,
+          direction: 'in',
+          reason: 'test',
+          actor: 'cli:ops',
+        }),
+      );
+    await expect(undo()).rejects.toThrow('cancel them first');
+    await system.db.tx((tx) => failWithdrawal(tx, id, { code: 'cancelled', message: 'test' }));
+    expect(await undo()).toEqual({ fromCustomer: 100n, suspense: 0n });
+    await balanceIs(thief, 100n, b);
+    await system.db.tx((tx) =>
+      resumeWithdrawals(tx, b.tenant.id, 'cli:ops', { despiteMismatch: true }),
+    );
+    const honestly = await withdraw(thief, 100n, recipient.publicKey(), b);
+    expect((await b.mux.withdrawals.waitFor(honestly.withdrawal_id, { pollMs: 200 })).status).toBe(
+      'confirmed',
+    );
+    expect(await tokenBalance(recipient.publicKey())).toBe(110n);
   });
 
   it('a pause stops even what is signed, if it was not sent yet', async () => {

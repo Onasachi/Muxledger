@@ -18,6 +18,7 @@ import {
   listAssets,
   listCustomers,
   listDeliveries,
+  listIgnored,
   listSuspense,
   listTenants,
   listUnlisted,
@@ -453,7 +454,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
         status: request.query.status ?? 'open',
         ...(cursor && { before: cursor }),
       });
-      return paged(items, limit, present.suspense, (i) => i.id);
+      return paged(items, limit, present.suspense, (i) => i.row);
     },
   );
 
@@ -593,6 +594,35 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     async (request) => ({
       data: (await listUnlisted(db, request.apiKey.tenantId, 100)).map(present.unlisted),
     }),
+  );
+
+  app.get(
+    '/v1/ignored-events',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'Latest payments in tokens that are not allow-listed, newest first',
+        description:
+          'For finding out what somebody sent. Not booked, and not complete: the latest 20 per ' +
+          'token. Anyone can emit events like these.',
+        tags: ['operations'],
+        querystring: Type.Object({
+          limit: s.PageQuery.limit,
+          tx_hash: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+          token: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+        }),
+        response: { 200: Type.Object({ data: Type.Array(s.IgnoredEvent) }), ...errors },
+      },
+    },
+    async (request) => {
+      const { tx_hash, token } = request.query;
+      const events = await listIgnored(db, request.apiKey.tenantId, {
+        limit: paging(request.query, /^$/).limit,
+        ...(tx_hash && { txHash: tx_hash }),
+        ...(token && { token }),
+      });
+      return { data: events.map(present.ignored) };
+    },
   );
 
   app.get(

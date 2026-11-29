@@ -1,5 +1,5 @@
 import type { Queryable, Tx } from './db.js';
-import { eventId } from './ids.js';
+import { derivedEventId, eventId } from './ids.js';
 
 export type WebhookEventType =
   | 'deposit.credited'
@@ -19,16 +19,21 @@ export interface WebhookEvent {
 /**
  * Queues a webhook in the same transaction as the change it reports, so one cannot
  * happen without the other.
+ *
+ * @param subject what it reports, if that can only be reported once: a chain event, or a
+ * withdrawal that has ended
  */
 export async function enqueue(
   tx: Tx,
   tenantId: string,
   type: WebhookEventType,
   data: Record<string, unknown>,
+  subject?: string,
 ): Promise<string> {
-  const id = eventId();
+  const id = subject === undefined ? eventId() : derivedEventId(tenantId, type, subject);
   await tx.query(
-    'INSERT INTO outbox (event_id, tenant_id, event_type, payload) VALUES ($1, $2, $3, $4)',
+    `INSERT INTO outbox (event_id, tenant_id, event_type, payload) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (event_id) DO NOTHING`,
     [id, tenantId, type, JSON.stringify(data)],
   );
   await tx.query(`SELECT pg_notify('muxledger_outbox', '')`);

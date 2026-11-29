@@ -146,6 +146,19 @@ export interface UnlistedToken {
   seen_at: string;
 }
 
+/** A payment in a token that is not allow-listed. What it says about itself is a claim. */
+export interface IgnoredEvent {
+  event_id: string;
+  token: string;
+  claimed_asset: string | null;
+  amount: Amount | null;
+  from: string | null;
+  muxed_id: string | null;
+  tx_hash: string;
+  ledger: number;
+  closed_at: string;
+}
+
 export interface Delivery {
   event_id: string;
   type: WebhookEvent['type'];

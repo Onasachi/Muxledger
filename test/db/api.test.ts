@@ -5,6 +5,7 @@ import {
   createApiKey,
   createAsset,
   type Database,
+  recordIgnored,
   recordReconciliation,
   revokeApiKey,
   type Scope,
@@ -541,6 +542,50 @@ describe('operations', () => {
     });
     const history = await call('GET', '/v1/reconciliation/history?only=mismatch');
     expect(history.body.data).toHaveLength(1);
+  });
+
+  it('report what was sent in tokens that are not listed', async () => {
+    const c = await newCustomer();
+    const event = books.event({
+      amount: 12n,
+      token: contractId(),
+      toMuxedId: BigInt(c.muxed_id),
+      asset: 'USDT:G',
+    });
+    await db.tx((tx) =>
+      recordIgnored(tx, books.tenant.id, [event, books.event({ amount: 1n, token: contractId() })]),
+    );
+    const list = async (query = '') => (await call('GET', `/v1/ignored-events${query}`)).body.data;
+    expect(await list()).toHaveLength(2);
+    expect(await list('?limit=1')).toHaveLength(1);
+    expect(await list(`?tx_hash=${event.txHash}`)).toEqual([
+      {
+        event_id: event.id,
+        token: event.token,
+        claimed_asset: 'USDT:G',
+        amount: '12',
+        from: event.from,
+        muxed_id: c.muxed_id,
+        tx_hash: event.txHash,
+        ledger: event.ledger,
+        closed_at: event.closedAt.toISOString(),
+      },
+    ]);
+    expect((await call('GET', '/v1/unlisted-tokens')).body.data).toHaveLength(2);
+  });
+
+  it('do not resume while the books are wrong', async () => {
+    const c = await newCustomer();
+    await fund(c.customer_id, 100n);
+    const check = (onChain: bigint) =>
+      recordReconciliation(db, books.asset, { onChain, ledgerSeq: ++books.ledger });
+    await check(90n);
+    expect(await call('POST', '/v1/withdrawals/resume')).toMatchObject({
+      status: 409,
+      body: { error: { code: 'books_mismatch', details: { assets: ['USDC'] } } },
+    });
+    await check(100n);
+    expect((await call('POST', '/v1/withdrawals/resume')).status).toBe(200);
   });
 
   it('report status, assets and deliveries', async () => {

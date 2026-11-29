@@ -101,12 +101,16 @@ export class ChaosRpc {
         const invent = this.inventDeposits;
         const to = new Address(invent.to).toScVal().toXdr('base64');
         const answer = JSON.parse(text) as {
-          result?: { events: { topic: string[]; txHash: string }[] };
+          result?: { events: { id: string; topic: string[]; txHash: string }[] };
         };
         for (const event of answer.result?.events ?? []) {
           if (event.topic[2] !== to || invent.count === 0) continue;
           invent.count -= 1;
-          answer.result!.events.push({ ...event, txHash: randomBytes(32).toString('hex') });
+          answer.result!.events.push({
+            ...event,
+            id: event.id.replace(/\d{4}$/, '9999'),
+            txHash: randomBytes(32).toString('hex'),
+          });
         }
         text = JSON.stringify(answer);
       }

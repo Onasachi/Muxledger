@@ -7,8 +7,12 @@ import {
   attemptFate,
   authenticate,
   beginAttempt,
+  bookEvent,
+  booksDigest,
+  type Customer,
   checkInvariants,
   closeDeadAttempt,
+  correctOpening,
   countAttempts,
   createApiKey,
   createAsset,
@@ -30,11 +34,14 @@ import {
   leaseWithdrawals,
   ledgerSink,
   ledgerTotalAt,
+  listIgnored,
   listSuspense,
+  listUnlisted,
   liveAttempt,
   markAttemptFailed,
   markDelivered,
   migrate,
+  type PoolEvent,
   parseAmount,
   pauseWithdrawals,
   pinNetwork,
@@ -49,12 +56,16 @@ import {
   revokeApiKey,
   rewindCursor,
   SecretBox,
+  SUSPENSE,
   sendingStopped,
   setAssetEnabled,
   setCustomerStatus,
   setWebhook,
+  type Tx,
   transfer,
+  unlistedSink,
   updateTenant,
+  voidEvent,
   webhookSecrets,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
@@ -225,6 +236,245 @@ describe('what the database itself refuses', () => {
         w.id,
       ]),
     ).rejects.toThrow('already failed');
+  });
+});
+
+describe('the database', () => {
+  /** A statement that the application would never send. */
+  const refuses = (sql: string, values: unknown[] = [], message?: string | RegExp) =>
+    expect(db.query(sql, values), sql).rejects.toThrow(message);
+  const world = async (b: Books) => accountOf(b, 'world');
+  const accountOf = async (b: Books, kind: string) =>
+    (
+      await db.query<{ id: string; balance: string; held: string }>(
+        'SELECT id, balance, held FROM ledger_accounts WHERE tenant_id = $1 AND kind = $2',
+        [b.tenant.id, kind],
+      )
+    ).rows[0]!;
+
+  it('does not move a balance for a row that is not inserted', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const before = await accountOf(b, 'customer');
+    await db
+      .query(
+        `INSERT INTO ledger_entries (id, tenant_id, txn_id, account_id, amount, balance_after, reason)
+       SELECT id, tenant_id, txn_id, account_id, amount, 0, reason FROM ledger_entries
+        WHERE account_id = $1 ON CONFLICT DO NOTHING`,
+        [before.id],
+      )
+      .catch(() => {});
+    expect(await accountOf(b, 'customer')).toEqual(before);
+
+    const w = await b.withdraw(c, 40n);
+    const held = await accountOf(b, 'customer');
+    await db.query(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+                                destination_base, amount, idem_key, nonce, status)
+       SELECT id, tenant_id, customer_id, asset_id, account_id, destination, destination_base,
+              amount, idem_key, nonce, 'pending' FROM withdrawals WHERE id = $1
+       ON CONFLICT DO NOTHING`,
+      [w.id],
+    );
+    expect(await accountOf(b, 'customer')).toEqual(held);
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('numbers entries in the order of their balances', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 1_000n);
+    await b.deposit(y, 1_000n);
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        i % 2 ? move(b, x.id, y.id, 1n) : move(b, y.id, x.id, 2n),
+      ),
+    );
+    const { rows } = await db.query<{ wrong: string }>(
+      `SELECT count(*) AS wrong FROM (
+         SELECT balance_after, sum(amount) OVER (PARTITION BY account_id ORDER BY id) AS running
+           FROM ledger_entries WHERE tenant_id = $1) q
+        WHERE balance_after <> running`,
+      [b.tenant.id],
+    );
+    expect(rows[0]!.wrong).toBe('0');
+  });
+
+  it('lets only the chain move world', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const { id } = await world(b);
+    const suspense = (await accountOf(b, 'suspense')).id;
+    const posting = (reason: 'adjust' | 'deposit', ledgerSeq?: number) =>
+      db.tx((tx) =>
+        post(tx, {
+          tenantId: b.tenant.id,
+          reason,
+          ...(ledgerSeq && { ledgerSeq }),
+          legs: [
+            { account: id, amount: -5n },
+            { account: suspense, amount: 5n },
+          ],
+        }),
+      );
+    await expect(posting('adjust', b.ledger)).rejects.toThrow('world cannot be moved');
+    await expect(posting('deposit')).rejects.toThrow('world cannot be moved');
+  });
+
+  it('knows what may become of a withdrawal', async () => {
+    const b = await Books.create(db);
+    const [c, other] = [await b.customer(), await b.customer()];
+    await b.deposit(c, 100n);
+    await b.deposit(other, 100n);
+    const w = await b.withdraw(c, 40n);
+    const set = (status: string, more = ''): [string, string[]] => [
+      `UPDATE withdrawals SET status = '${status}'${more} WHERE id = $1`,
+      [w.id],
+    ];
+    const paid = `, settled_ledger = ${b.ledger}, tx_hash = 'ab'`;
+    await refuses(...set('submitted'), 'has no signature out');
+    await refuses(...set('confirmed', paid), 'was not seen on the chain');
+    const attempt = await b.attempt(w);
+    await refuses(...set('failed', `, error_code = 'x'`), 'has a signature out');
+    await refuses(...set('pending'), 'has a signature out');
+    await refuses(...set('confirmed', paid), 'was not seen on the chain');
+    // Not even with an event that is somebody else's.
+    await refuses(
+      'UPDATE withdrawals SET idem_key = $2 WHERE id = $1',
+      [w.id, 'another'],
+      'terms cannot change',
+    );
+    await refuses('UPDATE withdrawals SET destination_base = $2 WHERE id = $1', [w.id, 'G']);
+    await refuses('DELETE FROM withdrawals WHERE id = $1', [w.id]);
+
+    // Nor of a signature.
+    for (const change of [
+      'nonce = nonce + 1',
+      'expiration_ledger = 1',
+      `auth_xdr = 'x'`,
+      'signed_ledger = 1',
+    ]) {
+      await refuses(`UPDATE withdrawal_attempts SET ${change} WHERE id = $1`, [attempt.id]);
+    }
+    await refuses(
+      'DELETE FROM withdrawal_attempts WHERE id = $1',
+      [attempt.id],
+      'cannot be deleted',
+    );
+    await b.ingest([b.payoutEvent(w, w.nonce)]);
+    await refuses(
+      `UPDATE withdrawal_attempts SET state = 'live' WHERE id = $1`,
+      [attempt.id],
+      'already landed',
+    );
+
+    // Debiting one customer for another's payout.
+    const { rows } = await db.query<{ id: string }>(
+      'SELECT id FROM ledger_accounts WHERE customer_id = $1',
+      [other.id],
+    );
+    await refuses(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+                                destination_base, amount, idem_key, nonce, status)
+       SELECT gen_random_uuid(), tenant_id, customer_id, asset_id, $2, destination,
+              destination_base, amount, 'k2', nonce + 1, 'pending' FROM withdrawals WHERE id = $1`,
+      [w.id, rows[0]!.id],
+      'violates foreign key',
+    );
+  });
+
+  it('keeps events what they were', async () => {
+    const b = await Books.create(db);
+    const [c, other] = [await b.customer(), await b.customer()];
+    const event = await b.deposit(c, 100n);
+    await b.deposit(null, 5n);
+    const of = `WHERE tenant_id = '${b.tenant.id}' AND event_id = '${event.id}'`;
+    for (const change of [
+      'amount = amount + 1',
+      'ledger_seq = 1',
+      `tx_hash = 'x'`,
+      `status = 'suspense'`,
+      `status = 'ignored'`,
+      `customer_id = '${other.id}'`,
+      'to_muxed_id = 2',
+    ]) {
+      await refuses(`UPDATE chain_events SET ${change} ${of}`);
+    }
+    await refuses(`DELETE FROM chain_events ${of}`, [], 'cannot be deleted');
+    // Read again, it has to be the same.
+    await expect(b.ingest([{ ...event, amount: 101n }])).rejects.toThrow('not what it was');
+    await expect(b.ingest([{ ...event, txHash: 'cd' }])).rejects.toThrow('not what it was');
+    await expect(b.ingest([{ ...event, toMuxedId: other.muxedId }])).rejects.toThrow('not what');
+    expect(await b.ingest([event])).toEqual(['duplicate']);
+  });
+
+  it('keeps who is who', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const n = c.muxedId + 1n;
+    await refuses('UPDATE customers SET muxed_id = $2 WHERE id = $1', [c.id, n.toString()]);
+    await refuses('UPDATE customers SET address_w = $2 WHERE id = $1', [c.id, 'W']);
+    await refuses('UPDATE customers SET external_ref = $2 WHERE id = $1', [c.id, 'x']);
+    await refuses('UPDATE assets SET contract_c = $2 WHERE id = $1', [b.asset.id, contractId()]);
+    await refuses('UPDATE assets SET decimals = 2 WHERE id = $1', [b.asset.id]);
+    await refuses('UPDATE tenants SET account_c = $2 WHERE id = $1', [b.tenant.id, contractId()]);
+    await refuses(`UPDATE tenants SET nonce_key = '\\x00' WHERE id = $1`, [b.tenant.id]);
+    for (const table of ['customers', 'assets', 'tenants', 'ingest_cursor', 'idempotency_keys']) {
+      await refuses(`DELETE FROM ${table}`, [], 'cannot be deleted');
+      await refuses(`TRUNCATE ${table} CASCADE`, []);
+    }
+  });
+
+  it('shows when an entry was changed behind its back', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 100n);
+    for (let i = 0; i < 5; i++) await move(b, x.id, y.id, 1n);
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+    const digest = await booksDigest(db, b.tenant.id);
+    expect(await booksDigest(db, b.tenant.id)).toEqual(digest);
+
+    // Somebody with all the rights that there are.
+    const tamper = async (sql: string) => {
+      await db.tx(async (tx) => {
+        await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER USER');
+        await tx.query(sql, [b.tenant.id]);
+        await tx.query('ALTER TABLE ledger_entries ENABLE TRIGGER USER');
+      });
+      return (await checkInvariants(db, b.tenant.id)).map((v) => v.invariant);
+    };
+    const note = `note = 'rent' WHERE id = (SELECT min(id) FROM ledger_entries
+                    WHERE tenant_id = $1 AND reason = 'transfer')`;
+    expect(await tamper(`UPDATE ledger_entries SET ${note}`)).toEqual([
+      'every entry is the one that was written',
+    ]);
+    // And also if every hash after it is computed again: the digest differs.
+    const rewrite = `WITH RECURSIVE chain AS (
+        SELECT e.id, e.account_id, ledger_entry_hash('\\x', e) AS hash FROM ledger_entries e
+         WHERE e.tenant_id = $1
+           AND e.id = (SELECT min(id) FROM ledger_entries m WHERE m.account_id = e.account_id)
+        UNION ALL
+        SELECT n.id, n.account_id, ledger_entry_hash(chain.hash, n)
+          FROM chain CROSS JOIN LATERAL (
+            SELECT * FROM ledger_entries x
+             WHERE x.account_id = chain.account_id AND x.id > chain.id ORDER BY x.id LIMIT 1) n
+      )
+      UPDATE ledger_entries e SET hash = chain.hash FROM chain WHERE chain.id = e.id`;
+    expect(await tamper(rewrite)).toEqual(['the head of an account is its last entry']);
+    await db.tx(async (tx) => {
+      await tx.query('ALTER TABLE ledger_accounts DISABLE TRIGGER USER');
+      await tx.query(
+        `UPDATE ledger_accounts a SET head = (SELECT hash FROM ledger_entries e
+            WHERE e.account_id = a.id ORDER BY id DESC LIMIT 1)
+          WHERE tenant_id = $1 AND EXISTS (SELECT 1 FROM ledger_entries e WHERE e.account_id = a.id)`,
+        [b.tenant.id],
+      );
+      await tx.query('ALTER TABLE ledger_accounts ENABLE TRIGGER USER');
+    });
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+    expect(await booksDigest(db, b.tenant.id)).not.toEqual(digest);
   });
 });
 
@@ -1009,17 +1259,12 @@ describe('withdrawals', () => {
     const w = await b.withdraw(c, 40n, order);
 
     // After a restore: the payout was made, but the database has never heard of it.
-    const other = await Books.create(db);
-    await db.query(
-      'UPDATE tenants SET nonce_key = (SELECT nonce_key FROM tenants WHERE id = $2) WHERE id = $1',
-      [other.tenant.id, b.tenant.id],
-    );
-    const restored = new Books(db, { ...other.tenant }, other.asset);
+    const restored = await Books.create(db);
     const customer = await restored.customer();
     await restored.deposit(customer, 100n);
     const { rows } = await db.query<{ nonce_key: Buffer }>(
       'SELECT nonce_key FROM tenants WHERE id = $1',
-      [b.tenant.id],
+      [restored.tenant.id],
     );
     const nonce = payoutNonce(rows[0]!.nonce_key, restored.tenant.account, 'order-1');
     expect(nonce).not.toBe(w.nonce); // another account
@@ -1072,6 +1317,7 @@ describe('withdrawals', () => {
       'dead_means_unspent',
     );
     await close(`, unspent_ledger = ${attempt.expirationLedger}`);
+    await db.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [w.id]);
   });
 
   it('settle when they land at the moment they are signed', async () => {
@@ -1500,7 +1746,13 @@ describe('reconciliation', () => {
     expect(await isBacked(db, w)).toBe(false);
 
     // Resuming does not help, nor does proof from before.
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const resume = (options?: { despiteMismatch: boolean }) =>
+      db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops', options));
+    await expect(resume()).rejects.toMatchObject({
+      code: 'books_mismatch',
+      details: { assets: ['USDC'] },
+    });
+    expect(await resume({ despiteMismatch: true })).toBe(true);
     const sign = () =>
       db.tx((tx) =>
         beginAttempt(tx, {
@@ -1529,7 +1781,8 @@ describe('reconciliation', () => {
     const c = await b.customer();
     await b.deposit(c, 100n);
     expect((await b.reconcile(-1n)).status).toBe('mismatch');
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const despiteMismatch = { despiteMismatch: true };
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops', despiteMismatch));
     const w = await b.withdraw(c, 40n);
     expect(await isBacked(db, w)).toBe(false);
   });
@@ -1599,14 +1852,338 @@ describe('reconciliation', () => {
   });
 });
 
+describe('an event that never happened', () => {
+  const undo = (b: Books, eventId: string, direction: 'in' | 'out' = 'in') =>
+    db.tx((tx) =>
+      voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-20', actor: 'cli:ops' }),
+    );
+  const mismatch = async (b: Books, onChain: bigint) =>
+    (await recordReconciliation(db, b.asset, { onChain, ledgerSeq: b.ledger })).status;
+
+  it('is undone where it was booked', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const invented = await b.deposit(c, 40n);
+    const stray = await b.deposit(null, 7n);
+    expect(await mismatch(b, 100n)).toBe('mismatch');
+    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 40n, suspense: 0n });
+    expect(await undo(b, stray.id)).toEqual({ fromCustomer: 0n, suspense: -7n });
+    expect(await mismatch(b, 100n)).toBe('ok');
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n });
+    expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
+    // As of its own ledger, too.
+    expect(await ledgerTotalAt(db, b.tenant.id, b.asset.id, invented.ledger)).toBe(100n);
+
+    // Once, and it does not come back when the RPC repeats itself.
+    await expect(undo(b, invented.id)).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(await b.ingest([invented, stray])).toEqual(['duplicate', 'duplicate']);
+    await expect(undo(b, 'nothing')).rejects.toMatchObject({ code: 'not_found' });
+    const { rows } = await db.query<{ target: string }>(
+      `SELECT target FROM audit_log WHERE tenant_id = $1 AND action = 'event.voided' ORDER BY id`,
+      [b.tenant.id],
+    );
+    expect(rows.map((r) => r.target)).toEqual([invented.id, stray.id]);
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('leaves in suspense what the customer no longer has', async () => {
+    const b = await Books.create(db);
+    const [c, friend] = [await b.customer(), await b.customer()];
+    const invented = await b.deposit(c, 100n);
+    await move(b, c.id, friend.id, 60n);
+    const signed = await b.withdraw(c, 10n);
+    await b.attempt(signed); // nothing can be done about it, so it is not there either
+    const queued = await b.withdraw(c, 5n);
+    // This one would go out as soon as the books match.
+    await expect(undo(b, invented.id)).rejects.toMatchObject({
+      code: 'invalid_request',
+      details: { withdrawals: [queued.id] },
+    });
+    await db.tx((tx) => failWithdrawal(tx, queued.id, { code: 'cancelled', message: 'INC-20' }));
+    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 30n, suspense: -70n });
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 10n, held: 10n, available: 0n });
+    expect(await totals(b)).toMatchObject({ suspense: -70n, world: 0n, customers: 70n });
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('is undone after it was assigned', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const invented = await b.deposit(null, 30n);
+    const assign = { id: invented.id, customerId: c.id, actor: 'ops' };
+    await db.tx((tx) => assignSuspense(tx, b.tenant.id, assign));
+    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 30n, suspense: 0n });
+    expect(await totals(b)).toMatchObject({ suspense: 0n, customers: 0n, world: 0n });
+  });
+
+  it('gives back an outflow, and even a payout', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const outflow = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 5n,
+      spentNonces: [],
+    });
+    await b.ingest([outflow]);
+    expect(await undo(b, outflow.id, 'out')).toEqual({ fromCustomer: 0n, suspense: 5n });
+    expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
+
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const w = await b.withdraw(c, 40n, { fee: 2n });
+    const { nonce } = await b.attempt(w);
+    const lie = b.payoutEvent(w, nonce);
+    await b.ingest([lie]);
+    // The payout was booked. The money turns up in suspense, for whoever makes it good.
+    expect(await undo(b, lie.id, 'out')).toEqual({ fromCustomer: 0n, suspense: 40n });
+    expect(await mismatch(b, 100n)).toBe('ok');
+    await db.tx((tx) =>
+      adjust(tx, b.tenant.id, {
+        asset: 'USDC',
+        from: SUSPENSE,
+        to: c.id,
+        amount: 40n,
+        reason: 'INC-20',
+        actor: 'cli:ops',
+      }),
+    );
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 98n });
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('makes room for what really happened there', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const wrong = await b.deposit(c, 1_000n);
+    const right = { ...wrong, amount: 10n };
+    await expect(b.ingest([right])).rejects.toThrow('not what it was');
+    await undo(b, wrong.id);
+    expect(await b.ingest([right])).toEqual(['credited']);
+    expect(await b.ingest([right])).toEqual(['duplicate']);
+    expect(await b.ingest([wrong])).toEqual(['duplicate']);
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 10n });
+    expect(await mismatch(b, 10n)).toBe('ok');
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('can be an opening balance, as long as the books never matched', async () => {
+    const b = await Books.create(db, { openingBalance: 500n });
+    expect(await mismatch(b, 480n)).toBe('mismatch');
+    const correct = () =>
+      db.tx((tx) =>
+        correctOpening(tx, b.asset, { difference: -20n, reason: 'INC-21', actor: 'cli:ops' }),
+      );
+    await correct();
+    expect(await mismatch(b, 480n)).toBe('ok');
+    expect(await totals(b)).toMatchObject({ suspense: 480n, world: -480n });
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+    // From here on, a difference is something that happened.
+    await expect(correct()).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+});
+
 describe('ingestion', () => {
+  it('does not deadlock with transfers and payouts among the same customers', async () => {
+    const b = await Books.create(db);
+    const customers: Customer[] = [];
+    for (let i = 0; i < 6; i++) customers.push(await b.customer());
+    for (const c of customers) await b.deposit(c, 10_000n);
+    const before = await deadlocks();
+    const stop = new AbortController();
+    const pick = () => customers[Math.floor(Math.random() * customers.length)]!;
+    const noise = Promise.all(
+      Array.from({ length: 6 }, async () => {
+        while (!stop.signal.aborted) {
+          const [x, y] = [pick(), pick()];
+          if (x.id !== y.id) await move(b, x.id, y.id, 1n);
+          const w = await b.withdraw(pick(), 1n);
+          await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+        }
+      }),
+    );
+    const sink = ledgerSink(db, b.tenant.id);
+    for (let batch = 0; batch < 12; batch++) {
+      const events = Array.from({ length: 40 }, () =>
+        b.event({ amount: 1n, toMuxedId: pick().muxedId }),
+      ).map((e) => ({ ...e, ledger: 2_000 + batch }));
+      const { cursor, tokens } = await sink.target();
+      const ledger = 2_000 + batch;
+      await db.query('UPDATE ingest_cursor SET latest_ledger = $2 WHERE tenant_id = $1', [
+        b.tenant.id,
+        ledger,
+      ]);
+      const to = endOfLedgerCursor(ledger);
+      await sink.commit({ from: cursor, to, ledger, latestLedger: ledger, tokens, events });
+    }
+    stop.abort();
+    await noise;
+    expect(await deadlocks()).toBe(before);
+    expect((await totals(b)).customers).toBe(60_000n + 480n);
+  }, 60_000);
+
+  async function deadlocks(): Promise<number> {
+    await new Promise((resolve) => setTimeout(resolve, 1_100)); // statistics are not immediate
+    const { rows } = await db.query<{ deadlocks: string }>(
+      'SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()',
+    );
+    return Number(rows[0]!.deadlocks);
+  }
+
+  it('does not pass over a token that was listed while it was reading', async () => {
+    const b = await Books.create(db);
+    const sink = ledgerSink(db, b.tenant.id);
+    const { cursor, tokens } = await sink.target();
+    // A page is read. Before it is stored, a second asset is listed, at a later ledger than
+    // ingestion has reached, so that the cursor stays where it is.
+    const other = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: b.ledger + 2,
+      }),
+    );
+    expect((await sink.target()).cursor).toBe(cursor);
+    const page = (looked: string[]) => ({
+      from: cursor,
+      to: endOfLedgerCursor(b.ledger + 10),
+      ledger: b.ledger + 10,
+      latestLedger: b.ledger + 10,
+      tokens: looked,
+      events: [],
+    });
+    expect(await sink.commit(page(tokens))).toBe(false);
+    expect((await sink.target()).cursor).toBe(cursor);
+    expect(await sink.commit(page([...tokens, other.contract]))).toBe(true);
+  });
+
+  it('does not lose ledgers when two first assets are listed at once', async () => {
+    const fresh = await db.tx((tx) =>
+      createTenant(tx, { name: 'New', account: contractId(), startLedger: 500 }),
+    );
+    const add = (tx: Tx, openingLedger: number) =>
+      createAsset(tx, {
+        tenantId: fresh.id,
+        contract: contractId(),
+        code: 'A',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger,
+      });
+    // The second one starts before the first one is there to be seen.
+    let second: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await add(tx, 1_000);
+      second = db.tx((other) => add(other, 1_010));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await second;
+    expect((await getCursor(db, fresh.id, 'main')).ledgerSeq).toBe(1_000);
+  });
+
+  it('remembers what was sent in tokens that are not listed, but not all of it', async () => {
+    const b = await Books.create(db);
+    const sink = unlistedSink(db, b.tenant.id);
+    const token = contractId();
+    const c = await b.customer();
+    const commit = async (events: PoolEvent[]) => {
+      const { cursor } = await sink.target();
+      const to = endOfLedgerCursor(b.ledger);
+      await sink.commit({
+        from: cursor,
+        to,
+        ledger: b.ledger,
+        latestLedger: b.ledger,
+        tokens: [],
+        events,
+      });
+    };
+    const mistake = b.event({ amount: 25n, toMuxedId: c.muxedId, token, asset: 'USDT:G' });
+    const rude = b.event({ amount: -1n, token: contractId(), asset: 'a\0\ud800b' });
+    // Of a token that is listed, nothing is kept here.
+    await commit([mistake, rude, b.event({ amount: 1n })]);
+    expect(await listIgnored(db, b.tenant.id, { limit: 10, txHash: mistake.txHash })).toMatchObject(
+      [{ token, asset: 'USDT:G', amount: 25n, muxedId: c.muxedId, from: mistake.from }],
+    );
+    expect(await listIgnored(db, b.tenant.id, { limit: 10 })).toHaveLength(2);
+    expect((await listUnlisted(db, b.tenant.id, 10)).map((u) => u.events)).toEqual([1, 1]);
+
+    // A flood of one token leaves the others alone.
+    const spam = contractId();
+    for (let i = 0; i < 3; i++) {
+      await commit(Array.from({ length: 60 }, () => b.event({ amount: 1n, token: spam })));
+    }
+    const kept = await listIgnored(db, b.tenant.id, { limit: 1_000 });
+    expect(kept.filter((e) => e.token === spam)).toHaveLength(20);
+    expect(kept.filter((e) => e.token === token)).toHaveLength(1);
+    expect((await listUnlisted(db, b.tenant.id, 10)).find((u) => u.token === spam)!.events).toBe(
+      180,
+    );
+  });
+
+  it('reports the same things under the same IDs after a restore', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    const credited = b.event({ amount: 5n, toMuxedId: c.muxedId });
+    const stray = b.event({ amount: 6n });
+    const outflow = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 1n,
+      spentNonces: [],
+    });
+    const report = async (last = false) => {
+      const ids: string[] = [];
+      await db
+        .tx(async (tx) => {
+          for (const event of [credited, stray, outflow]) {
+            await bookEvent(tx, b.tenant, b.asset, event);
+          }
+          const { rows } = await tx.query<{ event_id: string }>(
+            'SELECT event_id FROM outbox WHERE tenant_id = $1 ORDER BY id',
+            [b.tenant.id],
+          );
+          ids.push(...rows.map((r) => r.event_id));
+          if (!last) throw new Error('restored');
+        })
+        .catch(() => {});
+      return ids;
+    };
+    const first = await report();
+    expect(first).toHaveLength(3);
+    expect(new Set(first).size).toBe(3);
+    for (const id of first) expect(id).toMatch(/^evt_[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(await report(true)).toEqual(first);
+
+    // Nor does the number of a suspense item pass to another deposit.
+    const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
+    expect(item!.id).toBe(stray.id);
+    expect((await b.outbox())[1]!.data['suspense_id']).toBe(stray.id);
+    // Another business that saw the same event reports it under an ID of its own.
+    const other = await Books.create(db);
+    await db.tx((tx) =>
+      bookEvent(tx, other.tenant, other.asset, { ...stray, to: other.tenant.account }),
+    );
+    const { rows } = await db.query<{ event_id: string }>(
+      'SELECT event_id FROM outbox WHERE tenant_id = $1',
+      [other.tenant.id],
+    );
+    expect(first).not.toContain(rows[0]!.event_id);
+  });
+
   it('does not follow an RPC into the future', async () => {
     const b = await Books.create(db);
     const sink = ledgerSink(db, b.tenant.id);
     const advance = async (ledger: number, latestLedger = ledger) => {
-      const { cursor } = await sink.target();
+      const { cursor, tokens } = await sink.target();
       const to = endOfLedgerCursor(ledger);
-      return sink.commit({ from: cursor, to, ledger, latestLedger, events: [] });
+      return sink.commit({ from: cursor, to, ledger, latestLedger, tokens, events: [] });
     };
     expect(await advance(1_010)).toBe(true);
     expect(await advance(1_011)).toBe(true);
@@ -1630,7 +2207,7 @@ describe('ingestion', () => {
     const b = await Books.create(db);
     const sink = ledgerSink(db, b.tenant.id);
     const poll = async (latestLedger: number, latestClosedAt: Date) => {
-      const { cursor } = await sink.target();
+      const { cursor, tokens } = await sink.target();
       const to = endOfLedgerCursor(latestLedger);
       await sink.commit({
         from: cursor,
@@ -1638,6 +2215,7 @@ describe('ingestion', () => {
         ledger: latestLedger,
         latestLedger,
         latestClosedAt,
+        tokens,
         events: [],
       });
       return getCursor(db, b.tenant.id, 'main');
@@ -1713,13 +2291,16 @@ describe('idempotency', () => {
     const elsewhere = { ...request(b, 'k'), route: 'POST /v1/transfers' };
     expect((await idempotent(db, elsewhere, ok)).replayed).toBe(false);
     // Those from before that was so apply everywhere.
-    await db.query(`UPDATE idempotency_keys SET route = '' WHERE tenant_id = $1 AND route = $2`, [
-      other.tenant.id,
-      'POST /v1/customers',
-    ]);
-    expect((await idempotent(db, request(other, 'k'), ok)).replayed).toBe(true);
+    await db.query(
+      `INSERT INTO idempotency_keys
+         (tenant_id, key, route, request_hash, response_status, response_body)
+       SELECT tenant_id, 'old', '', request_hash, response_status, response_body
+         FROM idempotency_keys WHERE tenant_id = $1 AND key = 'k'`,
+      [other.tenant.id],
+    );
+    expect((await idempotent(db, request(other, 'old'), ok)).replayed).toBe(true);
     await expect(
-      idempotent(db, { ...request(other, 'k', { c: 1 }), route: 'POST /v1/transfers' }, ok),
+      idempotent(db, { ...request(other, 'old', { c: 1 }), route: 'POST /v1/transfers' }, ok),
     ).rejects.toMatchObject({ code: 'idempotency_key_reused' });
   });
 

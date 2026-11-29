@@ -1,0 +1,302 @@
+import { randomUUID } from 'node:crypto';
+import { cp, mkdtemp, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  beginAttempt,
+  bookEvent,
+  checkInvariants,
+  createCustomer,
+  Database,
+  getTenant,
+  getWithdrawal,
+  idempotent,
+  listAssets,
+  migrate,
+  recordReconciliation,
+} from '@muxledger/core';
+import { encodeMuxedContract } from '@muxledger/stellar';
+import { Keypair } from '@stellar/stellar-sdk';
+import pg from 'pg';
+import { expect, inject, it } from 'vitest';
+import { MIGRATIONS } from '../helpers/db.js';
+import { Books, contractId } from '../helpers/fixtures.js';
+
+const name = `upgrade_${randomUUID().slice(0, 8)}`;
+
+/** The first `n` migrations, as they were when they were all there was. */
+async function only(n: number): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'migrations-'));
+  for (const file of (await readdir(MIGRATIONS)).sort().slice(0, n)) {
+    await cp(path.join(MIGRATIONS, file), path.join(dir, file));
+  }
+  return dir;
+}
+
+it('a database from before comes through all migrations with everything it had', async () => {
+  const admin = new pg.Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  const url = new URL(inject('databaseUrl'));
+  url.pathname = `/${name}`;
+  const db = new Database(url.href);
+  await migrate(db, await only(2));
+
+  // ---------------------------------------------------------------- as it was
+  const tenant = randomUUID();
+  const asset = randomUUID();
+  const account = contractId();
+  const token = contractId();
+  const [x, y] = [randomUUID(), randomUUID()];
+  const run = (sql: string, ...values: unknown[]) => db.query(sql, values);
+  await run(
+    `INSERT INTO tenants (id, name, account_c, next_muxed_id) VALUES ($1, 'Acme', $2, 3)`,
+    tenant,
+    account,
+  );
+  await run(
+    `INSERT INTO ingest_cursor (tenant_id, stream, cursor, ledger_seq)
+     VALUES ($1, 'main', 'c', 900), ($1, 'unlisted', 'c', 900)`,
+    tenant,
+  );
+  await run(
+    `INSERT INTO assets (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger)
+     VALUES ($1, $2, $3, 'USDC', $4, 7, 100)`,
+    asset,
+    tenant,
+    token,
+    Keypair.random().publicKey(),
+  );
+  for (const [id, n] of [
+    [x, 1n],
+    [y, 2n],
+  ] as const) {
+    await run(
+      `INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
+       VALUES ($1, $2, $3, $4, $5)`,
+      id,
+      tenant,
+      `user_${n}`,
+      n.toString(),
+      encodeMuxedContract(account, n),
+    );
+  }
+  const accounts: Record<string, string> = {};
+  for (const [key, kind, customer] of [
+    ['world', 'world', null],
+    ['suspense', 'suspense', null],
+    ['fees', 'fees', null],
+    ['x', 'customer', x],
+    ['y', 'customer', y],
+  ] as const) {
+    accounts[key] = randomUUID();
+    await run(
+      `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind, customer_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      accounts[key],
+      tenant,
+      asset,
+      kind,
+      customer,
+    );
+  }
+  const post = (
+    from: string,
+    to: string,
+    amount: number,
+    reason: string,
+    ref: [string, string] = ['', ''],
+    ledger: number | null = null,
+    txn = randomUUID(),
+  ) =>
+    db.tx(async (tx) => {
+      for (const [leg, signed] of [
+        [from, -amount],
+        [to, amount],
+      ] as const) {
+        await tx.query(
+          `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason,
+                                       ref_type, ref_id, ledger_seq)
+           VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)`,
+          [tenant, txn, accounts[leg], signed, reason, ref[0] || null, ref[1] || null, ledger],
+        );
+      }
+    });
+  let events = 0;
+  const event = async (
+    direction: 'in' | 'out',
+    amount: number,
+    status: string,
+    more: { to?: string; muxed?: number; customer?: string; withdrawal?: string; tx?: string } = {},
+  ) => {
+    events += 1;
+    const { rows } = await run(
+      `INSERT INTO chain_events
+         (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
+          token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status,
+          customer_id, withdrawal_id)
+       VALUES ($1, $2, $3, 'transfer', $4, $5, 0, 0, $6, $7, 'G', $8, $9, $10, now(), $11, $12, $13)
+       RETURNING id`,
+      tenant,
+      `event-${events}`,
+      direction,
+      800 + events,
+      more.tx ?? `tx${events}`,
+      token,
+      asset,
+      more.to ?? account,
+      amount,
+      more.muxed ?? null,
+      status,
+      more.customer ?? null,
+      more.withdrawal ?? null,
+    );
+    return { row: rows[0]!['id'] as string, ledger: 800 + events };
+  };
+  const credit = async (who: 'x' | 'y', amount: number) => {
+    const [customer, muxed] = who === 'x' ? [x, 1] : [y, 2];
+    const e = await event('in', amount, 'credited', { customer, muxed });
+    await post('world', who, amount, 'deposit', ['chain_event', e.row], e.ledger);
+  };
+  await credit('x', 1_000);
+  await credit('y', 500);
+  const stray = await event('in', 7, 'suspense');
+  await post('world', 'suspense', 7, 'deposit', ['chain_event', stray.row], stray.ledger);
+  const transfer = randomUUID();
+  await post('x', 'y', 30, 'transfer', ['transfer', transfer], null, transfer);
+  await run(
+    `INSERT INTO transfers (id, tenant_id, asset_id, from_customer_id, to_customer_id, amount)
+     VALUES ($1, $2, $3, $4, $5, 30)`,
+    transfer,
+    tenant,
+    asset,
+    x,
+    y,
+  );
+
+  const destination = Keypair.random().publicKey();
+  const withdraw = async (key: string, amount: number, fee = 0) => {
+    const id = randomUUID();
+    await run(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+                                destination_base, amount, fee, idem_key, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, 'pending')`,
+      id,
+      tenant,
+      x,
+      asset,
+      accounts['x'],
+      destination,
+      amount,
+      fee,
+      key,
+    );
+    return id;
+  };
+  const sign = (id: string, nonce: number, state: string) =>
+    run(
+      `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, expiration_ledger,
+                                        func_xdr, auth_xdr, state)
+       VALUES ($1, $2, $3, $4, 950, 'f', 'a', $5)`,
+      randomUUID(),
+      tenant,
+      id,
+      nonce,
+      state,
+    );
+  const pending = await withdraw('w-pending', 10);
+  const submitted = await withdraw('w-submitted', 20, 1);
+  await sign(submitted, -4, 'dead');
+  await sign(submitted, 5, 'live');
+  await run(`UPDATE withdrawals SET status = 'submitted' WHERE id = $1`, submitted);
+  const confirmed = await withdraw('w-confirmed', 40, 2);
+  await sign(confirmed, 6, 'landed');
+  const paid = await event('out', 40, 'settled', {
+    to: destination,
+    customer: x,
+    withdrawal: confirmed,
+    tx: 'paid',
+  });
+  await run(
+    `UPDATE withdrawals SET status = 'confirmed', tx_hash = 'paid', settled_ledger = $2 WHERE id = $1`,
+    confirmed,
+    paid.ledger,
+  );
+  await post('x', 'world', 40, 'withdrawal', ['withdrawal', confirmed], paid.ledger);
+  await post('x', 'fees', 2, 'fee', ['withdrawal', confirmed]);
+  const failed = await withdraw('w-failed', 50);
+  await run(`UPDATE withdrawals SET status = 'failed', error_code = 'x' WHERE id = $1`, failed);
+  const before = (await run('SELECT id, balance, held FROM ledger_accounts ORDER BY id')).rows;
+  const request = {
+    tenantId: tenant,
+    key: 'signup-1',
+    method: 'POST',
+    path: '/v1/customers',
+    body: { external_ref: 'user_1' },
+  };
+
+  // ---------------------------------------------------------------- as it is now
+  const { applied } = await migrate(db, MIGRATIONS);
+  expect(applied.length).toBeGreaterThanOrEqual(5);
+  expect((await migrate(db, MIGRATIONS)).applied).toEqual([]);
+  expect((await run('SELECT id, balance, held FROM ledger_accounts ORDER BY id')).rows).toEqual(
+    before,
+  );
+  expect(await checkInvariants(db)).toEqual([]);
+
+  // Payouts under way keep the nonce that their signature has, and can still land.
+  const acme = await getTenant(db, tenant);
+  const [usdc] = await listAssets(db, tenant);
+  expect((await getWithdrawal(db, tenant, submitted)).nonce).toBe(5n);
+  const landed = {
+    id: 'event-99',
+    ledger: 940,
+    txHash: 'late',
+    opIndex: 0,
+    eventIndex: 0,
+    closedAt: new Date(),
+    token,
+    type: 'transfer' as const,
+    from: account,
+    to: destination,
+    amount: 20n,
+    toMuxedId: null,
+    hasUnusableMuxedId: false,
+    asset: null,
+    spentNonces: [5n],
+  };
+  expect(await db.tx((tx) => bookEvent(tx, acme, usdc!, landed))).toEqual(['settled']);
+
+  // Those that had not been signed can be.
+  const books = new Books(db, acme, usdc!);
+  books.ledger = 950;
+  await run(`UPDATE ingest_cursor SET ledger_seq = 950 WHERE tenant_id = $1`, tenant);
+  await recordReconciliation(db, usdc!, { ledgerSeq: 950, onChain: 1_447n });
+  const w = await getWithdrawal(db, tenant, pending);
+  const attempt = await db.tx((tx) =>
+    beginAttempt(tx, {
+      withdrawal: w,
+      signedLedger: 950,
+      expirationLedger: 1_010,
+      func: 'f',
+      auth: 'a',
+    }),
+  );
+  expect(attempt?.nonce).toBe(w.nonce);
+
+  // New customers continue the sequence, and old keys still mean what they meant.
+  const third = await db.tx((tx) => createCustomer(tx, tenant, 'user_3'));
+  expect(third.muxedId / 1_000_000_000n).toBe(3n);
+  let ran = 0;
+  for (let i = 0; i < 2; i++) {
+    await idempotent(db, { ...request, route: 'POST /v1/customers' }, async () => {
+      ran += 1;
+      return { status: 201, body: {} };
+    });
+  }
+  expect(ran).toBe(1);
+  expect(await checkInvariants(db)).toEqual([]);
+  await db.close();
+  await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+  await admin.end();
+});

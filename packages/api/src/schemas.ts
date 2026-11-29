@@ -235,6 +235,18 @@ export const UnlistedToken = Type.Object({
   seen_at: Timestamp,
 });
 
+export const IgnoredEvent = Type.Object({
+  event_id: Type.String(),
+  token: Type.String(),
+  claimed_asset: Nullable(Type.String()),
+  amount: Nullable(Type.String()),
+  from: Nullable(Type.String()),
+  muxed_id: Nullable(Type.String()),
+  tx_hash: Type.String(),
+  ledger: Type.Integer(),
+  closed_at: Timestamp,
+});
+
 export const Delivery = Type.Object({
   event_id: Type.String(),
   type: Type.String(),

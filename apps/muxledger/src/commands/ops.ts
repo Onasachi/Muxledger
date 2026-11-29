@@ -1,9 +1,11 @@
 import {
   adjust,
   audit,
+  booksDigest,
   checkInvariants,
   declareUnpaid,
   failWithdrawal,
+  getBookedEvent,
   getCursor,
   getWithdrawal,
   listAssets,
@@ -13,9 +15,12 @@ import {
   pinNetwork,
   rewindCursor,
   migrate as runMigrations,
+  voidEvent,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
 import {
+  decodeTokenEvent,
+  findEvent,
   readContextRules,
   readContractInstance,
   readGuardians,
@@ -43,14 +48,28 @@ export const migrate: Command = async (argv) => {
   });
 };
 
-/** Re-derives every balance from its entries. Exits with 1 if anything disagrees. */
+/**
+ * Re-derives every balance from its entries, and prints a digest of all of them. Exits with
+ * 1 if anything disagrees, or if the books are not what they were at an earlier digest.
+ */
 export const verify: Command = async (argv) => {
-  parse(argv, {}, []);
+  const { options } = parse(argv, { against: { multiple: true } }, []);
   await withDatabase(async (db) => {
+    for (const earlier of options.against) {
+      const through = /^(\d+):[0-9a-f]*$/.exec(earlier)?.[1];
+      if (!through) throw new UsageError('--against wants a digest that verify has printed');
+      if ((await booksDigest(db, undefined, through)) !== earlier) {
+        print(`FAIL: entries up to ${through} are not what they were`);
+        process.exitCode = 1;
+      }
+    }
     const violations = await checkInvariants(db);
-    if (violations.length === 0) return print('ok: all ledger invariants hold');
-    print(violations);
-    process.exitCode = 1;
+    if (violations.length > 0) {
+      print(violations);
+      process.exitCode = 1;
+      return;
+    }
+    print(`ok: all ledger invariants hold; digest ${await booksDigest(db)}`);
   });
 };
 
@@ -105,6 +124,18 @@ export const rewind: Command = async (argv) => {
   }
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
+    const opened = Math.min(...(await listAssets(db, tenant.id)).map((a) => a.openingLedger));
+    if (toLedger < opened) {
+      throw new UsageError(
+        `nothing before ledger ${opened} is booked, so there is nothing to read`,
+      );
+    }
+    const { oldestLedger } = await chain().rpc.getHealth();
+    if (toLedger + 1 < oldestLedger && !read(process.env, 'BACKFILL_RPC_URL')) {
+      throw new UsageError(
+        `the RPC only has ledgers from ${oldestLedger}; set BACKFILL_RPC_URL to read earlier ones`,
+      );
+    }
     const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
     const moved = await db.tx(async (tx) => {
       const ok = await rewindCursor(tx, tenant.id, toLedger);
@@ -119,6 +150,54 @@ export const rewind: Command = async (argv) => {
     });
     if (!moved) throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not past ${toLedger}`);
     print({ from_ledger: ledgerSeq, to_ledger: toLedger });
+  });
+};
+
+/**
+ * Undoes an event that never happened. The chain is asked first, through the RPC that
+ * balances are read from: what it knows cannot be undone.
+ */
+export const eventVoid: Command = async (argv) => {
+  const { options, args } = parse(
+    argv,
+    { direction: {}, reason: {}, unverified: { default: 'no' } },
+    ['tenant', 'event-id'],
+  );
+  const { direction, reason } = options;
+  if (direction !== 'in' && direction !== 'out') {
+    throw new UsageError('--direction must be in or out');
+  }
+  const eventId = args['event-id'];
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const booked = await getBookedEvent(db, tenant.id, eventId, direction);
+    if (!booked) throw new UsageError('no such event');
+    let note = '';
+    if (options.unverified !== 'yes') {
+      const found = await findEvent(chain('reconcile').rpc, tenant.account, {
+        id: eventId,
+        token: booked.token,
+      });
+      const decoded = found && decodeTokenEvent(found.topics, found.data);
+      const same =
+        decoded?.ok &&
+        found?.txHash === booked.txHash &&
+        decoded.event.amount === booked.amount &&
+        decoded.event.toMuxedId === booked.toMuxedId;
+      if (same) throw new UsageError('the chain has this event, so it cannot be undone');
+      if (found) {
+        note = `the chain has something else there; rewind to ledger ${booked.ledger - 1} to book it`;
+      }
+    }
+    const moved = await db.tx((tx) =>
+      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator() }),
+    );
+    print({
+      event_id: eventId,
+      taken_from_customer: moved.fromCustomer,
+      moved_to_suspense: moved.suspense,
+      ...(note && { note }),
+    });
   });
 };
 

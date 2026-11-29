@@ -44,7 +44,7 @@ export async function adjust(
   };
   const source = await find(params.from);
   const target = await find(params.to);
-  await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE', [
+  await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE', [
     [source, target],
   ]);
 

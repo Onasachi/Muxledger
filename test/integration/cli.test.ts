@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readTokenBalance } from '@muxledger/stellar';
+import { encodeMuxedContract, readTokenBalance } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
@@ -260,15 +260,63 @@ describe('setting up a business from the command line', () => {
     expect((await run('verify')).out).toContain('all ledger invariants hold');
   });
 
+  it('shows whether what was booked is still what it was', async () => {
+    const digest = /digest (\d+:[0-9a-f]{64})/.exec((await run('verify')).out)![1]!;
+    // Later entries do not change what was before.
+    const corrected = await run(
+      ...['adjust', 'Acme', '--asset', 'USDX', '--from', 'fees', '--to', 'suspense'],
+      ...['--amount', '1', '--reason', 'drill'],
+    );
+    expect(corrected.code).toBe(0);
+    const later = /digest (\S+)/.exec((await run('verify', '--against', digest)).out)![1]!;
+    expect(later).not.toBe(digest);
+    expect((await run('verify', '--against', digest, '--against', later)).code).toBe(0);
+    const [through] = digest.split(':');
+    const wrong = await run('verify', '--against', `${through}:${'0'.repeat(64)}`);
+    expect(wrong).toMatchObject({ code: 1 });
+    expect(wrong.out).toContain(`entries up to ${through} are not what they were`);
+    expect((await run('verify', '--against', 'nonsense')).err).toContain('wants a digest');
+  });
+
+  it('brings back customers, and has nothing to say where there is nothing', async () => {
+    const address = encodeMuxedContract(account, 5_000_000_001n);
+    const restored = await run(
+      'customer',
+      'restore',
+      'Acme',
+      '--ref',
+      'lost',
+      '--address',
+      address,
+    );
+    expect(JSON.parse(restored.out)).toMatchObject({
+      external_ref: 'lost',
+      address_w: address,
+      credited: [],
+    });
+    const again = await run('customer', 'restore', 'Acme', '--ref', 'x', '--address', address);
+    expect(again.err).toContain('belongs to another customer');
+    expect(JSON.parse((await run('outflows', 'Acme')).out)).toEqual([]);
+    expect(
+      (await run('event', 'void', 'Acme', 'x', '--direction', 'in', '--reason', 'r')).err,
+    ).toContain('no such event');
+    expect(
+      (await run('event', 'void', 'Acme', 'x', '--direction', 'up', '--reason', 'r')).code,
+    ).toBe(1);
+  });
+
   it('reads ledgers again on request, and only backwards', async () => {
     const [ledger] = await query<{ ledger_seq: string }>(
       `SELECT ledger_seq FROM ingest_cursor WHERE stream = 'main'`,
     );
-    const at = Number(ledger!.ledger_seq);
+    const opened = Number(ledger!.ledger_seq);
+    const at = opened + 5;
+    await query(`UPDATE ingest_cursor SET ledger_seq = ${at} WHERE stream = 'main'`);
     const rewind = (to: number) =>
       run('rewind', 'Acme', '--to-ledger', String(to), '--reason', 'drill');
     expect((await rewind(at + 10)).err).toContain(`ingestion is at ledger ${at}`);
     expect((await run('rewind', 'Acme', '--to-ledger', 'x', '--reason', 'drill')).code).toBe(1);
+    expect((await rewind(opened - 1)).err).toContain('nothing before ledger');
     expect(JSON.parse((await rewind(at - 5)).out)).toEqual({
       from_ledger: at,
       to_ledger: at - 5,

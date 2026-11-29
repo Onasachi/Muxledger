@@ -1,7 +1,10 @@
 import {
+  correctOpening,
   createApiKey,
   createAsset,
   createTenant,
+  getCursor,
+  ledgerTotalAt,
   listApiKeys,
   listAssets,
   listTenants,
@@ -147,7 +150,8 @@ export const customerRestore: Command = async (argv) => {
 
 export const assetAdd: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant', 'asset']);
-  const { rpc, networkPassphrase } = chain();
+  // What the pool holds already comes from where it will be compared with.
+  const { rpc, networkPassphrase } = chain('reconcile');
   const identity = parseAsset(args.asset);
   // Derived, not asked for: nothing but this asset's SAC can live at this address.
   const contract = assetContractId(identity, networkPassphrase);
@@ -180,6 +184,42 @@ export const assetAdd: Command = async (argv) => {
       opening_balance: balance.amount,
       opening_ledger: balance.ledger,
     });
+  });
+};
+
+/** Corrects an opening balance that was wrong from the beginning. */
+export const assetCorrectOpening: Command = async (argv) => {
+  const { options, args } = parse(argv, { reason: {} }, ['tenant', 'asset']);
+  const { networkPassphrase } = chain();
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const asset = await resolveAsset(db, tenant.id, args.asset);
+    // Two opinions, if there are two to be had.
+    const differences: bigint[] = [];
+    for (const use of ['live', 'reconcile'] as const) {
+      const { rpc } = chain(use);
+      const balance = await readTokenBalance(
+        rpc,
+        asset.contract,
+        tenant.account,
+        networkPassphrase,
+      );
+      const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+      if (ledgerSeq < balance.ledger) {
+        throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not at ${balance.ledger} yet`);
+      }
+      const total = await ledgerTotalAt(db, tenant.id, asset.id, balance.ledger);
+      differences.push(balance.amount - total);
+    }
+    const [difference] = differences as [bigint, bigint];
+    if (differences.some((d) => d !== difference)) {
+      throw new UsageError(`the RPCs do not agree: ${differences.join(' and ')}`);
+    }
+    if (difference === 0n) return print('the books match the chain; nothing to correct');
+    await db.tx((tx) =>
+      correctOpening(tx, asset, { difference, reason: options.reason, actor: operator() }),
+    );
+    print({ asset: asset.code, corrected_by: difference });
   });
 };
 
@@ -283,10 +323,11 @@ export const withdrawalsPause: Command = async (argv) => {
 };
 
 export const withdrawalsResume: Command = async (argv) => {
-  const { args } = parse(argv, {}, ['tenant']);
+  const { options, args } = parse(argv, { 'despite-mismatch': { default: 'no' } }, ['tenant']);
+  const despiteMismatch = options['despite-mismatch'] === 'yes';
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    await db.tx((tx) => resumeWithdrawals(tx, tenant.id, operator()));
+    await db.tx((tx) => resumeWithdrawals(tx, tenant.id, operator(), { despiteMismatch }));
     print('resumed');
   });
 };

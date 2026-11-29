@@ -7,7 +7,13 @@ import { accountId, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 
 export interface SuspenseItem {
+  /**
+   * The chain event. Not a number of ours: a database that was restored would give the
+   * same number to another deposit.
+   */
   id: string;
+  /** Orders items, for paging. */
+  row: string;
   asset: string;
   contract: string;
   amount: bigint;
@@ -48,7 +54,8 @@ const SELECT = `
     FROM chain_events e JOIN assets s ON s.id = e.asset_id`;
 
 const fromRow = (r: SuspenseRow): SuspenseItem => ({
-  id: r.id,
+  id: r.event_id,
+  row: r.id,
   asset: r.code,
   contract: r.contract_c,
   amount: BigInt(r.amount),
@@ -90,15 +97,15 @@ export async function restoreCustomer(
   params: { externalRef: string; address: string; actor: Actor },
 ): Promise<{ customer: Customer; credited: SuspenseItem[] }> {
   const customer = await recreateCustomer(tx, tenantId, params);
-  const { rows } = await tx.query<{ id: string }>(
-    `SELECT id FROM chain_events
+  const { rows } = await tx.query<{ event_id: string }>(
+    `SELECT event_id FROM chain_events
       WHERE tenant_id = $1 AND direction = 'in' AND status = 'suspense'
         AND detail = 'unknown_id' AND to_muxed_id = $2
       ORDER BY id`,
     [tenantId, customer.muxedId.toString()],
   );
   const credited: SuspenseItem[] = [];
-  for (const { id } of rows) {
+  for (const { event_id: id } of rows) {
     const { actor } = params;
     credited.push(await assignSuspense(tx, tenantId, { id, customerId: customer.id, actor }));
   }
@@ -112,9 +119,8 @@ export async function assignSuspense(
   params: { id: string; customerId: string; actor: Actor },
 ): Promise<SuspenseItem> {
   const load = async (lock: boolean) => {
-    if (!/^\d{1,18}$/.test(params.id)) return undefined;
     const { rows } = await tx.query<SuspenseRow>(
-      `${SELECT} WHERE e.tenant_id = $1 AND e.id = $2 AND e.direction = 'in'
+      `${SELECT} WHERE e.tenant_id = $1 AND e.event_id = $2 AND e.direction = 'in'
        ${lock ? 'FOR UPDATE OF e' : ''}`,
       [tenantId, params.id],
     );
@@ -158,24 +164,30 @@ export async function assignSuspense(
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'suspense.assigned',
-    target: item.id,
+    target: item.event_id,
     detail: { customer_id: customer.id, amount: item.amount, asset: item.code },
   });
-  await enqueue(tx, tenantId, 'deposit.credited', {
-    customer_id: customer.id,
-    external_ref: customer.externalRef,
-    ...depositData(
-      { code: item.code, contract: item.contract_c },
-      {
-        amount,
-        txHash: item.tx_hash,
-        ledger: Number(item.ledger_seq),
-        from: item.from_addr,
-        toMuxedId: item.to_muxed_id === null ? null : BigInt(item.to_muxed_id),
-        id: item.event_id,
-      },
-    ),
-    suspense_id: item.id,
-  });
+  await enqueue(
+    tx,
+    tenantId,
+    'deposit.credited',
+    {
+      customer_id: customer.id,
+      external_ref: customer.externalRef,
+      ...depositData(
+        { code: item.code, contract: item.contract_c },
+        {
+          amount,
+          txHash: item.tx_hash,
+          ledger: Number(item.ledger_seq),
+          from: item.from_addr,
+          toMuxedId: item.to_muxed_id === null ? null : BigInt(item.to_muxed_id),
+          id: item.event_id,
+        },
+      ),
+      suspense_id: item.event_id,
+    },
+    item.event_id,
+  );
   return fromRow((await load(false))!);
 }

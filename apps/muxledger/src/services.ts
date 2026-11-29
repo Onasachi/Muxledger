@@ -1,6 +1,7 @@
 import { setMaxListeners } from 'node:events';
 import { buildServer } from '@muxledger/api';
 import {
+  booksDigest,
   type Database,
   ledgerSink,
   listTenants,
@@ -230,6 +231,15 @@ const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
 const reconciler: Service = async (ctx, signal) => {
   const { config, db, logger, metrics } = ctx;
   await assertNetwork(ctx, ['reconcile'], signal);
+  // Where logs go, the database cannot follow: rewriting the books would not go unnoticed.
+  const digest = () =>
+    booksDigest(db).then(
+      (digest) => logger.info({ digest }, 'books'),
+      (error: unknown) => logger.warn({ err: error }, 'cannot compute the digest of the books'),
+    );
+  void digest();
+  const daily = setInterval(digest, 86_400_000);
+  signal.addEventListener('abort', () => clearInterval(daily), { once: true });
   await new Reconciler({
     db,
     rpc: rpcFor(config, 'reconcile'),

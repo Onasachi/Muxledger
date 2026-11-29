@@ -63,6 +63,11 @@ export async function createAsset(
 ): Promise<Asset> {
   const { tenantId } = params;
   const id = uuid();
+  // Ingestion waits until the asset is there, or is done before.
+  await tx.query(
+    `SELECT 1 FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main' FOR UPDATE`,
+    [tenantId],
+  );
   const { rows } = await tx.query<AssetRow>(
     `INSERT INTO assets (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${COLUMNS}`,

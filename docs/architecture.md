@@ -50,22 +50,29 @@ to zero. Account kinds, per asset:
 | `fees`     | Fees the business kept from payouts.                                                                 |
 | `world`    | The other side of every movement on the chain. Minus `world` is what the pool should hold.           |
 
-| What happens                   | Debit         | Credit        | Reason       |
-| ------------------------------ | ------------- | ------------- | ------------ |
-| Deposit with a known ID        | world         | customer      | `deposit`    |
-| Deposit without one            | world         | suspense      | `deposit`    |
-| Suspense assigned              | suspense      | customer      | `assignment` |
-| Transfer between customers     | customer      | customer      | `transfer`   |
-| Payout seen on-chain           | customer      | world         | `withdrawal` |
-| Its fee                        | customer      | fees          | `fee`        |
-| Outflow we did not send        | suspense      | world         | `outflow`    |
-| Balance when an asset is added | world         | suspense      | `opening`    |
-| Correction by an operator      | any but world | any but world | `adjust`     |
+| What happens                   | Debit          | Credit        | Reason       |
+| ------------------------------ | -------------- | ------------- | ------------ |
+| Deposit with a known ID        | world          | customer      | `deposit`    |
+| Deposit without one            | world          | suspense      | `deposit`    |
+| Suspense assigned              | suspense       | customer      | `assignment` |
+| Transfer between customers     | customer       | customer      | `transfer`   |
+| Payout seen on-chain           | customer       | world         | `withdrawal` |
+| Its fee                        | customer       | fees          | `fee`        |
+| Outflow we did not send        | suspense       | world         | `outflow`    |
+| Balance when an asset is added | world          | suspense      | `opening`    |
+| Correction by an operator      | any but world  | any but world | `adjust`     |
+| An event that never happened   | whoever had it | world         | `void`       |
 
 Postgres enforces this, not the application: triggers reject a transaction that does not
 balance, any update or delete of an entry, and any direct write to a balance or a hold. An
-available balance below zero violates a check constraint. `muxledger verify` derives
-everything again without relying on those triggers.
+available balance below zero violates a check constraint. `world` moves only for what came from the
+chain, a withdrawal is only confirmed by an event, and nothing that says where money came from can be
+deleted. `muxledger verify` derives everything again without relying on those triggers, in both
+directions: every event, payout, transfer and fee has its entries, and every entry has its reason.
+
+The entries of an account form a chain of hashes. Whoever changes one, with every right there is,
+has to rewrite all that follow and the head with them, and a digest of all heads that is kept
+somewhere else shows it.
 
 A **hold** is part of a customer's balance that is promised to an open withdrawal. It is
 derived from the withdrawal row by a trigger, so it cannot leak or be released twice.
@@ -89,8 +96,9 @@ When the saved cursor has left the RPC's window, the ingestor reads whole ledger
 `BACKFILL_RPC_URL` and derives the same events, with the same IDs, until it is inside the
 window again.
 
-Tokens that are not listed are watched separately and only counted, so that a customer who
-sent the wrong asset can be helped without letting strangers fill the database.
+Tokens that are not listed are watched separately. They are counted, and the latest payments in each
+are kept, so that a customer who sent the wrong asset can be helped without letting strangers fill the
+database.
 
 ## Payouts
 

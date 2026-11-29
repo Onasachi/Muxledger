@@ -7,6 +7,7 @@ import {
   Banner,
   Figure,
   Figures,
+  Mono,
   Page,
   Section,
   Status,
@@ -20,12 +21,13 @@ export const metadata: Metadata = { title: 'Overview' };
 
 export default async function Overview() {
   const mux = await api();
-  const [state, list, reconciliation, recent, unlisted] = await Promise.all([
+  const [state, list, reconciliation, recent, unlisted, ignored] = await Promise.all([
     status(),
     assets(),
     mux.reconciliation.latest(),
     mux.withdrawals.list({ limit: 8 }),
     mux.assets.unlisted(),
+    mux.assets.ignored({ limit: 20 }),
   ]);
   // Codes are not unique on Stellar.
   const resultOf = (contract: string) =>
@@ -198,6 +200,34 @@ export default async function Overview() {
               },
               { head: 'Events', align: 'right', cell: (t) => t.events.toLocaleString('en-US') },
               { head: 'Last seen', cell: (t) => ago(t.seen_at) },
+            ]}
+          />
+          <h3 className="mt-6 mb-2 text-sm font-semibold text-soft">The latest of them</h3>
+          <Table
+            rows={ignored}
+            rowKey={(e) => e.event_id}
+            empty="None yet."
+            columns={[
+              { head: 'When', cell: (e) => ago(e.closed_at) },
+              {
+                head: 'Claims to be',
+                cell: (e) => (e.claimed_asset ? shorten(e.claimed_asset, 12, 4) : '–'),
+              },
+              {
+                head: 'Amount, in units',
+                align: 'right',
+                cell: (e) => <span className="tabular-nums">{e.amount ?? '–'}</span>,
+              },
+              { head: 'From', cell: (e) => (e.from ? <Mono text={e.from} /> : '–') },
+              {
+                head: 'To ID',
+                align: 'right',
+                cell: (e) => <span className="tabular-nums">{e.muxed_id ?? '–'}</span>,
+              },
+              {
+                head: 'Transaction',
+                cell: (e) => <TxLink hash={e.tx_hash} passphrase={state.network_passphrase} />,
+              },
             ]}
           />
         </Section>

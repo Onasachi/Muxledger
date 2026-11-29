@@ -6,6 +6,7 @@ import type {
   Customer,
   Delivery,
   Entry,
+  IgnoredEvent,
   Reconciliation,
   SuspenseItem,
   Tenant,
@@ -128,6 +129,18 @@ export const unlisted = (u: UnlistedToken) => ({
   last_tx_hash: u.lastTxHash,
   last_ledger: u.lastLedger,
   seen_at: u.seenAt.toISOString(),
+});
+
+export const ignored = (e: IgnoredEvent) => ({
+  event_id: e.eventId,
+  token: e.token,
+  claimed_asset: e.asset,
+  amount: text(e.amount),
+  from: e.from,
+  muxed_id: text(e.muxedId),
+  tx_hash: e.txHash,
+  ledger: e.ledger,
+  closed_at: e.closedAt.toISOString(),
 });
 
 export const delivery = (d: Delivery) => ({

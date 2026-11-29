@@ -191,18 +191,40 @@ export async function pauseWithdrawals(
   return true;
 }
 
+/** Allows payouts again. Not while the books are known to be wrong, unless somebody insists. */
 export async function resumeWithdrawals(
   tx: Queryable,
   tenantId: string,
   actor: Actor,
+  options: { despiteMismatch?: boolean } = {},
 ): Promise<boolean> {
+  const { rows: wrong } = await tx.query<{ code: string }>(
+    `SELECT a.code FROM assets a CROSS JOIN LATERAL (
+       SELECT status FROM reconciliations r
+        WHERE r.tenant_id = a.tenant_id AND r.asset_id = a.id ORDER BY r.id DESC LIMIT 1
+     ) last
+      WHERE a.tenant_id = $1 AND last.status = 'mismatch' ORDER BY a.code`,
+    [tenantId],
+  );
+  const assets = wrong.map((r) => r.code);
+  if (assets.length > 0 && !options.despiteMismatch) {
+    throw new LedgerError(
+      'books_mismatch',
+      `the books of ${assets.join(', ')} do not match the chain`,
+      { assets },
+    );
+  }
   const { rowCount } = await tx.query(
     `UPDATE tenants SET withdrawals_paused_at = NULL, withdrawals_paused_reason = NULL
      WHERE id = $1 AND withdrawals_paused_at IS NOT NULL`,
     [tenantId],
   );
   if (!rowCount) return false;
-  await audit(tx, tenantId, { actor, action: 'withdrawals.resumed' });
+  await audit(tx, tenantId, {
+    actor,
+    action: 'withdrawals.resumed',
+    ...(assets.length > 0 && { detail: { despite_mismatch_of: assets } }),
+  });
   return true;
 }
 
@@ -217,6 +239,7 @@ export async function raiseAlert(
     type: 'reconciliation.mismatch' | 'outflow.unexpected';
     data: Record<string, unknown>;
     reason: string;
+    subject?: string;
   },
 ): Promise<void> {
   const tenant = await getTenant(tx, tenantId);
@@ -225,5 +248,6 @@ export async function raiseAlert(
     await pauseWithdrawals(tx, tenantId, alert.reason, 'system');
     paused = true;
   }
-  await enqueue(tx, tenantId, alert.type, { ...alert.data, withdrawals_paused: paused });
+  const data = { ...alert.data, withdrawals_paused: paused };
+  await enqueue(tx, tenantId, alert.type, data, alert.subject);
 }

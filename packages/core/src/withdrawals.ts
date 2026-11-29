@@ -638,10 +638,16 @@ export async function failWithdrawal(
     [id, failure.code, failure.message.slice(0, 500)],
   );
   const withdrawal = await getWithdrawal(tx, rows[0].tenant_id, id);
-  await enqueue(tx, withdrawal.tenantId, 'withdrawal.failed', {
-    ...webhookData(withdrawal),
-    error: { code: failure.code, message: failure.message.slice(0, 500) },
-  });
+  await enqueue(
+    tx,
+    withdrawal.tenantId,
+    'withdrawal.failed',
+    {
+      ...webhookData(withdrawal),
+      error: { code: failure.code, message: failure.message.slice(0, 500) },
+    },
+    withdrawal.id,
+  );
   return true;
 }
 
@@ -760,11 +766,13 @@ export async function settleWithdrawal(
       ],
     });
   }
-  await enqueue(tx, w.tenantId, 'withdrawal.confirmed', {
-    ...webhookData(w),
-    tx_hash: params.txHash,
-    ledger: params.ledgerSeq,
-  });
+  await enqueue(
+    tx,
+    w.tenantId,
+    'withdrawal.confirmed',
+    { ...webhookData(w), tx_hash: params.txHash, ledger: params.ledgerSeq },
+    w.id,
+  );
   await tx.query(`SELECT pg_notify('muxledger_settled', $1)`, [`${w.tenantId}/${w.assetId}`]);
 }
 

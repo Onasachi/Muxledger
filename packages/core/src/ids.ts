@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 /** UUIDv7: time-ordered, so primary keys stay index-friendly. */
 export function uuid(now = Date.now()): string {
@@ -16,9 +16,18 @@ const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 export function eventId(now = Date.now()): string {
   let time = '';
   for (let t = now, i = 0; i < 10; i++, t = Math.floor(t / 32)) time = CROCKFORD[t % 32] + time;
-  const random = Array.from(randomBytes(16), (b) => CROCKFORD[b & 31]).join('');
-  return `evt_${time}${random}`;
+  return `evt_${time}${crockford(randomBytes(16))}`;
 }
+
+/**
+ * Webhook event ID of something that has an identity of its own. A database that was
+ * restored reports it again, and receivers have to recognise it.
+ */
+export function derivedEventId(...identity: string[]): string {
+  return `evt_${crockford(createHash('sha256').update(identity.join('\0')).digest().subarray(0, 26))}`;
+}
+
+const crockford = (bytes: Uint8Array) => Array.from(bytes, (b) => CROCKFORD[b & 31]).join('');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

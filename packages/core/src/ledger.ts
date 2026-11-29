@@ -11,7 +11,8 @@ export type EntryReason =
   | 'assignment'
   | 'outflow'
   | 'opening'
-  | 'adjust';
+  | 'adjust'
+  | 'void';
 
 export interface AccountRef {
   tenantId: string;
@@ -98,7 +99,7 @@ export async function post(tx: Tx, posting: Posting): Promise<string> {
 /** Locks an account and returns what can be spent from it. */
 export async function lockAvailable(tx: Tx, account: string): Promise<bigint> {
   const { rows } = await tx.query<{ available: string }>(
-    'SELECT balance - held AS available FROM ledger_accounts WHERE id = $1 FOR UPDATE',
+    'SELECT balance - held AS available FROM ledger_accounts WHERE id = $1 FOR NO KEY UPDATE',
     [account],
   );
   return BigInt(rows[0]!.available);

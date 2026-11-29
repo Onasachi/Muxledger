@@ -155,6 +155,7 @@ and both sides are compared as of the same ledger. There is no in-flight term at
 | `UNIQUE (tx_hash, event_index)`                   | `(tenant_id, tx_hash, op_index, event_index, direction)`                                       | A payment from one tenant to another is one event for both. The plan's constraint would drop the second tenant's deposit. |
 | `UNIQUE (tenant_id, asset_id, kind, customer_id)` | `NULLS NOT DISTINCT` added                                                                     | `customer_id` is null for system accounts, and nulls are distinct by default, so two `suspense` accounts could exist.     |
 | `balance` is a cache                              | Still, but only triggers can change it                                                         | A cache that the application updates drifts sooner or later.                                                              |
+| not in the plan                                   | a hash per entry, and a head per account                                                       | Append-only by trigger does not stop whoever can switch triggers off.                                                     |
 | Append-only by convention                         | By trigger                                                                                     | `UPDATE`, `DELETE` and `TRUNCATE` on entries fail.                                                                        |
 | `ledger_entries`                                  | plus `ledger_seq`, `balance_after`                                                             | Needed to evaluate the books at a ledger.                                                                                 |
 | `withdrawals.tx_hash`                             | plus `withdrawal_attempts`                                                                     | See above.                                                                                                                |
@@ -163,8 +164,8 @@ and both sides are compared as of the same ledger. There is no in-flight term at
 Also: adding an asset books what the pool already holds as an opening balance (to suspense)
 and rewinds ingestion to that ledger, because nobody was watching that token before. Deposits
 of a disabled asset go to suspense rather than being ignored, because the money is in the
-pool either way. Tokens that are not listed are counted per token rather than stored per
-event, because anyone can mint a worthless token and send it ten million times.
+pool either way. Events of tokens that are not listed are counted per token, and the latest 20 of each
+are stored, because anyone can mint a worthless token and send it ten million times.
 
 ### Contracts
 

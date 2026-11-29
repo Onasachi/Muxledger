@@ -32,6 +32,7 @@ export const ERROR_STATUS = {
   already_paid: 409,
   insufficient_funds: 409,
   withdrawals_paused: 409,
+  books_mismatch: 409,
   use_internal_transfer: 409,
   muxed_ids_exhausted: 409,
   idempotency_key_reused: 422,

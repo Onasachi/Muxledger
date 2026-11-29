@@ -1,4 +1,5 @@
-import type { Queryable } from './db.js';
+import { encodeMuxedContract } from '@muxledger/stellar';
+import type { Database, Queryable } from './db.js';
 
 export interface InvariantViolation {
   invariant: string;
@@ -46,13 +47,30 @@ export async function checkInvariants(
       GROUP BY a.id HAVING a.balance <> COALESCE(sum(e.amount), 0)`,
   );
   await check(
-    'running balance of the last entry equals the cached balance',
-    `SELECT a.tenant_id, a.id AS subject,
-            'cached ' || a.balance || ', last entry ' || e.balance_after AS detail
+    'every entry has the balance that follows from those before it',
+    `SELECT tenant_id, id AS subject, 'balance ' || balance_after || ', sum ' || running AS detail
+       FROM (SELECT tenant_id, id, balance_after,
+                    sum(amount) OVER (PARTITION BY account_id ORDER BY id) AS running
+               FROM ledger_entries) q
+      WHERE balance_after <> running`,
+  );
+  await check(
+    'every entry is the one that was written',
+    `SELECT tenant_id, id AS subject, reason AS detail
+       FROM (SELECT e.tenant_id, e.id, e.reason, e.hash,
+                    ledger_entry_hash(
+                      lag(e.hash, 1, '\\x'::bytea) OVER (PARTITION BY e.account_id ORDER BY e.id),
+                      e) AS expected
+               FROM ledger_entries e) q
+      WHERE hash <> expected`,
+  );
+  await check(
+    'the head of an account is its last entry',
+    `SELECT a.tenant_id, a.id AS subject, a.kind AS detail
        FROM ledger_accounts a
-       JOIN LATERAL (SELECT balance_after FROM ledger_entries x
-                      WHERE x.account_id = a.id ORDER BY x.id DESC LIMIT 1) e ON true
-      WHERE a.balance <> e.balance_after`,
+       LEFT JOIN LATERAL (SELECT hash FROM ledger_entries x
+                           WHERE x.account_id = a.id ORDER BY x.id DESC LIMIT 1) e ON true
+      WHERE a.head <> COALESCE(e.hash, '\\x'::bytea)`,
   );
   await check(
     'held equals the open withdrawals',
@@ -84,36 +102,208 @@ export async function checkInvariants(
        ) b ON true
       WHERE (c.status IN ('credited','suspense') AND COALESCE(b.amount, 0) <> c.amount)
          OR (c.status = 'unexpected' AND COALESCE(b.amount, 0) <> -c.amount)
-         OR (c.status IN ('ignored','settled') AND b.amount IS NOT NULL)`,
+         OR (c.status IN ('ignored','settled') AND b.amount IS NOT NULL)
+         -- What was undone adds up to nothing. (A payout was booked as such, not as an event.)
+         OR (c.status = 'void'
+             AND COALESCE(b.amount, 0) <> CASE WHEN c.withdrawal_id IS NULL THEN 0 ELSE c.amount END)`,
   );
   await check(
-    'every confirmed withdrawal was debited exactly once',
-    `SELECT w.tenant_id, w.id AS subject, 'booked ' || COALESCE(b.amount, 0) AS detail
-       FROM withdrawals w
+    'world moved only for what came from the chain',
+    `SELECT e.tenant_id, e.id AS subject, e.reason || ' ' || e.amount AS detail
+       FROM ledger_entries e
+       JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'world'
+       LEFT JOIN chain_events c ON e.ref_type = 'chain_event' AND c.id::text = e.ref_id
+                               AND c.tenant_id = e.tenant_id AND c.asset_id = a.asset_id
+       LEFT JOIN withdrawals w ON e.ref_type = 'withdrawal' AND w.id::text = e.ref_id
+                              AND w.tenant_id = e.tenant_id AND w.asset_id = a.asset_id
+       LEFT JOIN assets s ON e.ref_type = 'asset' AND s.id::text = e.ref_id AND s.id = a.asset_id
+      WHERE NOT COALESCE(CASE e.reason
+              WHEN 'deposit' THEN c.direction = 'in' AND e.amount = -c.amount
+                                  AND e.ledger_seq = c.ledger_seq AND c.status <> 'ignored'
+              WHEN 'outflow' THEN c.direction = 'out' AND e.amount = c.amount
+                                  AND e.ledger_seq = c.ledger_seq AND c.status <> 'settled'
+              WHEN 'withdrawal' THEN w.status = 'confirmed' AND e.amount = w.amount
+                                     AND e.ledger_seq = w.settled_ledger
+              WHEN 'opening' THEN e.ledger_seq = s.opening_ledger
+              WHEN 'void' THEN c.status = 'void' AND e.ledger_seq = c.ledger_seq
+                               AND e.amount = CASE c.direction WHEN 'in' THEN c.amount
+                                                               ELSE -c.amount END
+            END, false)`,
+  );
+  await check(
+    'every deposit was credited to whom it was for',
+    `SELECT c.tenant_id, c.id AS subject,
+            c.amount || ' to ' || c.customer_id || ', credited ' || COALESCE(b.amount, 0) AS detail
+       FROM chain_events c
+       JOIN customers u ON u.id = c.customer_id
        LEFT JOIN LATERAL (
          SELECT sum(e.amount) AS amount
            FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
-          WHERE a.kind = 'world' AND e.ref_type = 'withdrawal' AND e.ref_id = w.id::text
+          WHERE e.ref_type = 'chain_event' AND e.ref_id = c.id::text
+            AND e.reason IN ('deposit','assignment')
+            AND a.customer_id = c.customer_id AND a.asset_id = c.asset_id
        ) b ON true
-      WHERE (w.status = 'confirmed' AND COALESCE(b.amount, 0) <> w.amount)
-         OR (w.status <> 'confirmed' AND b.amount IS NOT NULL)`,
+      WHERE c.direction = 'in' AND c.status = 'credited'
+        AND (COALESCE(b.amount, 0) <> c.amount
+             OR (c.resolved_at IS NULL AND u.muxed_id IS DISTINCT FROM c.to_muxed_id))`,
+  );
+  await check(
+    'every confirmed withdrawal was debited exactly once, with its fee',
+    `SELECT w.tenant_id, w.id AS subject,
+            'debited ' || COALESCE(b.paid, 0) || ', fee ' || COALESCE(b.fee, 0) AS detail
+       FROM withdrawals w
+       LEFT JOIN LATERAL (
+         SELECT sum(-e.amount) FILTER (WHERE e.reason = 'withdrawal' AND e.account_id = w.account_id)
+                  AS paid,
+                sum(e.amount) FILTER (WHERE e.reason = 'withdrawal' AND a.kind = 'world') AS left_pool,
+                sum(-e.amount) FILTER (WHERE e.reason = 'fee' AND e.account_id = w.account_id) AS fee,
+                sum(e.amount) FILTER (WHERE e.reason = 'fee' AND a.kind = 'fees') AS kept,
+                count(*) AS n
+           FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
+          WHERE e.ref_type = 'withdrawal' AND e.ref_id = w.id::text
+       ) b ON true
+      WHERE (w.status = 'confirmed'
+             AND (COALESCE(b.paid, 0), COALESCE(b.left_pool, 0), COALESCE(b.fee, 0),
+                  COALESCE(b.kept, 0)) <> (w.amount, w.amount, w.fee, w.fee))
+         OR (w.status <> 'confirmed' AND b.n > 0)`,
   );
   await check(
     'every confirmed withdrawal has exactly one settling event and one landed attempt',
     `SELECT w.tenant_id, w.id AS subject, 'events ' || ev.n || ', landed ' || att.n AS detail
        FROM withdrawals w,
             LATERAL (SELECT count(*) AS n FROM chain_events c
-                      WHERE c.withdrawal_id = w.id AND c.status = 'settled') ev,
+                      WHERE c.withdrawal_id = w.id AND c.status IN ('settled','void')) ev,
             LATERAL (SELECT count(*) AS n FROM withdrawal_attempts t
                       WHERE t.withdrawal_id = w.id AND t.state = 'landed') att
       WHERE (w.status = 'confirmed') <> (ev.n = 1 AND att.n = 1)
          OR ev.n > 1 OR att.n > 1`,
   );
   await check(
-    'a failed withdrawal has no live authorization',
-    `SELECT w.tenant_id, w.id AS subject, 'attempt ' || t.id AS detail
-       FROM withdrawals w JOIN withdrawal_attempts t ON t.withdrawal_id = w.id
-      WHERE w.status IN ('failed','pending') AND t.state = 'live'`,
+    'every settling event is the payout it settled',
+    `SELECT c.tenant_id, c.id AS subject, 'withdrawal ' || w.id AS detail
+       FROM chain_events c JOIN withdrawals w ON w.id = c.withdrawal_id
+      WHERE w.tenant_id <> c.tenant_id OR w.asset_id <> c.asset_id OR w.amount <> c.amount
+         OR (c.event_type <> 'burn' AND c.to_addr IS DISTINCT FROM w.destination_base)
+         OR NOT (w.nonce = ANY(COALESCE(c.spent_nonces, ARRAY[w.nonce])))`,
   );
+  await check(
+    'a withdrawal is submitted exactly while an authorization is live',
+    `SELECT w.tenant_id, w.id AS subject, w.status AS detail
+       FROM withdrawals w
+      WHERE (w.status = 'submitted') <> EXISTS (
+              SELECT 1 FROM withdrawal_attempts t
+               WHERE t.withdrawal_id = w.id AND t.state = 'live')`,
+  );
+  await check(
+    'every transfer moved what it says between those it names',
+    `SELECT t.tenant_id, t.id AS subject, 'entries ' || b.n AS detail
+       FROM transfers t, LATERAL (
+         SELECT count(*) AS n,
+                count(*) FILTER (WHERE e.amount = -t.amount AND a.asset_id = t.asset_id
+                  AND CASE WHEN t.from_customer_id IS NULL THEN a.kind = 'fees'
+                           ELSE a.customer_id = t.from_customer_id END) AS taken,
+                count(*) FILTER (WHERE e.amount = t.amount AND a.asset_id = t.asset_id
+                  AND a.customer_id = t.to_customer_id) AS given
+           FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
+          WHERE e.txn_id = t.id
+       ) b
+      WHERE (b.n, b.taken, b.given) <> (2, 1, 1)`,
+  );
+  await check(
+    'every entry says why, and that is so',
+    `SELECT e.tenant_id, e.id AS subject, e.reason AS detail
+       FROM ledger_entries e
+      WHERE CASE e.reason
+              WHEN 'transfer' THEN NOT EXISTS (
+                SELECT 1 FROM transfers t WHERE t.id = e.txn_id AND t.tenant_id = e.tenant_id)
+              WHEN 'adjust' THEN NOT EXISTS (
+                SELECT 1 FROM audit_log l WHERE l.tenant_id = e.tenant_id
+                   AND l.action = 'ledger.adjusted' AND l.target = e.ref_id)
+              WHEN 'assignment' THEN NOT EXISTS (
+                SELECT 1 FROM chain_events c WHERE c.id::text = e.ref_id
+                   AND c.tenant_id = e.tenant_id AND c.resolved_at IS NOT NULL
+                   AND abs(e.amount) = c.amount)
+              WHEN 'fee' THEN NOT EXISTS (
+                SELECT 1 FROM withdrawals w WHERE w.id::text = e.ref_id
+                   AND w.tenant_id = e.tenant_id AND w.status = 'confirmed'
+                   AND abs(e.amount) = w.fee)
+              WHEN 'void' THEN NOT EXISTS (
+                SELECT 1 FROM audit_log l JOIN chain_events c ON c.event_id = l.target
+                 WHERE l.tenant_id = e.tenant_id AND l.action = 'event.voided'
+                   AND c.tenant_id = e.tenant_id AND c.id::text = e.ref_id)
+              ELSE false
+            END`,
+  );
+  violations.push(...(await wrongAddresses(db, tenantId)));
   return violations;
+}
+
+/** Addresses that do not lead to the ID of the customer they belong to. */
+async function wrongAddresses(db: Queryable, tenantId?: string): Promise<InvariantViolation[]> {
+  const violations: InvariantViolation[] = [];
+  for (let last = '00000000-0000-0000-0000-000000000000'; ; ) {
+    const { rows } = await db.query<{
+      id: string;
+      account_c: string;
+      muxed_id: string;
+      address_w: string;
+    }>(
+      `SELECT c.id, t.account_c, c.muxed_id, c.address_w
+         FROM customers c JOIN tenants t ON t.id = c.tenant_id
+        WHERE c.id > $1 AND ($2::uuid IS NULL OR c.tenant_id = $2)
+        ORDER BY c.id LIMIT 5000`,
+      [last, tenantId ?? null],
+    );
+    for (const r of rows) {
+      if (encodeMuxedContract(r.account_c, BigInt(r.muxed_id)) !== r.address_w) {
+        const invariant = 'every deposit address leads to its customer';
+        violations.push({ invariant, subject: r.id, detail: r.address_w });
+      }
+    }
+    if (rows.length < 5_000) return violations;
+    last = rows.at(-1)!.id;
+  }
+}
+
+/**
+ * A digest of everything that was ever booked, up to an entry. Kept somewhere else, it shows
+ * later whether any of that has been changed: `<entry>:<hash>`.
+ */
+export async function booksDigest(
+  db: Database,
+  tenantId?: string,
+  through?: string,
+): Promise<string> {
+  const last = through ?? (await lastEntry(db));
+  const { rows } = await db.query<{ digest: string | null }>(
+    // In parts, so that no value becomes too large.
+    `SELECT encode(sha256(string_agg(part, ''::bytea ORDER BY bucket)), 'hex') AS digest
+       FROM (
+         SELECT bucket, sha256(string_agg(uuid_send(account_id) || hash, ''::bytea
+                                          ORDER BY account_id)) AS part
+           FROM (
+             SELECT DISTINCT ON (account_id) account_id, hash,
+                    get_byte(sha256(uuid_send(account_id)), 0) AS bucket
+               FROM ledger_entries
+              WHERE id <= $1 AND ($2::uuid IS NULL OR tenant_id = $2)
+              ORDER BY account_id, id DESC
+           ) heads
+          GROUP BY bucket
+       ) parts`,
+    [last, tenantId ?? null],
+  );
+  return `${last}:${rows[0]!.digest ?? ''}`;
+}
+
+/** The last entry before which none can appear any more. */
+function lastEntry(db: Database): Promise<string> {
+  return db.tx(async (tx) => {
+    // Waits for whoever is writing, and lets nobody start: but not for long.
+    await tx.query(`SET LOCAL lock_timeout = '5s'`);
+    await tx.query('LOCK TABLE ledger_entries IN SHARE MODE');
+    const { rows } = await tx.query<{ last: string }>(
+      'SELECT COALESCE(max(id), 0) AS last FROM ledger_entries',
+    );
+    return rows[0]!.last;
+  });
 }

@@ -30,21 +30,25 @@ Set up a business
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
   asset add <tenant> <native|CODE:ISSUER>
   asset list|enable|disable ...
+  asset correct-opening <tenant> <asset> --reason R
   key create <tenant> --name N --scopes read,write,withdraw [--expires-days D]
   key list <tenant> | key revoke <tenant> <key-id>
   webhook set <tenant> --url URL | webhook rotate <tenant>
 
 Operate
-  verify                              re-derive every balance from its entries
+  verify [--against DIGEST]...        re-derive every balance; check that nothing was rewritten
   reconcile <tenant>                  compare books and chain now
   rewind <tenant> --to-ledger N --reason R
                                       read ledgers again, to book events an RPC left out
   adjust <tenant> --asset A --from F --to T --amount N --reason R
                                       correct the books (customer ID, fees or suspense)
   outflows <tenant> [--limit N]       money that left without being a payout of ours
+  event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
+                                      undo an event that the chain does not have
   customer restore <tenant> --ref R --address W..
                                       bring back a customer that the database has lost
-  withdrawals pause <tenant> --reason R | withdrawals resume <tenant>
+  withdrawals pause <tenant> --reason R
+  withdrawals resume <tenant> [--despite-mismatch yes]
   withdrawal fail <tenant> <id> --reason R
   withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
                                       an expired signature was never used (when the chain has forgotten)
@@ -68,6 +72,7 @@ const COMMANDS: Record<string, Command> = {
   rewind: ops.rewind,
   adjust: ops.adjustBooks,
   outflows: ops.outflows,
+  'event void': ops.eventVoid,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,
   'withdrawal fail': ops.withdrawalFail,
@@ -79,6 +84,7 @@ const COMMANDS: Record<string, Command> = {
   'tenant update': tenants.tenantUpdate,
   'customer restore': tenants.customerRestore,
   'asset add': tenants.assetAdd,
+  'asset correct-opening': tenants.assetCorrectOpening,
   'asset list': tenants.assetList,
   'asset enable': tenants.assetEnable,
   'asset disable': tenants.assetDisable,

@@ -44,6 +44,47 @@ export async function bookEvent(
   return bookings;
 }
 
+/**
+ * Takes the locks that booking these events will need, in the order in which everybody
+ * takes them: withdrawals, then ledger accounts, each in order of their IDs. Transfers and
+ * payouts touch the same accounts, and whoever took them in the order of events would
+ * sooner or later wait for somebody who waits for them.
+ */
+export async function lockForBooking(
+  tx: Tx,
+  tenant: Tenant,
+  assets: ReadonlyMap<string, Asset>,
+  events: PoolEvent[],
+): Promise<void> {
+  const nonces = events.flatMap((e) => (e.from === tenant.account ? (e.spentNonces ?? []) : []));
+  const { rows: withdrawals } = await tx.query<{ account_id: string; asset_id: string }>(
+    `SELECT account_id, asset_id FROM withdrawals
+      WHERE tenant_id = $1 AND nonce = ANY($2::bigint[]) AND status IN ('pending','submitted')
+      ORDER BY id FOR NO KEY UPDATE`,
+    [tenant.id, nonces.map(String)],
+  );
+  const accounts = new Set(withdrawals.map((w) => w.account_id));
+  const scopeOf = (assetId: string) => ({ tenantId: tenant.id, assetId });
+  for (const assetId of new Set(events.map((e) => assets.get(e.token)!.id))) {
+    for (const kind of ['world', 'suspense', 'fees'] as const) {
+      accounts.add(await accountId(tx, { ...scopeOf(assetId), kind }));
+    }
+  }
+  const owners = new Map<string, Customer | null>();
+  for (const { to, token, toMuxedId } of events) {
+    if (to !== tenant.account || toMuxedId === null) continue;
+    const key = toMuxedId.toString();
+    if (!owners.has(key)) owners.set(key, await findByMuxedId(tx, tenant.id, toMuxedId));
+    const customerId = owners.get(key)?.id;
+    if (!customerId) continue;
+    const scope = scopeOf(assets.get(token)!.id);
+    accounts.add(await accountId(tx, { ...scope, kind: 'customer', customerId }));
+  }
+  await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE', [
+    [...accounts],
+  ]);
+}
+
 // ---------------------------------------------------------------- in
 
 type Attribution =
@@ -111,17 +152,21 @@ async function bookInflow(
 
   const data = depositData(asset, event);
   if (customer) {
-    await enqueue(tx, tenant.id, 'deposit.credited', {
-      customer_id: customer.id,
-      external_ref: customer.externalRef,
-      ...data,
-    });
+    await enqueue(
+      tx,
+      tenant.id,
+      'deposit.credited',
+      { customer_id: customer.id, external_ref: customer.externalRef, ...data },
+      event.id,
+    );
   } else {
-    await enqueue(tx, tenant.id, 'deposit.suspense', {
-      suspense_id: rowId,
-      reason: detail,
-      ...data,
-    });
+    await enqueue(
+      tx,
+      tenant.id,
+      'deposit.suspense',
+      { suspense_id: event.id, reason: detail, ...data },
+      event.id,
+    );
   }
   return status;
 }
@@ -207,6 +252,7 @@ async function bookOutflow(
       ledger: event.ledger,
       event_id: event.id,
     },
+    subject: event.id,
   });
   return 'unexpected';
 }
@@ -278,8 +324,14 @@ async function record(
        (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
         token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail,
         customer_id, withdrawal_id, spent_nonces)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-     ON CONFLICT (tenant_id, tx_hash, op_index, event_index, direction) DO NOTHING
+     SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
+      -- What was found never to have happened does not happen when it is told again.
+      WHERE NOT EXISTS (
+        SELECT 1 FROM chain_events v
+         WHERE v.tenant_id = $1 AND v.event_id = $2 AND v.direction = $3 AND v.status = 'void'
+           AND v.tx_hash = $6 AND v.token_c = $9 AND v.amount = $13
+           AND v.to_muxed_id IS NOT DISTINCT FROM $14)
+     ON CONFLICT DO NOTHING
      RETURNING id`,
     [
       tenant.id,
@@ -304,7 +356,38 @@ async function record(
       direction === 'out' ? (event.spentNonces ?? []).map(String) : null,
     ],
   );
+  if (!rows[0]) await assertSame(tx, tenant, event, direction);
   return rows[0]?.id ?? null;
+}
+
+/** An event that is read again is the one that was booked, or somebody is wrong about it. */
+async function assertSame(
+  tx: Tx,
+  tenant: Tenant,
+  event: PoolEvent,
+  direction: 'in' | 'out',
+): Promise<void> {
+  const { rowCount } = await tx.query(
+    `SELECT 1 FROM chain_events
+      WHERE tenant_id = $1 AND event_id = $2 AND direction = $3 AND tx_hash = $4
+        AND op_index = $5 AND event_index = $6 AND token_c = $7 AND amount = $8
+        AND from_addr IS NOT DISTINCT FROM $9 AND to_addr IS NOT DISTINCT FROM $10
+        AND to_muxed_id IS NOT DISTINCT FROM $11`,
+    [
+      tenant.id,
+      event.id,
+      direction,
+      event.txHash,
+      event.opIndex,
+      event.eventIndex,
+      event.token,
+      event.amount.toString(),
+      event.from,
+      event.to,
+      event.toMuxedId?.toString() ?? null,
+    ],
+  );
+  if (!rowCount) throw new Error(`event ${event.id} is not what it was when it was booked`);
 }
 
 // ---------------------------------------------------------------- cursor
@@ -492,6 +575,55 @@ export async function listUnexpectedOutflows(
 
 // ---------------------------------------------------------------- unlisted tokens
 
+/** Ignored events kept per token, and altogether. */
+const KEEP_PER_TOKEN = 20;
+const KEEP = 1_000;
+
+/**
+ * Records incoming events of tokens that are not allow-listed: counts per token, and the
+ * latest ones as they are, for whoever has to find out what a customer sent.
+ */
+export async function recordIgnored(tx: Tx, tenantId: string, events: PoolEvent[]): Promise<void> {
+  for (const event of events) await countUnlisted(tx, tenantId, event);
+  if (events.length === 0) return;
+  // Of a flood, only the last would survive anyway.
+  for (const event of events.slice(-KEEP_PER_TOKEN * 10)) {
+    await tx.query(
+      `INSERT INTO ignored_events
+         (tenant_id, event_id, token_c, asset, ledger_seq, tx_hash, from_addr, amount,
+          to_muxed_id, closed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING`,
+      [
+        tenantId,
+        event.id,
+        event.token,
+        claimed(event.asset),
+        event.ledger,
+        event.txHash,
+        event.from,
+        event.amount >= 0n ? event.amount.toString() : null,
+        event.toMuxedId?.toString() ?? null,
+        event.closedAt,
+      ],
+    );
+  }
+  await tx.query(
+    `DELETE FROM ignored_events e USING (
+       SELECT event_id,
+              row_number() OVER (PARTITION BY token_c ORDER BY event_id DESC) AS of_token,
+              row_number() OVER (ORDER BY event_id DESC) AS of_all
+         FROM ignored_events WHERE tenant_id = $1
+     ) r
+      WHERE e.tenant_id = $1 AND e.event_id = r.event_id AND (r.of_token > $2 OR r.of_all > $3)`,
+    [tenantId, KEEP_PER_TOKEN, KEEP],
+  );
+}
+
+/** What an event says about itself. Anybody can claim anything, also what Postgres cannot store. */
+function claimed(asset: string | null): string | null {
+  return asset?.replaceAll('\0', '').toWellFormed().slice(0, 80).toWellFormed() ?? null;
+}
+
 /** Counts an incoming event of a token that is not allow-listed. */
 export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent): Promise<void> {
   // i128 fits NUMERIC(39,0), but nothing about an unlisted token's event is trusted.
@@ -510,8 +642,7 @@ export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent):
     [
       tenantId,
       event.token,
-      // Anybody can claim anything, also what Postgres cannot store.
-      event.asset?.replaceAll('\0', '').toWellFormed().slice(0, 80).toWellFormed() ?? null,
+      claimed(event.asset),
       event.ledger,
       event.id,
       event.txHash,
@@ -520,6 +651,55 @@ export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent):
       event.toMuxedId?.toString() ?? null,
     ],
   );
+}
+
+export interface IgnoredEvent {
+  eventId: string;
+  token: string;
+  asset: string | null;
+  ledger: number;
+  txHash: string;
+  from: string | null;
+  amount: bigint | null;
+  muxedId: bigint | null;
+  closedAt: Date;
+}
+
+/** The latest ignored events, newest first. */
+export async function listIgnored(
+  db: Queryable,
+  tenantId: string,
+  params: { limit: number; txHash?: string; token?: string },
+): Promise<IgnoredEvent[]> {
+  const { rows } = await db.query<{
+    event_id: string;
+    token_c: string;
+    asset: string | null;
+    ledger_seq: string;
+    tx_hash: string;
+    from_addr: string | null;
+    amount: string | null;
+    to_muxed_id: string | null;
+    closed_at: Date;
+  }>(
+    `SELECT event_id, token_c, asset, ledger_seq, tx_hash, from_addr, amount, to_muxed_id, closed_at
+       FROM ignored_events
+      WHERE tenant_id = $1 AND ($2::text IS NULL OR tx_hash = $2)
+        AND ($3::text IS NULL OR token_c = $3)
+      ORDER BY event_id DESC LIMIT $4`,
+    [tenantId, params.txHash ?? null, params.token ?? null, params.limit],
+  );
+  return rows.map((r) => ({
+    eventId: r.event_id,
+    token: r.token_c,
+    asset: r.asset,
+    ledger: Number(r.ledger_seq),
+    txHash: r.tx_hash,
+    from: r.from_addr,
+    amount: r.amount === null ? null : BigInt(r.amount),
+    muxedId: r.to_muxed_id === null ? null : BigInt(r.to_muxed_id),
+    closedAt: r.closed_at,
+  }));
 }
 
 export interface UnlistedToken {

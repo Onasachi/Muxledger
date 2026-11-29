@@ -48,7 +48,7 @@ export async function transfer(
 
   // Lock both in a fixed order before looking at the balance, so that two opposite
   // transfers cannot deadlock and nothing can change between check and posting.
-  await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE', [
+  await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE', [
     [source, target],
   ]);
   const available = await lockAvailable(tx, source);

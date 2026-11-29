@@ -51,16 +51,16 @@ which is null on the last page.
 }
 ```
 
-| Status | Codes                                                                                                                                                                                              |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                |
-| 401    | `unauthorized`                                                                                                                                                                                     |
-| 403    | `forbidden`                                                                                                                                                                                        |
-| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                |
-| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `use_internal_transfer` `muxed_ids_exhausted` |
-| 422    | `idempotency_key_reused`                                                                                                                                                                           |
-| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                 |
-| 500    | `internal`                                                                                                                                                                                         |
+| Status | Codes                                                                                                                                                                                                               |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                                 |
+| 401    | `unauthorized`                                                                                                                                                                                                      |
+| 403    | `forbidden`                                                                                                                                                                                                         |
+| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                                 |
+| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `books_mismatch` `use_internal_transfer` `muxed_ids_exhausted` |
+| 422    | `idempotency_key_reused`                                                                                                                                                                                            |
+| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                                  |
+| 500    | `internal`                                                                                                                                                                                                          |
 
 Codes are stable. Messages are for humans and can change.
 
@@ -88,6 +88,7 @@ Codes are stable. Messages are for humans and can change.
 | POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                             |
 | GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                               |
 | GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                      |
+| GET    | `/v1/ignored-events`                    | read     | The latest payments in them; filter with `tx_hash`, `token`                                 |
 | GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                        |
 | POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                             |
 | GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                       |

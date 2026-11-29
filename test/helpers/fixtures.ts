@@ -89,7 +89,7 @@ export class Books {
     return {
       ...event,
       id:
-        event.id || formatEventId({ ledger: event.ledger, tx: 1, op: 0, event: event.eventIndex }),
+        event.id || formatEventId({ ledger: event.ledger, tx: n, op: 0, event: event.eventIndex }),
     };
   }
 
