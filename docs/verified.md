@@ -138,6 +138,13 @@ recognised by their nonces and settle. Payouts that the backup has never heard o
 and when the business repeats them with their keys it is told that they were made, and where
 (`test/integration/restore.test.ts`).
 
+**Refunding what was paid.** Not in the plan. A replica that takes over may list a payout as not signed
+although it was. Signing it again is harmless, because of the nonce. Giving up on it is not, and the reason to
+give up can be the payout itself: the recipient closed the trustline as soon as they were paid, or the limit
+was used up by it. A payout fails only if the chain says that its nonce was not spent, ingestion has got to
+that ledger, and no signature that was forgotten can be valid any more. A promotion starts a new timeline of
+Postgres, so it is noticed (Run, with a standby of Postgres 17).
+
 **Sequential deposit IDs (6.1).** Kept, with a random tail: customer 1482 gets 1482 followed by nine
 random digits. A plain sequence in a database that was restored, or on a replica that took over,
 issues the numbers it has forgotten a second time, and then the money of one customer is credited to

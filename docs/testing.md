@@ -75,9 +75,11 @@ intents that were tampered with.
 
 ## Breaking it on purpose
 
-Tests that pass prove little until they have been seen to fail. The core and its database rules were
-broken in 80 places, one at a time (a check left out, a comparison off by one, a wrong account, a
-trigger that looks away), and the tests run against each.
+Tests that pass prove little until they have been seen to fail. The core, the reconciler, the payout worker
+and the rules of the database were broken in 229 places, one at a time (a check left out, a comparison off
+by one, a wrong account, a trigger that looks away), and the tests run against each. The first time, 28 of
+these went unnoticed. There are tests for them now, but for one: that a promoted replica counts as another
+database was tried by hand, with a real one. Looking into them turned up bugs that were not among them.
 
 Earlier versions of this page claimed more than was true: the first model test paid out about three
 times in sixty random histories, so most of what it was said to prove, it had hardly tried.
