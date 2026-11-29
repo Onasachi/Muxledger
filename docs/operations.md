@@ -211,6 +211,7 @@ chain has not.
 | ------------------------------- | ------------------------------------------------------------------------------- |
 | Deposits                        | Come back by themselves                                                         |
 | Payouts that it has as open     | Are recognised by their nonce, and settle by themselves                         |
+| Payouts that failed             | Are open again, and would be made after all                                     |
 | Payouts it has never heard of   | Appear as unexpected outflows, at the expense of suspense, and trip the breaker |
 | New customers                   | Their deposits go to suspense (`unknown_id`). Nobody else gets their addresses. |
 | Transfers, assignments          | Are gone, also from the balances. They exist nowhere else.                      |
@@ -234,14 +235,18 @@ chain has not.
 
    **Until that is done these customers have money on the books that they have already received.**
    Nothing but the pause keeps them from asking for it again.
-5. The business repeats its transfers and assignments since the backup. The same idempotency keys
+5. Go through the payouts that are still pending (`GET /v1/withdrawals?status=pending`). Those that the
+   business was told had failed, it may have made in some other way since:
+   `muxledger withdrawal fail Acme <id> --reason restore`.
+6. The business repeats its transfers and assignments since the backup. The same idempotency keys
    are safe. Repeat your own adjustments.
-6. `verify`, `reconcile`, `withdrawals resume`.
+7. `verify`, `reconcile`, `withdrawals resume`.
 
-If somebody skips all this and starts everything at once, nothing is paid twice: nothing is signed
+If somebody skips all this and starts everything at once, no payout is made twice: nothing is signed
 until ingestion has caught up, by then the first unexpected outflow has tripped the breaker (unless the
-tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Step 4
-is the one that nothing replaces. Synchronous replication makes all of this unnecessary. It is worth it.
+tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Steps 4
+and 5 are the ones that nothing replaces: what was paid but is not on the books, and what had failed but
+is in the queue. Synchronous replication makes all of this unnecessary. It is worth it.
 
 ## Corrections
 
