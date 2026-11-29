@@ -83,10 +83,7 @@ async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
   const rpc = rpcFor(config);
   const source = new RpcEventSource({ rpc });
   const backfill = config.backfillRpcUrl
-    ? new LedgerMetaSource({
-        rpc: rpcFor(config, 'backfill'),
-        networkPassphrase: config.networkPassphrase,
-      })
+    ? new LedgerMetaSource({ rpc: rpcFor(config, 'backfill') })
     : undefined;
 
   const running = new Map<string, Promise<void>>();

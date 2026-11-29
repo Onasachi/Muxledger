@@ -101,6 +101,17 @@ on purpose. Outflows are matched by the _nonce_ of the authorization, which the 
 exactly once. This also survives a lost `sendTransaction` answer, and the Relayer, which
 wraps transactions in fee bumps.
 
+Which nonce was spent is read from the transaction's _effects_ (the ledger entry the host creates
+for it), never from its envelope. The host neither checks nor spends an authorization entry that
+nothing asks for, so anyone can attach one that names somebody else's nonce. An earlier version
+read the envelope and could be made to book one customer's payout as another's; a review found it,
+and `wallet-backend` had it right all along.
+
+**Paying out what was never there.** Not in the plan. A wrong or malicious RPC can invent a deposit,
+and a limit of a day's payouts is a lot to lose before the next reconciliation. No payout is signed
+until the books were found to equal the chain at or after the ledger that ingestion had reached when
+it was requested.
+
 **Recording the hash after submitting.** If the process dies in between, a payout is on its
 way that the database does not know about. The signed authorization is committed _before_
 anyone sees it, and at most one can be live per withdrawal (a unique index).

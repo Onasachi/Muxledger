@@ -111,16 +111,20 @@ The rule everything follows: **once a signature exists, only the chain decides.*
 1. `POST /v1/withdrawals` checks the available balance, places the hold and queues the
    payout, in one transaction.
 2. The worker checks whatever can be checked without giving out a signature: on-chain limits,
-   trustline, whether the destination exists. A payout that cannot work fails here, quickly
-   and with a reason. Nothing is signed while ingestion is behind, because what it has not
-   seen yet may be a reason not to pay.
+   trustline, whether the destination exists, whether it asks for a memo (SEP-29). A payout that
+   cannot work fails here, quickly and with a reason. Of several payout rules for a token, the
+   first whose limits allow the payout is used. Nothing is signed while ingestion is behind,
+   because what it has not seen yet may be a reason not to pay, nor before the books were
+   **proven against the chain** at or after the moment the payout was requested: money that a wrong
+   RPC made up is noticed before it can leave.
 3. It builds `transfer(pool, destination, amount)` with a random nonce and an expiry a few
    minutes away, has the operator key sign it, and **commits the signed authorization** before
    anything leaves the process.
 4. It submits, through the Relayer or a fee account. The answer is a hint about when to look
    again, never about whether money moved.
 5. The ingestor sees the outflow, finds the withdrawal by the nonce that its transaction
-   spent, releases the hold and debits the customer, in one transaction.
+   spent (from its effects, not from what it carried), releases the hold and debits the customer, in
+   one transaction.
 
 If no outflow is seen, the same signed authorization is submitted again, whatever the answer to the
 last try was: an answer can be wrong, lost, or from a node that is behind. That cannot pay twice,

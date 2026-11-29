@@ -8,7 +8,16 @@ import {
   sleep,
 } from '@muxledger/stellar';
 import { WithdrawalWorker } from '@muxledger/withdrawals';
-import { Address, Keypair, scValToNative, type xdr } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Address,
+  Keypair,
+  MuxedAccount,
+  Operation,
+  StrKey,
+  scValToNative,
+  type xdr,
+} from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import type { TestAsset } from '../helpers/chain.js';
@@ -39,6 +48,7 @@ beforeEach(() => {
   system.rpc.repeatPages = 0;
   system.rpc.loseTransfersFrom = null;
   system.rpc.failTransferSimulations = 0;
+  system.rpc.inventDeposits = null;
 });
 
 // After every scenario: the books agree with themselves and with the chain.
@@ -229,6 +239,83 @@ describe('payouts', () => {
     expect(await balance(c)).toMatchObject({ balance: '5000000000', held: '0' });
   });
 
+  it('to an account that requires a memo, or to nowhere, are refused', async () => {
+    const c = await funded(100n);
+    const exchange = await system.chain.holder(usd, 0n);
+    await system.chain.send(
+      exchange,
+      Operation.manageData({ name: 'config.memo_required', value: '1' }),
+    );
+    const nowhere = StrKey.encodeContract(Keypair.random().rawPublicKey());
+    for (const [destination, code] of [
+      [exchange.publicKey(), 'destination_requires_memo'],
+      [nowhere, 'destination_not_found'],
+    ] as const) {
+      const w = await withdraw(c, 10n, destination);
+      const done = await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
+      expect(done).toMatchObject({ status: 'failed', error: { code } });
+    }
+    expect(await balance(c)).toMatchObject({ balance: '100', held: '0' });
+
+    // Its M address says whose money it is.
+    const muxed = new MuxedAccount(new Account(exchange.publicKey(), '0'), '42').accountId();
+    const w = await withdraw(c, 10n, muxed);
+    const done = await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
+    expect(done.status).toBe('confirmed');
+    expect(await tokenBalance(exchange.publicKey())).toBe(10n);
+  });
+
+  it('use whichever rule allows them: small ones to anyone, large ones to the treasury', async () => {
+    const b = await system.business([usd], { maxPerTransfer: 100n, maxPerWindow: 1_000n });
+    const treasury = await system.chain.holder(usd, 0n);
+    const anyone = await system.chain.holder(usd, 0n);
+    await system.chain.addPayoutRule(b.pool, usd.contract, {
+      maxPerTransfer: 50_000n,
+      maxPerWindow: 50_000n,
+      windowSeconds: 86_400n,
+      allowedDestinations: [treasury.publicKey()],
+    });
+    const c = await funded(40_000n, b);
+    const outcome = async (amount: bigint, destination: string) => {
+      const w = await withdraw(c, amount, destination, b);
+      const done = await b.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 });
+      return done.error?.code ?? done.status;
+    };
+    expect(await outcome(100n, anyone.publicKey())).toBe('confirmed');
+    expect(await outcome(30_000n, treasury.publicKey())).toBe('confirmed');
+    // The limit that matters to this payout is named, not the one of the other rule.
+    expect(await outcome(101n, anyone.publicKey())).toBe('transfer_limit_exceeded');
+    expect(await tokenBalance(treasury.publicKey())).toBe(30_000n);
+  });
+
+  it('show the transaction while they are under way', async () => {
+    const c = await funded(100n);
+    const recipient = await system.chain.holder(usd, 0n);
+    await withSubmitter(
+      () => ({
+        name: 'says it sent something',
+        concurrency: 1,
+        async submit(_func, _auth, hooks) {
+          await hooks?.onSigned?.('ab'.repeat(32));
+          return { status: 'unknown', txHash: 'ab'.repeat(32), reason: 'nobody answers' };
+        },
+      }),
+      async (worker) => {
+        const w = await withdraw(c, 60n, recipient.publicKey());
+        expect(w.tx_hash).toBeNull();
+        const submitted = await eventually(async () => {
+          await worker.processOnce();
+          const now = await acme.mux.withdrawals.get(w.withdrawal_id);
+          return now.status === 'submitted' && now;
+        }, 'submission');
+        expect(submitted.tx_hash).toBe('ab'.repeat(32));
+        const done = await drive(worker, w.withdrawal_id);
+        expect(done).toMatchObject({ status: 'failed', tx_hash: null });
+      },
+      { authTtlLedgers: 6, maxAttempts: 1 },
+    );
+  });
+
   it('survive a lost sendTransaction answer without paying twice', async () => {
     const c = await funded(100n);
     const recipient = await system.chain.holder(usd, 0n);
@@ -308,6 +395,69 @@ async function drive(worker: WithdrawalWorker, id: string, timeoutMs = 90_000) {
 }
 
 describe('attacks and crashes', () => {
+  it('a payout cannot be passed off as somebody else’s by naming their nonce', async () => {
+    // Two customers withdraw the same amount to the same account, say at an exchange.
+    const [victim, thief] = [await funded(100n), await funded(100n)];
+    const exchange = await system.chain.holder(usd, 0n);
+    const stranger = new DirectSubmitter({
+      rpc: system.chain.rpc,
+      networkPassphrase: system.chain.networkPassphrase,
+      sources: [await system.chain.fundedAccount()],
+      pollMs: 200,
+    });
+    const seen: { func: xdr.HostFunction; auth: xdr.SorobanAuthorizationEntry }[] = [];
+    await withSubmitter(
+      () => ({
+        name: 'shows what it was given, and sends nothing',
+        concurrency: 1,
+        async submit(func, auth) {
+          if (!seen.some((s) => s.auth.toXdr('base64') === auth.toXdr('base64')))
+            seen.push({ func, auth });
+          return { status: 'unknown', txHash: null, reason: 'nobody answers' };
+        },
+      }),
+      async (worker) => {
+        const theirs = await withdraw(victim, 60n, exchange.publicKey());
+        const mine = await withdraw(thief, 60n, exchange.publicKey());
+        await eventually(async () => {
+          await worker.processOnce();
+          return seen.length === 2;
+        }, 'both signatures to be out');
+        const [first, second] = [seen[0]!, seen[1]!];
+        const { rows } = await system.db.query<{ auth_xdr: string }>(
+          'SELECT auth_xdr FROM withdrawal_attempts WHERE withdrawal_id = $1',
+          [theirs.withdrawal_id],
+        );
+        const victims = rows[0]!.auth_xdr === first.auth.toXdr('base64') ? first : second;
+        const thiefs = victims === first ? second : first;
+
+        // The thief lands their own payout, and has the victim's entry ride along. An
+        // entry that nothing asks for is not looked at, so it need not even be valid.
+        const sent = await system.chain.sendRaw(await system.chain.fundedAccount(), thiefs.func, [
+          thiefs.auth,
+          victims.auth,
+        ]);
+        expect(sent.status).toBe('SUCCESS');
+        await eventually(
+          async () => (await acme.mux.withdrawals.get(mine.withdrawal_id)).status === 'confirmed',
+          'the thief’s payout to be settled as the thief’s',
+        );
+        expect((await acme.mux.withdrawals.get(theirs.withdrawal_id)).status).toBe('submitted');
+        expect(await balance(thief)).toMatchObject({ balance: '40', held: '0' });
+        expect(await balance(victim)).toMatchObject({ balance: '100', held: '60' });
+
+        // The victim's authorization was not spent, and still works.
+        expect((await stranger.submit(victims.func, victims.auth)).status).toBe('accepted');
+        await eventually(
+          async () => (await acme.mux.withdrawals.get(theirs.withdrawal_id)).status === 'confirmed',
+          'the victim’s payout',
+        );
+        expect(await tokenBalance(exchange.publicKey())).toBe(120n);
+        expect(await balance(victim)).toMatchObject({ balance: '40', held: '0' });
+      },
+    );
+  });
+
   it('a customer who front-runs their own payout is paid once and charged once', async () => {
     const c = await funded(100n);
     const recipient = await system.chain.holder(usd, 0n);
@@ -528,6 +678,46 @@ describe('attacks and crashes', () => {
     );
   });
 
+  it('a deposit that the RPC made up cannot be paid out, not even once', async () => {
+    const b = await system.business([usd], { maxPerTransfer: 10_000n, maxPerWindow: 10_000n });
+    const honest = await funded(1_000n, b);
+    const thief = await customer(b);
+    const recipient = await system.chain.holder(usd, 0n);
+    // Paid out of real money, all is well.
+    const fine = await withdraw(honest, 10n, recipient.publicKey(), b);
+    expect((await b.mux.withdrawals.waitFor(fine.withdrawal_id, { pollMs: 200 })).status).toBe(
+      'confirmed',
+    );
+
+    // The thief sends 100, and whoever runs the RPC says it was 200.
+    system.rpc.inventDeposits = { to: b.pool.address, count: 1 };
+    await deposit(thief.address_w, 100n);
+    await balanceIs(thief, 200n, b);
+    system.rpc.inventDeposits = null;
+    const { withdrawal_id: id } = await withdraw(thief, 200n, recipient.publicKey(), b);
+
+    const alert = await webhook('reconciliation.mismatch', () => true, b);
+    expect(alert.data).toMatchObject({ difference: '-100', withdrawals_paused: true });
+    for (let i = 0; i < 10; i++) {
+      await system.db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [id]);
+      await sleep(200);
+    }
+    expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
+    expect(await tokenBalance(recipient.publicKey())).toBe(10n);
+    // Resuming does not help either: the books still do not match.
+    await b.mux.withdrawals.resume();
+    for (let i = 0; i < 10; i++) {
+      await system.db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [id]);
+      await sleep(300);
+    }
+    expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
+    expect(await tokenBalance(recipient.publicKey())).toBe(10n);
+    expect(
+      (await system.db.query('SELECT 1 FROM withdrawal_attempts WHERE withdrawal_id = $1', [id]))
+        .rowCount,
+    ).toBe(0);
+  });
+
   it('a pause stops even what is signed, if it was not sent yet', async () => {
     const c = await funded(100n);
     const recipient = await system.chain.holder(usd, 0n);
@@ -543,7 +733,10 @@ describe('attacks and crashes', () => {
       }),
       async (worker) => {
         const w = await withdraw(c, 60n, recipient.publicKey());
-        await worker.processOnce();
+        await eventually(async () => {
+          await worker.processOnce();
+          return submissions === 1;
+        }, 'the first try');
         await acme.mux.withdrawals.pause({ reason: 'drill' });
         for (let i = 0; i < 5; i++) {
           await system.db.query('UPDATE withdrawals SET next_attempt_at = now()');

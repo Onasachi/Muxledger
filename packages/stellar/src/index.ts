@@ -1,6 +1,7 @@
 export * from './address.js';
 export * from './asset.js';
 export * from './deploy.js';
+export * from './destination.js';
 export * from './errors.js';
 export * from './event-id.js';
 export * from './event-source.js';

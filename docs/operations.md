@@ -86,6 +86,7 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                  |
 | `pending`   | nothing                                          | Paused, or the service does not run                                                                  |
 | `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                    |
+| `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                         |
 | `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                |
 | `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch? |
 

@@ -9,6 +9,7 @@ import {
   failWithdrawal,
   getCursor,
   getTenant,
+  isBacked,
   lastAttempt,
   leaseWithdrawals,
   liveAttempt,
@@ -22,11 +23,11 @@ import {
 import {
   Alarm,
   type ContextRule,
+  checkDestination,
   checkPayout,
   type Ed25519Signer,
   hostFunction,
   type PayoutRefusal,
-  parseAddress,
   type RpcClient,
   randomNonce,
   readContextRules,
@@ -199,14 +200,19 @@ export class WithdrawalWorker {
       return releaseWithdrawal(db, withdrawal.id, 5);
     }
 
+    if (!(await isBacked(db, withdrawal))) {
+      await requestReconciliation(db, tenant.id, withdrawal.assetId);
+      return releaseWithdrawal(db, withdrawal.id, 1);
+    }
+
     const signer = await this.#o.signerFor(tenant);
-    const rule = await this.#payoutRule(
+    const rules = await this.#payoutRules(
       tenant,
       withdrawal.token,
       await signer.publicKey(),
       latestLedger,
     );
-    if (!rule) {
+    if (rules.length === 0) {
       // A configuration problem, not the customer's: wait for an admin.
       logger.error(
         { tenant: tenant.id, token: withdrawal.token },
@@ -215,7 +221,10 @@ export class WithdrawalWorker {
       return releaseWithdrawal(db, withdrawal.id, 60);
     }
 
-    const refusal = await this.#preflight(tenant, rule, withdrawal);
+    const permission = await this.#permission(tenant, rules, withdrawal);
+    if ('code' in permission) return this.#fail(withdrawal, permission.code, permission.message);
+    const { rule } = permission;
+    const refusal = await this.#preflight(tenant, withdrawal);
     if (refusal === 'defer') return releaseWithdrawal(db, withdrawal.id, 60);
     if (refusal) return this.#fail(withdrawal, refusal.code, refusal.message);
 
@@ -251,12 +260,32 @@ export class WithdrawalWorker {
     await this.#submit(withdrawal, attempt, signal);
   }
 
-  /** Everything that can be checked without giving out a signature. */
-  async #preflight(
+  /**
+   * The first rule whose limits allow this payout. An account can have several for one
+   * token: small payouts to anyone, say, and large ones to the treasury only.
+   */
+  async #permission(
+    tenant: Tenant,
+    rules: PayoutRule[],
+    withdrawal: Withdrawal,
+  ): Promise<{ rule: PayoutRule } | { code: string; message: string }> {
+    const refusals: PayoutRefusal[] = [];
+    for (const rule of rules) {
+      const refused = await this.#refusedBy(tenant, rule, withdrawal);
+      if (!refused) return { rule };
+      refusals.push(refused);
+    }
+    // A rule that is meant for other destinations has the least to say about this payout.
+    return describeRefusal(
+      refusals.find((r) => r.code !== 'destination_not_allowed') ?? refusals[0]!,
+    );
+  }
+
+  async #refusedBy(
     tenant: Tenant,
     rule: PayoutRule,
     withdrawal: Withdrawal,
-  ): Promise<{ code: string; message: string } | 'defer' | null> {
+  ): Promise<PayoutRefusal | null> {
     const { rpc, networkPassphrase } = this.#o;
     for (const policy of rule.policies) {
       const status = await readPayoutStatus(rpc, networkPassphrase, {
@@ -272,9 +301,30 @@ export class WithdrawalWorker {
         status &&
         checkPayout(status, {
           amount: withdrawal.amount,
-          destinationBase: parseAddress(withdrawal.destination).base,
+          destinationBase: withdrawal.destinationBase,
         });
-      if (refused) return describeRefusal(refused);
+      if (refused) return refused;
+    }
+    return null;
+  }
+
+  /** Everything else that can be checked without giving out a signature. */
+  async #preflight(
+    tenant: Tenant,
+    withdrawal: Withdrawal,
+  ): Promise<{ code: string; message: string } | 'defer' | null> {
+    const { rpc, networkPassphrase } = this.#o;
+    switch (await checkDestination(rpc, withdrawal.destination, networkPassphrase)) {
+      case 'contract_not_found':
+        return {
+          code: 'destination_not_found',
+          message: 'no contract lives at the destination on this network',
+        };
+      case 'memo_required':
+        return {
+          code: 'destination_requires_memo',
+          message: 'the destination account requires a memo (SEP-29); use its M... address',
+        };
     }
 
     try {
@@ -377,9 +427,7 @@ export class WithdrawalWorker {
         { withdrawal: withdrawal.id, attempt: attempt.id },
         'signature expired without being seen; waiting for the books to match the chain',
       );
-      await requestReconciliation(db, withdrawal.tenantId, {
-        unlessSince: { assetId: withdrawal.assetId, seconds: 15 },
-      });
+      await requestReconciliation(db, withdrawal.tenantId, withdrawal.assetId);
       return releaseWithdrawal(db, withdrawal.id, 5);
     }
     if (fate === 'dead') {
@@ -449,12 +497,12 @@ export class WithdrawalWorker {
   }
 
   /** The chain is the source of truth for rules; they are only cached briefly. */
-  async #payoutRule(
+  async #payoutRules(
     tenant: Tenant,
     token: string,
     operator: Uint8Array,
     latestLedger: number,
-  ): Promise<PayoutRule | null> {
+  ): Promise<PayoutRule[]> {
     let cached = this.#rules.get(tenant.account);
     if (!cached || Date.now() - cached.at > RULES_TTL_MS) {
       const { rpc, networkPassphrase } = this.#o;
@@ -464,6 +512,7 @@ export class WithdrawalWorker {
       };
       this.#rules.set(tenant.account, cached);
     }
+    const usable: PayoutRule[] = [];
     for (const rule of cached.rules) {
       if (rule.contract !== token) continue;
       if (rule.validUntil !== null && rule.validUntil < latestLedger + this.#ttl) continue;
@@ -471,14 +520,14 @@ export class WithdrawalWorker {
       const [signer, ...others] = rule.signers;
       if (others.length > 0 || signer?.kind !== 'external') continue;
       if (!Buffer.from(signer.publicKey).equals(Buffer.from(operator))) continue;
-      return {
+      usable.push({
         id: rule.id,
         verifier: signer.verifier,
         policies: rule.policies.map((p) => p.address),
-      };
+      });
     }
-    this.#rules.delete(tenant.account);
-    return null;
+    if (usable.length === 0) this.#rules.delete(tenant.account);
+    return usable;
   }
 }
 

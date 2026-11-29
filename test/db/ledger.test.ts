@@ -6,6 +6,7 @@ import {
   assignSuspense,
   attemptFate,
   authenticate,
+  beginAttempt,
   checkInvariants,
   closeDeadAttempt,
   countAttempts,
@@ -21,6 +22,8 @@ import {
   failWithdrawal,
   getCursor,
   idempotent,
+  isBacked,
+  latestReconciliations,
   leaseOutbox,
   leaseWithdrawals,
   ledgerTotalAt,
@@ -37,7 +40,6 @@ import {
   recordReconciliation,
   redeliver,
   releaseWithdrawal,
-  requestReconciliation,
   resolveAsset,
   resumeWithdrawals,
   revokeApiKey,
@@ -556,10 +558,28 @@ describe('withdrawals', () => {
     ];
     const nonces = [(await b.attempt(ws[0]!)).nonce, (await b.attempt(ws[1]!)).nonce];
     // Someone batched both entries into one transaction.
-    const first = b.payoutEvent(ws[0]!, 0n, { authNonces: nonces });
+    const first = b.payoutEvent(ws[0]!, 0n, { spentNonces: nonces });
     const second = { ...first, eventIndex: 1, id: `${first.id}x` };
     expect(await b.ingest([first, second])).toEqual(['settled', 'settled']);
     for (const w of ws) expect((await b.reload(w)).status).toBe('confirmed');
+  });
+
+  it('to one account under two IDs are told apart', async () => {
+    const b = await Books.create(db);
+    const [c, d] = [await b.customer(), await b.customer()];
+    await b.deposit(c, 100n);
+    await b.deposit(d, 100n);
+    const exchange = contractId();
+    const pay = (who: typeof c, id: bigint) =>
+      b.withdraw(who, 10n, { destination: encodeMuxedContract(exchange, id) });
+    const [first, second] = [await pay(c, 1n), await pay(d, 2n)];
+    const nonces = [(await b.attempt(first)).nonce, (await b.attempt(second)).nonce];
+    // Even if both were spent in one transaction, only what was paid is settled.
+    const event = b.payoutEvent(second, 0n, { spentNonces: nonces });
+    expect(event.toMuxedId).toBe(2n);
+    expect(await b.ingest([event])).toEqual(['settled']);
+    expect((await b.reload(first)).status).toBe('submitted');
+    expect((await b.reload(second)).status).toBe('confirmed');
   });
 
   it('paid to the issuer settle on the burn event', async () => {
@@ -575,8 +595,10 @@ describe('withdrawals', () => {
   it.each([
     ['another amount', { amount: 41n }],
     ['another destination', { to: accountAddress() }],
-    ['another nonce', { authNonces: [12345n] }],
-    ['no authorization by the pool', { authNonces: [] }],
+    ['another ID', { toMuxedId: 5n }],
+    ['an ID that is not a number', { hasUnusableMuxedId: true }],
+    ['another nonce', { spentNonces: [12345n] }],
+    ['no authorization by the pool', { spentNonces: [] }],
   ])('are not settled by an outflow with %s', async (_, overrides) => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -617,6 +639,85 @@ describe('withdrawals', () => {
     );
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(9);
     expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n, held: 99n, available: 1n });
+  });
+
+  it('are not signed before the money was shown to exist', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    expect((await b.reconcile()).status).toBe('ok');
+    // An RPC that lies: the books have this deposit, the chain does not.
+    await b.deposit(c, 500n);
+    const w = await b.withdraw(c, 550n);
+    expect(w.requestedLedger).toBe(b.ledger);
+    const sign = () =>
+      db.tx((tx) =>
+        beginAttempt(tx, {
+          withdrawal: w,
+          nonce: 1n,
+          expirationLedger: b.ledger + 60,
+          func: 'f',
+          auth: 'a',
+        }),
+      );
+
+    // Proof from before the request says nothing about what came after.
+    expect(await isBacked(db, w)).toBe(false);
+    expect(await sign()).toBeNull();
+    // Nor does a look that finds the hole.
+    expect((await b.reconcile(-500n)).status).toBe('mismatch');
+    expect(await sign()).toBeNull();
+    expect((await b.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+
+    // The database does not take the application's word for it.
+    const forge = (sql: string, values: unknown[]) =>
+      expect(db.query(sql, values)).rejects.toThrow();
+    await forge('UPDATE withdrawals SET requested_ledger = 0 WHERE id = $1', [w.id]);
+    await forge(
+      `INSERT INTO reconciliations (tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status)
+       VALUES ($1, $2, $3, 100, 600, 'ok')`,
+      [b.tenant.id, b.asset.id, b.ledger],
+    );
+    await forge(`UPDATE reconciliations SET status = 'ok' WHERE tenant_id = $1`, [b.tenant.id]);
+    await forge('UPDATE books_proofs SET ledger_seq = 1 WHERE tenant_id = $1', [b.tenant.id]);
+  });
+
+  it('wait for a proof that does not depend on the number of customers', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    await b.reconcile();
+    const rows = async () =>
+      (await db.query('SELECT 1 FROM reconciliations WHERE tenant_id = $1', [b.tenant.id]))
+        .rowCount;
+    expect(await rows()).toBe(1);
+
+    // Good news moves the proof and leaves no row; the latest result says so.
+    await b.deposit(c, 50n);
+    const w = await b.withdraw(c, 150n);
+    expect(await isBacked(db, w)).toBe(false);
+    const quick = (onChain: bigint) =>
+      recordReconciliation(db, b.asset, { ledgerSeq: b.ledger, onChain }, { forTheRecord: false });
+    expect(await quick(150n)).toMatchObject({ status: 'ok', ledgerSeq: b.ledger, onChain: 150n });
+    expect(await isBacked(db, w)).toBe(true);
+    expect(await rows()).toBe(1);
+    expect((await latestReconciliations(db, b.tenant.id))[0]).toMatchObject({
+      status: 'ok',
+      ledgerSeq: b.ledger,
+      onChain: 150n,
+      ledgerTotal: 150n,
+      difference: 0n,
+    });
+
+    // Bad news is recorded and raised, however it was found.
+    await b.deposit(c, 1n);
+    expect(await quick(150n)).toMatchObject({ status: 'mismatch', difference: -1n });
+    expect(await rows()).toBe(2);
+    expect((await latestReconciliations(db, b.tenant.id))[0]).toMatchObject({ status: 'mismatch' });
+    expect((await b.outbox()).at(-1)).toMatchObject({ type: 'reconciliation.mismatch' });
+    // And so is its end.
+    expect(await quick(151n)).toMatchObject({ status: 'ok' });
+    expect(await rows()).toBe(3);
   });
 
   it('have at most one live authorization', async () => {
@@ -725,30 +826,6 @@ describe('withdrawals', () => {
     expect((await b.reload(w)).status).toBe('confirmed');
   });
 
-  it('ask for a reconciliation, but not again and again', async () => {
-    const b = await Books.create(db);
-    const heard: string[] = [];
-    const stop = new AbortController();
-    db.listen('muxledger_reconcile', (payload) => heard.push(payload), stop.signal);
-    await new Promise((r) => setTimeout(r, 300));
-    const ask = async (seconds?: number) => {
-      heard.length = 0;
-      await requestReconciliation(
-        db,
-        b.tenant.id,
-        seconds === undefined ? {} : { unlessSince: { assetId: b.asset.id, seconds } },
-      );
-      await new Promise((r) => setTimeout(r, 200));
-      return heard.filter((t) => t === b.tenant.id).length;
-    };
-    expect(await ask(60)).toBe(1);
-    await b.reconcile();
-    expect(await ask(60)).toBe(0);
-    expect(await ask(0)).toBe(1);
-    expect(await ask()).toBe(1);
-    stop.abort();
-  });
-
   it('whose event was missed are booked when ingestion is rewound', async () => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -828,7 +905,7 @@ describe('unexpected outflows', () => {
         from: b.tenant.account,
         to: type === 'transfer' ? accountAddress() : null,
         amount: 30n,
-        authNonces: [],
+        spentNonces: [],
       });
       expect(await b.ingest([event])).toEqual(['unexpected']);
       // The customer is not silently charged; the business sees a shortfall.
@@ -851,7 +928,7 @@ describe('unexpected outflows', () => {
       from: b.tenant.account,
       to: null,
       amount: 1n,
-      authNonces: [],
+      spentNonces: [],
     });
     await b.ingest([event]);
     expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
@@ -870,7 +947,7 @@ describe('unexpected outflows', () => {
       to: b.tenant.account,
       toMuxedId: c.muxedId,
       amount: 10n,
-      authNonces: [],
+      spentNonces: [],
     });
     expect(await b.ingest([event])).toEqual(['unexpected', 'credited']);
     expect(await totals(b)).toMatchObject({ customers: 110n, suspense: -10n, world: -100n });
@@ -1102,7 +1179,7 @@ describe('adjustments', () => {
       from: b.tenant.account,
       to: null,
       amount: 40n,
-      authNonces: [],
+      spentNonces: [],
     });
     await b.ingest([event]);
     expect(await totals(b)).toMatchObject({ customers: 100n, suspense: waiting - 40n });

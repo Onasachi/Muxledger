@@ -26,8 +26,8 @@ export interface TokenEventRecord extends TokenEvent {
   closedAt: Date;
   /** Contract that emitted the event. */
   token: string;
-  /** For events that take money out of the account: the nonces it authorized with. */
-  authNonces: bigint[] | null;
+  /** For events that take money out of the account: the nonces it spent. */
+  spentNonces: bigint[] | null;
 }
 
 export interface IngestTarget {
@@ -253,10 +253,10 @@ export class Ingestor {
       throw new UndecodableEventError(event.id, decoded.reason);
     }
 
-    let authNonces: bigint[] | null = null;
+    let spentNonces: bigint[] | null = null;
     if (this.#mode === 'balance' && decoded.event.from === target.account) {
-      authNonces = await source.authNonces(event.txHash, event.ledger, target.account, signal);
-      if (authNonces === null) throw new TransactionUnavailableError(event.txHash);
+      spentNonces = await source.spentNonces(event.txHash, event.ledger, target.account, signal);
+      if (spentNonces === null) throw new TransactionUnavailableError(event.txHash);
     }
     return {
       ...decoded.event,
@@ -267,7 +267,7 @@ export class Ingestor {
       eventIndex: event.eventIndex,
       closedAt: event.closedAt,
       token: event.contractId,
-      authNonces,
+      spentNonces,
     };
   }
 

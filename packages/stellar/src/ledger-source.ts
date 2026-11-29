@@ -1,4 +1,4 @@
-import { StrKey, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
+import { StrKey, xdr } from '@stellar/stellar-sdk';
 import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
 import {
   cursorScannedThrough,
@@ -8,12 +8,11 @@ import {
 } from './event-id.js';
 import type { ContractEvent, EventPage, EventSource } from './event-source.js';
 import type { RawLedger, RpcClient, TopicFilter } from './rpc.js';
-import { extractAuthNonces } from './transaction.js';
+import { spentNonces } from './transaction.js';
 
 export interface LedgerMetaSourceOptions {
   /** An RPC with full history (or with a longer window than the primary one). */
   rpc: RpcClient;
-  networkPassphrase: string;
   /** Ledgers per page, up to 200. Mainnet ledgers are several hundred KB each. */
   limit?: number;
 }
@@ -27,12 +26,10 @@ export interface LedgerMetaSourceOptions {
  */
 export class LedgerMetaSource implements EventSource {
   readonly #rpc: RpcClient;
-  readonly #passphrase: string;
   readonly #limit: number;
 
-  constructor({ rpc, networkPassphrase, limit = 20 }: LedgerMetaSourceOptions) {
+  constructor({ rpc, limit = 20 }: LedgerMetaSourceOptions) {
     this.#rpc = rpc;
-    this.#passphrase = networkPassphrase;
     this.#limit = limit;
   }
 
@@ -79,17 +76,15 @@ export class LedgerMetaSource implements EventSource {
     };
   }
 
-  async authNonces(txHash: string, ledger: number, account: string, signal?: AbortSignal) {
+  async spentNonces(txHash: string, ledger: number, account: string, signal?: AbortSignal) {
     const { ledgers } = await this.#rpc.getLedgers(ledger, 1, signal);
     const raw = ledgers?.[0];
     if (!raw || raw.sequence !== ledger) return null;
     const meta = xdr.LedgerCloseMeta.fromXdr(raw.metadataXdr, 'base64');
-    for (const envelope of envelopesOf(meta)) {
-      if (hashOf(envelope, this.#passphrase) === txHash) {
-        return extractAuthNonces(envelope, account);
-      }
-    }
-    return null;
+    const tx = bodyOf(meta).txProcessing.find(
+      ({ result }) => result.transactionHash.toString() === txHash,
+    );
+    return tx ? spentNonces(tx.txApplyProcessing, account) : null;
   }
 }
 
@@ -116,7 +111,7 @@ export function closeTimeOf(header: xdr.LedgerHeader): Date {
 /** Every contract event of a ledger, in application order, with RPC-identical IDs. */
 export function eventsOfLedger(ledger: RawLedger): ContractEvent[] {
   const meta = xdr.LedgerCloseMeta.fromXdr(ledger.metadataXdr, 'base64');
-  const body = meta.type === 'v0' ? meta.v0 : meta.type === 'v1' ? meta.v1 : meta.v2;
+  const body = bodyOf(meta);
   const closedAt = closeTimeOf(body.ledgerHeader.header);
   const events: ContractEvent[] = [];
 
@@ -147,27 +142,8 @@ export function eventsOfLedger(ledger: RawLedger): ContractEvent[] {
   return events;
 }
 
-function* envelopesOf(meta: xdr.LedgerCloseMeta): Generator<xdr.TransactionEnvelope> {
-  if (meta.type === 'v0') {
-    yield* meta.v0.txSet.txs;
-    return;
-  }
-  const { txSet } = meta.type === 'v1' ? meta.v1 : meta.v2;
-  for (const phase of txSet.v1TxSet.phases) {
-    if (phase.type === 'v0Components') {
-      for (const component of phase.v0Components) yield* component.txsMaybeDiscountedFee.txs;
-    } else {
-      // CAP-63 parallel phase: stages of clusters of transactions.
-      for (const stage of phase.parallelTxsComponent.executionStages) {
-        for (const cluster of stage) yield* cluster;
-      }
-    }
-  }
-}
-
-function hashOf(envelope: xdr.TransactionEnvelope, passphrase: string): string {
-  const hash = TransactionBuilder.fromXdr(envelope, passphrase).hash();
-  return Buffer.from(hash).toString('hex');
+function bodyOf(meta: xdr.LedgerCloseMeta) {
+  return meta.type === 'v0' ? meta.v0 : meta.type === 'v1' ? meta.v1 : meta.v2;
 }
 
 /** Client-side equivalent of the server's event filters. */

@@ -1,5 +1,5 @@
 import type { Asset } from './assets.js';
-import type { Database, Queryable } from './db.js';
+import type { Database, Queryable, Tx } from './db.js';
 import { type AssetTotals, assetTotals } from './ledger.js';
 import { raiseAlert } from './tenants.js';
 
@@ -65,30 +65,49 @@ export interface Reconciliation {
 }
 
 /**
- * Stores a comparison. A new or changed mismatch raises an alert; one that simply
- * persists does not raise it again on every run.
+ * Judges the books against a balance read from the chain. A new or changed mismatch raises
+ * an alert; one that simply persists does not raise it again on every run.
+ *
+ * `forTheRecord` is the full check, and leaves a row in the history. Without it only the
+ * question a payout asks is answered, which does not become slower with the number of
+ * customers: do the books equal the chain? Good news is then remembered as the latest
+ * proof, and bad news gets the full treatment.
  */
 export async function recordReconciliation(
   db: Database,
   asset: Asset,
   reading: { ledgerSeq: number; onChain: bigint; detail?: Record<string, unknown> },
+  options: { forTheRecord?: boolean } = {},
 ): Promise<Reconciliation> {
+  const { tenantId, id: assetId } = asset;
   return db.tx(async (tx) => {
     // One snapshot for all reads below: the books must be looked at at one instant.
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-    const totals = await assetTotals(tx, asset.tenantId, asset.id);
-    const total = await ledgerTotalAt(tx, asset.tenantId, asset.id, reading.ledgerSeq);
-    const errors = await internalErrors(tx, asset.tenantId, asset.id, totals);
-    const status = reading.onChain === total && errors.length === 0 ? 'ok' : 'mismatch';
-    const previous = (await latestReconciliations(tx, asset.tenantId, asset.id))[0];
+    const total = await ledgerTotalAt(tx, tenantId, assetId, reading.ledgerSeq);
+    const previous = (await latestReconciliations(tx, tenantId, assetId))[0];
+    const equal = reading.onChain === total;
 
+    if (equal && previous?.status === 'ok' && !(options.forTheRecord ?? true)) {
+      await recordProof(tx, asset, reading);
+      return {
+        ...previous,
+        ledgerSeq: reading.ledgerSeq,
+        onChain: reading.onChain,
+        ledgerTotal: total,
+        createdAt: new Date(),
+      };
+    }
+
+    const totals = await assetTotals(tx, tenantId, assetId);
+    const errors = await internalErrors(tx, tenantId, assetId, totals);
+    const status = equal && errors.length === 0 ? 'ok' : 'mismatch';
     const { rows } = await tx.query<{ id: string }>(
       `INSERT INTO reconciliations
          (tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status, detail)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
       [
-        asset.tenantId,
-        asset.id,
+        tenantId,
+        assetId,
         reading.ledgerSeq,
         reading.onChain.toString(),
         total.toString(),
@@ -103,13 +122,14 @@ export async function recordReconciliation(
         }),
       ],
     );
-    const current = (await latestReconciliations(tx, asset.tenantId, asset.id))[0]!;
+    if (status === 'ok') await recordProof(tx, asset, reading);
+    const current = (await latestReconciliations(tx, tenantId, assetId))[0]!;
 
     const isNews =
       status === 'mismatch' &&
       (previous?.status !== 'mismatch' || previous.difference !== current.difference);
     if (isNews) {
-      await raiseAlert(tx, asset.tenantId, {
+      await raiseAlert(tx, tenantId, {
         type: 'reconciliation.mismatch',
         reason: `reconciliation mismatch of ${current.difference} ${asset.code}`,
         data: {
@@ -128,24 +148,42 @@ export async function recordReconciliation(
   });
 }
 
-/**
- * Asks the reconciler, wherever it runs, to look at a tenant soon. `unlessSince` is for
- * callers that ask again and again: not if this asset was looked at just now.
- */
+/** Payouts that were requested up to this ledger may be signed. */
+async function recordProof(
+  tx: Tx,
+  asset: Asset,
+  reading: { ledgerSeq: number; onChain: bigint },
+): Promise<void> {
+  await tx.query(
+    `INSERT INTO books_proofs (tenant_id, asset_id, ledger_seq, balance) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (tenant_id, asset_id) DO UPDATE
+        SET ledger_seq = EXCLUDED.ledger_seq, balance = EXCLUDED.balance, proven_at = now()
+      WHERE books_proofs.ledger_seq < EXCLUDED.ledger_seq`,
+    [asset.tenantId, asset.id, reading.ledgerSeq, reading.onChain.toString()],
+  );
+  await tx.query(`SELECT pg_notify('muxledger_withdrawals', '')`);
+}
+
+export interface ReconciliationRequest {
+  tenantId: string;
+  /** Null for all of them. */
+  assetId: string | null;
+}
+
+/** Asks the reconciler, wherever it runs, to look soon. Asking again and again is fine. */
 export async function requestReconciliation(
   db: Queryable,
   tenantId: string,
-  options: { unlessSince?: { assetId: string; seconds: number } } = {},
+  assetId?: string,
 ): Promise<void> {
-  const { assetId = null, seconds = 0 } = options.unlessSince ?? {};
-  await db.query(
-    `SELECT pg_notify('muxledger_reconcile', $1)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM reconciliations
-         WHERE tenant_id = $1::uuid AND asset_id = $2::uuid
-           AND created_at > now() - make_interval(secs => $3))`,
-    [tenantId, assetId, seconds],
-  );
+  await db.query(`SELECT pg_notify('muxledger_reconcile', $1)`, [
+    assetId ? `${tenantId}/${assetId}` : tenantId,
+  ]);
+}
+
+export function parseReconciliationRequest(payload: string): ReconciliationRequest {
+  const [tenantId, assetId] = payload.split('/');
+  return { tenantId: tenantId!, assetId: assetId ?? null };
 }
 
 /** The latest result per asset. */
@@ -154,11 +192,25 @@ export async function latestReconciliations(
   tenantId: string,
   assetId?: string,
 ): Promise<Reconciliation[]> {
-  const { rows } = await db.query<ReconciliationRow>(
-    `SELECT DISTINCT ON (s.code, r.asset_id) ${COLUMNS}
-       FROM reconciliations r JOIN assets s ON s.id = r.asset_id
-      WHERE r.tenant_id = $1 AND ($2::uuid IS NULL OR r.asset_id = $2)
-      ORDER BY s.code, r.asset_id, r.id DESC`,
+  const { rows } = await db.query<ReconciliationRow & { proven: boolean }>(
+    `SELECT id, asset_id, code, status, detail,
+            CASE WHEN proven THEN proof_seq ELSE ledger_seq END AS ledger_seq,
+            CASE WHEN proven THEN balance ELSE on_chain END AS on_chain,
+            CASE WHEN proven THEN balance ELSE ledger_total END AS ledger_total,
+            CASE WHEN proven THEN 0 ELSE difference END AS difference,
+            CASE WHEN proven THEN proven_at ELSE created_at END AS created_at
+       FROM (
+         SELECT DISTINCT ON (s.code, r.asset_id) ${COLUMNS}, p.ledger_seq AS proof_seq,
+                p.balance, p.proven_at,
+                -- A proof since the last "ok" says the same about a later ledger.
+                COALESCE(r.status = 'ok' AND p.ledger_seq > r.ledger_seq, false) AS proven
+           FROM reconciliations r
+           JOIN assets s ON s.id = r.asset_id
+           LEFT JOIN books_proofs p ON p.tenant_id = r.tenant_id AND p.asset_id = r.asset_id
+          WHERE r.tenant_id = $1 AND ($2::uuid IS NULL OR r.asset_id = $2)
+          ORDER BY s.code, r.asset_id, r.id DESC
+       ) latest
+      ORDER BY code, asset_id`,
     [tenantId, assetId ?? null],
   );
   return rows.map(fromRow);

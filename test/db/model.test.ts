@@ -11,6 +11,7 @@ import {
   type Database,
   failWithdrawal,
   getWithdrawal,
+  isBacked,
   LedgerError,
   ledgerTotalAt,
   listSuspense,
@@ -21,11 +22,11 @@ import {
   transfer,
   type Withdrawal,
 } from '@muxledger/core';
-import { randomNonce } from '@muxledger/stellar';
+import { encodeMuxedContract, parseAddress, randomNonce } from '@muxledger/stellar';
 import fc from 'fast-check';
 import { afterAll, beforeAll, expect, inject, it } from 'vitest';
 import { createDatabase } from '../helpers/db.js';
-import { accountAddress, Books } from '../helpers/fixtures.js';
+import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
 
 /**
  * Model-based test: a tiny model of the chain runs next to the real books, random
@@ -48,69 +49,94 @@ type Step =
   | { kind: 'deposit'; who: number; amount: bigint }
   | { kind: 'stray'; amount: bigint; id: bigint | null }
   | { kind: 'transfer'; from: number; to: number; amount: bigint }
-  | { kind: 'withdraw'; who: number; amount: bigint; fee: bigint }
+  | { kind: 'withdraw'; who: number; amount: bigint; fee: bigint; to: number }
   | { kind: 'sign'; which: number; ttl: number }
-  | { kind: 'land'; which: number }
+  | { kind: 'land'; which: number; batch: number }
   | { kind: 'clawback'; amount: bigint }
-  | { kind: 'ingest'; upTo: number; crashAfter: number | null; lose: number | null }
+  | {
+      kind: 'ingest';
+      upTo: number;
+      crashAfter: number | null;
+      lose: number | null;
+      invent: { who: number; amount: bigint } | null;
+    }
   | { kind: 'redeliver'; count: number }
   | { kind: 'reconcile' }
   | { kind: 'sweep' }
+  /** Everything happens at once, around the last ledger in which a signature is valid. */
+  | { kind: 'deadline'; which: number; offset: -1 | 0 | 1; giveUp: boolean }
   | { kind: 'fail'; which: number }
-  | { kind: 'assign'; who: number };
+  | { kind: 'assign'; who: number; again: boolean };
 
+/** Ledgers that a signature in these histories is valid for, at most. */
+const MAX_TTL = 14;
 const who = fc.nat(2);
-const amount = fc.bigInt({ min: 1n, max: 120n });
+const which = fc.nat(9);
+const large = fc.bigInt({ min: 40n, max: 400n });
+const small = fc.bigInt({ min: 1n, max: 60n });
+/** Null most of the time. (`fc.option` takes the probability of null, not of the value.) */
+const rarely = <T>(percent: number, arbitrary: fc.Arbitrary<T>): fc.Arbitrary<T | null> =>
+  fc.oneof(
+    { weight: 100 - percent, arbitrary: fc.constant(null) },
+    { weight: percent, arbitrary: arbitrary as fc.Arbitrary<T | null> },
+  );
+const kind = <K extends Step['kind']>(k: K) => fc.constant(k);
+
 const step: fc.Arbitrary<Step> = fc.oneof(
-  { weight: 6, arbitrary: fc.record({ kind: fc.constant('deposit' as const), who, amount }) },
+  { weight: 6, arbitrary: fc.record({ kind: kind('deposit'), who, amount: large }) },
   {
     weight: 1,
     arbitrary: fc.record({
-      kind: fc.constant('stray' as const),
-      amount,
+      kind: kind('stray'),
+      amount: small,
       id: fc.constantFrom(null, 0n, 999n),
     }),
   },
   {
-    weight: 3,
-    arbitrary: fc.record({ kind: fc.constant('transfer' as const), from: who, to: who, amount }),
+    weight: 2,
+    arbitrary: fc.record({ kind: kind('transfer'), from: who, to: who, amount: small }),
   },
+  {
+    weight: 7,
+    // Few destinations and few amounts: payouts must not be taken for one another.
+    arbitrary: fc.record({
+      kind: kind('withdraw'),
+      who,
+      amount: fc.constantFrom(5n, 10n, 10n, 25n),
+      fee: fc.constantFrom(0n, 1n, 3n),
+      to: fc.nat(3),
+    }),
+  },
+  {
+    weight: 9,
+    arbitrary: fc.record({ kind: kind('sign'), which, ttl: fc.integer({ min: 1, max: MAX_TTL }) }),
+  },
+  { weight: 9, arbitrary: fc.record({ kind: kind('land'), which, batch: fc.nat(2) }) },
+  { weight: 1, arbitrary: fc.record({ kind: kind('clawback'), amount: small }) },
+  {
+    weight: 10,
+    arbitrary: fc.record({
+      kind: kind('ingest'),
+      upTo: fc.nat(8),
+      crashAfter: rarely(15, fc.nat(2)),
+      lose: rarely(45, fc.nat(2)),
+      invent: rarely(7, fc.record({ who, amount: large })),
+    }),
+  },
+  { weight: 2, arbitrary: fc.record({ kind: kind('redeliver'), count: fc.nat(4) }) },
+  { weight: 2, arbitrary: fc.constant({ kind: 'reconcile' as const }) },
+  { weight: 3, arbitrary: fc.constant({ kind: 'sweep' as const }) },
   {
     weight: 5,
     arbitrary: fc.record({
-      kind: fc.constant('withdraw' as const),
-      who,
-      amount,
-      fee: fc.constantFrom(0n, 1n, 3n),
+      kind: kind('deadline'),
+      which,
+      offset: fc.constantFrom(-1 as const, 0 as const, 1 as const),
+      giveUp: fc.boolean(),
     }),
   },
-  {
-    weight: 6,
-    arbitrary: fc.record({
-      kind: fc.constant('sign' as const),
-      which: fc.nat(9),
-      ttl: fc.integer({ min: 1, max: 6 }),
-    }),
-  },
-  { weight: 6, arbitrary: fc.record({ kind: fc.constant('land' as const), which: fc.nat(9) }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant('clawback' as const), amount }) },
-  {
-    weight: 6,
-    arbitrary: fc.record({
-      kind: fc.constant('ingest' as const),
-      upTo: fc.nat(5),
-      crashAfter: fc.option(fc.nat(2), { freq: 4 }),
-      lose: fc.option(fc.nat(2), { freq: 2 }),
-    }),
-  },
-  {
-    weight: 2,
-    arbitrary: fc.record({ kind: fc.constant('redeliver' as const), count: fc.nat(4) }),
-  },
-  { weight: 3, arbitrary: fc.constant({ kind: 'reconcile' as const }) },
-  { weight: 4, arbitrary: fc.constant({ kind: 'sweep' as const }) },
-  { weight: 3, arbitrary: fc.record({ kind: fc.constant('fail' as const), which: fc.nat(9) }) },
-  { weight: 2, arbitrary: fc.record({ kind: fc.constant('assign' as const), who }) },
+  { weight: 1, arbitrary: fc.record({ kind: kind('fail'), which }) },
+  { weight: 2, arbitrary: fc.record({ kind: kind('assign'), who, again: fc.boolean() }) },
 );
 
 class World {
@@ -121,18 +147,51 @@ class World {
   /** Signed authorizations the chain would still accept. */
   readonly signed: { withdrawal: Withdrawal; attempt: Attempt }[] = [];
   readonly paid = new Map<string, number>();
+  readonly landed = new Set<bigint>();
   /** Payouts that happened, but that the RPC never told the books about. */
   readonly lost: PoolEvent[] = [];
+  /** Deposits that the RPC told the books about, but that never happened. */
+  readonly invented: PoolEvent[] = [];
+  /** Where payouts go: an account, and one exchange under two IDs and none. */
+  readonly destinations: string[];
   ingested: number;
 
   constructor(
     readonly books: Books,
     readonly customers: Customer[],
-    /** Whether the RPC sometimes leaves a payout out of its answer. */
-    readonly lossy: boolean,
+    /** What is wrong with the RPC: it leaves out payouts, or makes up deposits. */
+    readonly rpc: 'honest' | 'loses' | 'invents',
   ) {
     this.ingested = books.ledger;
     this.balanceAt.set(books.ledger, 0n);
+    const exchange = contractId();
+    this.destinations = [
+      accountAddress(),
+      exchange,
+      encodeMuxedContract(exchange, 1n),
+      encodeMuxedContract(exchange, 2n),
+    ];
+  }
+
+  /** One transaction that lands several signed payouts, as anyone may compose. */
+  land(payouts: { withdrawal: Withdrawal; attempt: Attempt }[]): void {
+    let first: PoolEvent | undefined;
+    for (const [i, { withdrawal, attempt }] of payouts.entries()) {
+      const tip = this.books.ledger;
+      this.emit({
+        from: this.books.tenant.account,
+        to: withdrawal.destinationBase,
+        toMuxedId: parseAddress(withdrawal.destination).muxedId,
+        amount: withdrawal.amount,
+        // All that the transaction spent, as the metadata says it.
+        spentNonces: payouts.map((p) => p.attempt.nonce),
+        ...(first && { ledger: first.ledger, txHash: first.txHash, eventIndex: i }),
+      });
+      if (first) this.books.ledger = tip;
+      first ??= this.events.at(-1)!;
+      this.landed.add(attempt.nonce);
+      this.paid.set(withdrawal.id, (this.paid.get(withdrawal.id) ?? 0) + 1);
+    }
   }
 
   emit(overrides: Partial<PoolEvent> & { amount: bigint }): void {
@@ -184,7 +243,7 @@ async function apply(w: World, s: Step): Promise<void> {
         from: books.tenant.account,
         to: null,
         amount: s.amount,
-        authNonces: [],
+        spentNonces: [],
       });
     case 'transfer':
       return maybe(
@@ -205,7 +264,7 @@ async function apply(w: World, s: Step): Promise<void> {
             asset: books.asset.id,
             amount: s.amount,
             fee: s.fee,
-            destination: accountAddress(),
+            destination: w.destinations[s.to]!,
             idempotencyKey: `k${randomInt(2 ** 40)}`,
           }),
         ),
@@ -216,6 +275,8 @@ async function apply(w: World, s: Step): Promise<void> {
         s.which,
       );
       if (!withdrawal) return;
+      // As the worker does: ask for a proof if there is none.
+      if (!(await isBacked(db, withdrawal))) await apply(w, { kind: 'reconcile' });
       const attempt = await db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal,
@@ -225,26 +286,29 @@ async function apply(w: World, s: Step): Promise<void> {
           auth: 'a',
         }),
       );
-      if (attempt) w.signed.push({ withdrawal, attempt });
+      if (attempt) {
+        // Nothing that was requested after a deposit was made up may ever be signed.
+        for (const e of w.invented) {
+          expect(e.ledger).toBeGreaterThan(withdrawal.requestedLedger);
+        }
+        w.signed.push({ withdrawal, attempt });
+      }
       return;
     }
     case 'land': {
       // The chain does not ask the books. It checks the nonce, the expiry and the balance.
+      const chosen: typeof w.signed = [];
+      let left = w.balance;
       const usable = w.signed.filter(
-        (x) =>
-          x.attempt.expirationLedger > books.ledger &&
-          x.withdrawal.amount <= w.balance &&
-          !w.events.some((e) => e.authNonces?.includes(x.attempt.nonce)),
+        (x) => x.attempt.expirationLedger > books.ledger && !w.landed.has(x.attempt.nonce),
       );
-      const landed = pick(usable, s.which);
-      if (!landed) return;
-      w.paid.set(landed.withdrawal.id, (w.paid.get(landed.withdrawal.id) ?? 0) + 1);
-      return w.emit({
-        from: books.tenant.account,
-        to: landed.withdrawal.destinationBase,
-        amount: landed.withdrawal.amount,
-        authNonces: [landed.attempt.nonce],
-      });
+      for (let i = 0; i <= s.batch && usable.length > 0; i++) {
+        const [next] = usable.splice((s.which + i) % usable.length, 1);
+        if (next!.withdrawal.amount > left) continue;
+        left -= next!.withdrawal.amount;
+        chosen.push(next!);
+      }
+      return w.land(chosen);
     }
     case 'ingest': {
       const through = Math.min(books.ledger, w.ingested + 1 + s.upTo);
@@ -261,9 +325,20 @@ async function apply(w: World, s: Step): Promise<void> {
           .catch((e: Error) => expect(e.message).toBe('crash'));
         return;
       }
-      if (w.lossy && s.lose !== null) {
+      if (w.rpc === 'invents' && s.invent && through > w.ingested) {
+        const tip = books.ledger;
+        const fake = books.event({
+          amount: s.invent.amount,
+          toMuxedId: customers[s.invent.who]!.muxedId,
+          ledger: through,
+        });
+        books.ledger = tip;
+        w.invented.push(fake);
+        batch = [...batch, fake];
+      }
+      if (w.rpc === 'loses' && s.lose !== null) {
         const lost = pick(
-          batch.filter((e) => e.authNonces?.length),
+          batch.filter((e) => e.spentNonces?.length),
           s.lose,
         );
         if (lost) {
@@ -294,6 +369,24 @@ async function apply(w: World, s: Step): Promise<void> {
         if (attempt) await db.tx((tx) => closeDeadAttempt(tx, withdrawal, attempt));
       }
       return;
+    case 'deadline': {
+      const live = w.signed.filter(
+        (x) => x.attempt.expirationLedger >= books.ledger && !w.landed.has(x.attempt.nonce),
+      );
+      const target = pick(live, s.which);
+      if (!target) return;
+      const tip = target.attempt.expirationLedger + s.offset;
+      if (tip > books.ledger) {
+        books.ledger = tip;
+        w.balanceAt.set(tip, w.balance);
+      }
+      const rest = { upTo: 10_000, crashAfter: null, lose: null, invent: null };
+      await apply(w, { kind: 'ingest', ...rest });
+      await apply(w, { kind: 'reconcile' });
+      await apply(w, { kind: 'sweep' });
+      if (s.giveUp) for (let n = 0; n < 4; n++) await apply(w, { kind: 'fail', which: n });
+      return;
+    }
     case 'fail': {
       const withdrawal = pick(await w.openWithdrawals(), s.which);
       if (withdrawal) {
@@ -302,25 +395,31 @@ async function apply(w: World, s: Step): Promise<void> {
       return;
     }
     case 'assign': {
-      const [item] = await listSuspense(db, tenantId, { limit: 1, status: 'open' });
+      const status = s.again ? 'assigned' : 'open';
+      const [item] = await listSuspense(db, tenantId, { limit: 1, status });
       if (!item) return;
-      return maybe(
-        db.tx((tx) =>
-          assignSuspense(tx, tenantId, {
-            id: item.id,
-            customerId: customers[s.who]!.id,
-            actor: 'model',
-          }),
-        ),
+      const assigned = db.tx((tx) =>
+        assignSuspense(tx, tenantId, {
+          id: item.id,
+          customerId: customers[s.who]!.id,
+          actor: 'model',
+        }),
       );
+      if (s.again) await expect(assigned).rejects.toMatchObject({ code: 'already_assigned' });
+      else await maybe(assigned);
+      return;
     }
   }
 }
 
 async function checkAgainstChain(w: World): Promise<void> {
   const { tenant, asset } = w.books;
-  // The books, evaluated at the ingested ledger, equal the chain at that ledger.
+  // The books, evaluated at the ingested ledger or any before, equal the chain there.
   expect(await ledgerTotalAt(db, tenant.id, asset.id, w.ingested)).toBe(w.onChain());
+  const past = [...w.balanceAt].filter(([ledger]) => ledger <= w.ingested).slice(-4);
+  for (const [ledger, balance] of past) {
+    expect(await ledgerTotalAt(db, tenant.id, asset.id, ledger)).toBe(balance);
+  }
 
   for (const customer of w.customers) {
     const [balance] = await customerBalances(db, tenant.id, customer.id);
@@ -328,18 +427,18 @@ async function checkAgainstChain(w: World): Promise<void> {
   }
 }
 
-async function run(steps: Step[], lossy: boolean): Promise<World> {
+async function run(steps: Step[], rpc: World['rpc']): Promise<World> {
   const books = await Books.create(db);
   await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [books.tenant.id]);
   const customers = [await books.customer(), await books.customer(), await books.customer()];
-  const w = new World(books, customers, lossy);
+  const w = new World(books, customers, rpc);
   for (const s of steps) {
     await apply(w, s);
-    if (w.lost.length === 0) await checkAgainstChain(w);
+    if (w.lost.length + w.invented.length === 0) await checkAgainstChain(w);
   }
 
   // Let every signature expire, catch up completely, and give up on what did not land.
-  books.ledger += 10;
+  books.ledger += MAX_TTL + 1;
   w.balanceAt.set(books.ledger, w.balance);
   await books.ingest(
     w.events.filter((e) => e.ledger > w.ingested),
@@ -366,24 +465,79 @@ async function checkPayouts(w: World): Promise<void> {
 }
 
 const numRuns = Number(process.env['MODEL_RUNS'] ?? 60);
-const steps = fc.array(step, { minLength: 20, maxLength: 70 });
+/** Shrinking a failure takes minutes, which is wasted when only its existence matters. */
+const parameters = { numRuns, endOnFailure: process.env['MODEL_NO_SHRINK'] === '1' };
+const steps = fc.array(step, { minLength: 60, maxLength: 110, size: 'max' });
+
+/** What the histories actually contained. A property that nothing exercises proves nothing. */
+class Coverage {
+  deposits = 0;
+  signed = 0;
+  paid = 0;
+  expired = 0;
+  signedAgain = 0;
+  failed = 0;
+  lost = 0;
+  invented = 0;
+
+  async add(w: World): Promise<void> {
+    const { tenant } = w.books;
+    const count = async (sql: string) =>
+      Number(
+        (await db.query<{ n: string }>(`SELECT count(*) AS n FROM ${sql}`, [tenant.id])).rows[0]!.n,
+      );
+    this.deposits += w.events.filter((e) => e.to === tenant.account).length;
+    this.signed += w.signed.length;
+    this.paid += w.paid.size;
+    this.lost += w.lost.length;
+    this.invented += w.invented.length;
+    this.expired += await count(`withdrawal_attempts WHERE tenant_id = $1 AND state = 'dead'`);
+    this.signedAgain += await count(
+      `(SELECT 1 FROM withdrawal_attempts WHERE tenant_id = $1
+         GROUP BY withdrawal_id HAVING count(*) > 1) again`,
+    );
+    this.failed += await count(`withdrawals WHERE tenant_id = $1 AND status = 'failed'`);
+  }
+
+  expectPerRun(least: Partial<Record<keyof Coverage, number>>): void {
+    const seen = Object.fromEntries(
+      Object.keys(least).map((k) => [k, (this[k as keyof Coverage] as number) / numRuns]),
+    );
+    for (const [k, n] of Object.entries(least)) {
+      expect(seen[k], `coverage per history: ${JSON.stringify(seen)}`).toBeGreaterThanOrEqual(
+        n as number,
+      );
+    }
+  }
+}
 
 it('random histories always reconcile, and nothing is ever paid twice', async () => {
+  const coverage = new Coverage();
   await fc.assert(
     fc.asyncProperty(steps, async (history) => {
-      const w = await run(history, false);
+      const w = await run(history, 'honest');
       await checkAgainstChain(w);
       await checkPayouts(w);
       expect((await w.openWithdrawals()).length).toBe(0);
+      await coverage.add(w);
     }),
-    { numRuns },
+    parameters,
   );
-}, 600_000);
+  coverage.expectPerRun({
+    deposits: 3,
+    signed: 3,
+    paid: 1.5,
+    expired: 1,
+    signedAgain: 0.1,
+    failed: 0.5,
+  });
+}, 900_000);
 
 it('nothing is paid twice, or refunded after it was paid, even by an RPC that loses payouts', async () => {
+  const coverage = new Coverage();
   await fc.assert(
     fc.asyncProperty(steps, async (history) => {
-      const w = await run(history, true);
+      const w = await run(history, 'loses');
       for (const [id, times] of w.paid) {
         expect(times).toBe(1);
         expect((await getWithdrawal(db, w.books.tenant.id, id)).status).not.toBe('failed');
@@ -395,7 +549,23 @@ it('nothing is paid twice, or refunded after it was paid, even by an RPC that lo
       for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
       for (let which = 0; which < 10; which++) await apply(w, { kind: 'fail', which });
       await checkPayouts(w);
+      await coverage.add(w);
     }),
-    { numRuns },
+    parameters,
   );
-}, 600_000);
+  coverage.expectPerRun({ signed: 2, paid: 1, lost: 0.3 });
+}, 900_000);
+
+it('money that an RPC made up is never paid out', async () => {
+  const coverage = new Coverage();
+  await fc.assert(
+    fc.asyncProperty(steps, async (history) => {
+      // The property itself is checked at every signature, in `apply`.
+      const w = await run(history, 'invents');
+      await checkPayouts(w);
+      await coverage.add(w);
+    }),
+    parameters,
+  );
+  coverage.expectPerRun({ signed: 1, paid: 0.7, invented: 0.2 });
+}, 900_000);

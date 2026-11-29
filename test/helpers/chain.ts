@@ -1,19 +1,43 @@
 import { readFileSync } from 'node:fs';
 import {
+  ADMIN_RULE_ID,
   assetContractId,
+  attachSignatures,
+  authEntryDigest,
   type ContractArtifacts,
+  type ContractCall,
   type DeployContext,
   deployPooledAccount,
   deploySharedContracts,
+  externalSignerScVal,
+  hostFunction,
   type PayoutLimits,
+  parseSimulation,
+  payoutLimitsScVal,
   RpcClient,
+  randomNonce,
   readContractInstance,
+  readSequence,
   type SharedContracts,
   sendAndWait,
+  simulationTransaction,
+  sleep,
   type TxResult,
   transferCall,
+  unsignedAuthEntry,
+  withHeadroom,
 } from '@muxledger/stellar';
-import { Address, Asset, hash, Keypair, nativeToScVal, Operation } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Address,
+  Asset,
+  hash,
+  Keypair,
+  nativeToScVal,
+  Operation,
+  TransactionBuilder,
+  xdr,
+} from '@stellar/stellar-sdk';
 
 const artifact = (name: string) =>
   new Uint8Array(
@@ -136,6 +160,86 @@ export class Chain {
         args: [new Address(from).toScVal(), nativeToScVal(amount, { type: 'i128' })],
       }),
     );
+  }
+
+  /** A transaction of somebody who composes it by hand, with any authorization entries. */
+  async sendRaw(
+    source: Keypair,
+    func: xdr.HostFunction,
+    auth: xdr.SorobanAuthorizationEntry[],
+  ): Promise<{ hash: string; status: string }> {
+    const draft = simulationTransaction(func, auth, this.networkPassphrase, source.publicKey());
+    const simulation = parseSimulation(
+      await this.rpc.simulateTransaction(draft.toXdr(), 'enforce'),
+    );
+    const tx = new TransactionBuilder(
+      new Account(source.publicKey(), await readSequence(this.rpc, source)),
+      {
+        fee: '10000',
+        networkPassphrase: this.networkPassphrase,
+        sorobanData: withHeadroom(simulation),
+      },
+    )
+      .addOperation(Operation.invokeHostFunction({ func, auth }))
+      .setTimeout(60)
+      .build();
+    tx.sign(source);
+    await this.rpc.sendTransaction(tx.toXdr());
+    const hash = Buffer.from(tx.hash()).toString('hex');
+    for (;;) {
+      const { status } = await this.rpc.getTransaction(hash);
+      if (status !== 'NOT_FOUND') return { hash, status };
+      await sleep(300);
+    }
+  }
+
+  /** An operation of the pool's admins, with as many signatures as its threshold asks for. */
+  async asAdmins(pool: TestPool, call: ContractCall): Promise<TxResult> {
+    const entry = unsignedAuthEntry({
+      account: pool.address,
+      call,
+      nonce: randomNonce(),
+      expirationLedger: (await this.rpc.getLatestLedger()) + 100,
+    });
+    const digest = authEntryDigest(entry, [ADMIN_RULE_ID], this.networkPassphrase);
+    const signed = await attachSignatures(
+      entry,
+      pool.admins.slice(0, 2).map((admin) => ({
+        signer: { verifier: this.shared.ed25519Verifier, publicKey: admin.rawPublicKey() },
+        signature: new Uint8Array(admin.sign(digest)),
+      })),
+      [ADMIN_RULE_ID],
+      this.networkPassphrase,
+    );
+    return this.send(
+      this.root,
+      Operation.invokeHostFunction({ func: hostFunction(call), auth: [signed] }),
+    );
+  }
+
+  /** Another payout rule for a token the pool already has one for. */
+  addPayoutRule(pool: TestPool, token: string, limits: PayoutLimits): Promise<TxResult> {
+    return this.asAdmins(pool, {
+      contract: pool.address,
+      method: 'add_context_rule',
+      args: [
+        xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('CallContract'), new Address(token).toScVal()]),
+        xdr.ScVal.scvString('sweep'),
+        xdr.ScVal.scvVoid(),
+        xdr.ScVal.scvVec([
+          externalSignerScVal({
+            verifier: this.shared.ed25519Verifier,
+            publicKey: pool.operator.rawPublicKey(),
+          }),
+        ]),
+        xdr.ScVal.scvMap([
+          new xdr.ScMapEntry({
+            key: new Address(this.shared.payoutPolicy).toScVal(),
+            val: payoutLimitsScVal(limits),
+          }),
+        ]),
+      ],
+    });
   }
 
   async deployPool(tokens: string[], limits: Partial<PayoutLimits> = {}): Promise<TestPool> {

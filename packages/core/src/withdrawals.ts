@@ -28,6 +28,8 @@ export interface Withdrawal {
   status: WithdrawalStatus;
   txHash: string | null;
   settledLedger: number | null;
+  /** Where ingestion was when the payout was requested. */
+  requestedLedger: number;
   errorCode: string | null;
   error: string | null;
   createdAt: Date;
@@ -51,6 +53,7 @@ interface WithdrawalRow {
   status: WithdrawalStatus;
   tx_hash: string | null;
   settled_ledger: string | null;
+  requested_ledger: string;
   error_code: string | null;
   error: string | null;
   created_at: Date;
@@ -60,7 +63,10 @@ interface WithdrawalRow {
 const SELECT = `
   SELECT w.id, w.tenant_id, w.customer_id, c.external_ref, w.asset_id, s.code, s.contract_c,
          s.issuer, w.account_id, w.destination, w.destination_base, w.amount, w.fee, w.status,
-         w.tx_hash, w.settled_ledger, w.error_code, w.error, w.created_at, w.updated_at
+         -- Until it is settled: of the transaction that was sent, if known.
+         COALESCE(w.tx_hash, (SELECT a.tx_hash FROM withdrawal_attempts a
+                               WHERE a.withdrawal_id = w.id AND a.state = 'live')) AS tx_hash,
+         w.settled_ledger, w.requested_ledger, w.error_code, w.error, w.created_at, w.updated_at
     FROM withdrawals w
     JOIN customers c ON c.id = w.customer_id
     JOIN assets s ON s.id = w.asset_id`;
@@ -82,6 +88,7 @@ const fromRow = (r: WithdrawalRow): Withdrawal => ({
   status: r.status,
   txHash: r.tx_hash,
   settledLedger: r.settled_ledger === null ? null : Number(r.settled_ledger),
+  requestedLedger: Number(r.requested_ledger),
   errorCode: r.error_code,
   error: r.error,
   createdAt: r.created_at,
@@ -267,6 +274,18 @@ export async function releaseWithdrawal(
   );
 }
 
+/**
+ * Whether the money for a payout has been shown to exist: the books equalled the chain at
+ * or after the ledger that ingestion had reached when the payout was requested.
+ */
+export async function isBacked(db: Queryable, withdrawal: Withdrawal): Promise<boolean> {
+  const { rows } = await db.query<{ proven: boolean }>(
+    'SELECT books_proven($1, $2, $3) AS proven',
+    [withdrawal.tenantId, withdrawal.assetId, withdrawal.requestedLedger],
+  );
+  return rows[0]!.proven;
+}
+
 export interface Attempt {
   id: string;
   withdrawalId: string;
@@ -338,6 +357,7 @@ export async function beginAttempt(
   );
   // The breaker may have tripped since the withdrawal was leased.
   if (current[0]?.status !== 'pending' || current[0].paused) return null;
+  if (!(await isBacked(tx, params.withdrawal))) return null;
 
   const { rows } = await tx.query<AttemptRow>(
     `INSERT INTO withdrawal_attempts
@@ -449,10 +469,7 @@ export async function attemptFate(
   attempt: Attempt,
 ): Promise<AttemptFate> {
   const { rows } = await db.query<{ ingested: boolean; proven: boolean }>(
-    `SELECT c.ledger_seq >= $3 AS ingested,
-            EXISTS (SELECT 1 FROM reconciliations r
-                     WHERE r.tenant_id = $1 AND r.asset_id = $2
-                       AND r.status = 'ok' AND r.ledger_seq >= $3) AS proven
+    `SELECT c.ledger_seq >= $3 AS ingested, books_proven($1, $2, $3) AS proven
        FROM ingest_cursor c
       WHERE c.tenant_id = $1 AND c.stream = 'main'`,
     [withdrawal.tenantId, withdrawal.assetId, attempt.expirationLedger],
@@ -565,7 +582,7 @@ export async function settleWithdrawal(
     tx_hash: params.txHash,
     ledger: params.ledgerSeq,
   });
-  await tx.query(`SELECT pg_notify('muxledger_settled', $1)`, [w.tenantId]);
+  await tx.query(`SELECT pg_notify('muxledger_settled', $1)`, [`${w.tenantId}/${w.assetId}`]);
 }
 
 function webhookData(w: Withdrawal): Record<string, unknown> {

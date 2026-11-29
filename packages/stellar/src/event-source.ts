@@ -2,7 +2,7 @@ import { Address, xdr } from '@stellar/stellar-sdk';
 import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
 import { cursorScannedThrough, parseEventId } from './event-id.js';
 import type { RawEvent, RpcClient, TopicFilter } from './rpc.js';
-import { extractAuthNonces } from './transaction.js';
+import { spentNonces } from './transaction.js';
 
 /** A contract event, not yet interpreted. */
 export interface ContractEvent {
@@ -38,10 +38,10 @@ export interface EventSource {
   /** Reads the next page after `cursor`. */
   read(cursor: string, filters: TopicFilter[], signal?: AbortSignal): Promise<EventPage>;
   /**
-   * Nonces of the authorization entries that `account` contributed to a
-   * transaction, or null if the source does not know the transaction (yet).
+   * Nonces that authorizations of `account` spent in a transaction, or null if the source
+   * does not know the transaction (yet).
    */
-  authNonces(
+  spentNonces(
     txHash: string,
     ledger: number,
     account: string,
@@ -160,10 +160,10 @@ export class RpcEventSource implements EventSource {
     };
   }
 
-  async authNonces(txHash: string, _ledger: number, account: string, signal?: AbortSignal) {
+  async spentNonces(txHash: string, _ledger: number, account: string, signal?: AbortSignal) {
     const tx = await this.#rpc.getTransaction(txHash, signal);
-    if (!tx.envelopeXdr) return null;
-    return extractAuthNonces(tx.envelopeXdr, account);
+    if (tx.status !== 'SUCCESS' || !tx.resultMetaXdr) return null;
+    return spentNonces(tx.resultMetaXdr, account);
   }
 }
 

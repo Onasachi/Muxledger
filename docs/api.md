@@ -162,24 +162,28 @@ on top of `amount`, only if the payout succeeds. The answer comes at once with s
 | `confirmed` | Seen on-chain. Final.                                      |
 | `failed`    | Will not happen. The hold is released. Final.              |
 
+`tx_hash` appears once a transaction was sent, if it is known, and is final when the payout is
+`confirmed`.
+
 `submitted` usually lasts a few seconds. If something goes wrong on the way, it lasts until
 the signature has expired and the outcome is certain: some minutes, or longer while payouts
 are paused or the books do not match the chain. Do not pay a customer some other way in the
 meantime.
 
-| `error.code` of a failed payout |                                                                              |
-| ------------------------------- | ---------------------------------------------------------------------------- |
-| `destination_not_found`         | The account does not exist                                                   |
-| `destination_no_trustline`      | The destination does not hold this asset                                     |
-| `destination_limit`             | It cannot hold this amount                                                   |
-| `not_authorized`                | The issuer has not authorized one side                                       |
-| `transfer_limit_exceeded`       | Above the on-chain limit per transfer                                        |
-| `window_limit_exceeded`         | Above what is left of the on-chain rolling limit                             |
-| `destination_not_allowed`       | Not on the on-chain allow-list                                               |
-| `simulation_failed`             | Refused before it was signed; see the message                                |
-| `rejected`, `failed_on_chain`   | Signed several times, refused or failed on-chain every time; see the message |
-| `not_landed`                    | Signed several times, never landed                                           |
-| `cancelled`                     | By an operator, before it was signed                                         |
+| `error.code` of a failed payout |                                                                                                   |
+| ------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `destination_not_found`         | The account does not exist, or no contract lives at that address on this network                  |
+| `destination_requires_memo`     | The account asks for a memo (SEP-29), which a contract call cannot carry. Use its `M...` address. |
+| `destination_no_trustline`      | The destination does not hold this asset                                                          |
+| `destination_limit`             | It cannot hold this amount                                                                        |
+| `not_authorized`                | The issuer has not authorized one side                                                            |
+| `transfer_limit_exceeded`       | Above the on-chain limit per transfer                                                             |
+| `window_limit_exceeded`         | Above what is left of the on-chain rolling limit                                                  |
+| `destination_not_allowed`       | Not on the on-chain allow-list                                                                    |
+| `simulation_failed`             | Refused before it was signed; see the message                                                     |
+| `rejected`, `failed_on_chain`   | Signed several times, refused or failed on-chain every time; see the message                      |
+| `not_landed`                    | Signed several times, never landed                                                                |
+| `cancelled`                     | By an operator, before it was signed                                                              |
 
 Paying another customer of the same pool is refused with `use_internal_transfer`.
 

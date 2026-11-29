@@ -49,6 +49,7 @@ export interface GetTransactionResult {
   ledger?: number;
   envelopeXdr?: string;
   resultXdr?: string;
+  resultMetaXdr?: string;
   diagnosticEventsXdr?: string[];
 }
 

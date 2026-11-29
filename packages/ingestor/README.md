@@ -26,7 +26,7 @@ const sink: IngestSink = {
 
 await new Ingestor({
   source: new RpcEventSource({ rpc: new RpcClient({ url: liveRpc }) }),
-  backfill: new LedgerMetaSource({ rpc: new RpcClient({ url: archiveRpc }), networkPassphrase }),
+  backfill: new LedgerMetaSource({ rpc: new RpcClient({ url: archiveRpc }) }),
   sink,
   onError: (error, retryInMs) => console.error(error, retryInMs),
 }).run(signal);
@@ -39,6 +39,7 @@ deposit.
 **`mode: 'incoming'`** watches tokens of any contract, skips what it does not understand, and skips
 ahead when it falls behind. For telling people that they sent the wrong thing.
 
-For outgoing events, `authNonces` holds the nonces with which the account authorized the transaction.
+For outgoing events, `spentNonces` holds the nonces that the account's authorizations spent in the
+transaction, read from its effects. (Not from its envelope, which can carry any.)
 Match your own payouts by those and not by transaction hash: anyone can land an authorization you
 signed.

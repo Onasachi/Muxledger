@@ -23,7 +23,7 @@ IDs are `bigint`. They are 64 bits wide and do not fit a JavaScript number.
 | `token-event`                   | Decodes `transfer`, `mint`, `burn` and `clawback` of Stellar Asset Contracts, with `to_muxed_id`   |
 | `event-source`, `ledger-source` | Reads events from `getEvents`, or from whole ledgers when the window has passed, with the same IDs |
 | `event-id`                      | Positions in the event stream                                                                      |
-| `transaction`                   | Reads the authorization nonces out of any envelope, fee bumps included                             |
+| `transaction`                   | Reads which authorization nonces a transaction spent                                               |
 | `smart-account`                 | Rules, authorization entries and digests of OpenZeppelin smart accounts                            |
 | `payment`                       | Builds a payment to a `W...` address for a wallet to sign                                          |
 | `signer`                        | ed25519 in AWS KMS, Vault transit, or memory; verified before use                                  |

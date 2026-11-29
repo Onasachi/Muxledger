@@ -84,7 +84,7 @@ class FakeSource implements EventSource {
     };
   }
 
-  async authNonces(txHash: string): Promise<bigint[] | null> {
+  async spentNonces(txHash: string): Promise<bigint[] | null> {
     return this.nonces(txHash);
   }
 }
@@ -238,7 +238,7 @@ describe('Ingestor', () => {
       source.nonces = (hash) => (hash === 'tx-5-1' ? [11n, -12n] : null);
       const sink = new FakeSink();
       await new Ingestor({ source, sink }).pollOnce();
-      expect(sink.stored.map((e) => e.authNonces)).toEqual([[11n, -12n], null]);
+      expect(sink.stored.map((e) => e.spentNonces)).toEqual([[11n, -12n], null]);
     });
 
     it('wait until the transaction is available rather than being misjudged', async () => {

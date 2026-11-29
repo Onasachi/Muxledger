@@ -21,7 +21,7 @@ import {
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
-import { endOfLedgerCursor, formatEventId, randomNonce } from '@muxledger/stellar';
+import { endOfLedgerCursor, formatEventId, parseAddress, randomNonce } from '@muxledger/stellar';
 import { hash, Keypair, StrKey } from '@stellar/stellar-sdk';
 
 export const contractId = () => StrKey.encodeContract(randomBytes(32));
@@ -83,7 +83,7 @@ export class Books {
       eventIndex: 0,
       closedAt: new Date(1_800_000_000_000 + this.ledger * 1_000),
       token: this.asset.contract,
-      authNonces: null,
+      spentNonces: null,
     };
     const event = { ...base, ...overrides };
     return {
@@ -142,8 +142,9 @@ export class Books {
     );
   }
 
-  /** Signs an attempt, as the withdrawal worker would. */
+  /** Signs an attempt, as the withdrawal worker would: after the books were proven. */
   async attempt(withdrawal: Withdrawal, ttl = 60) {
+    await this.reconcile();
     const attempt = await this.db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal,
@@ -175,8 +176,9 @@ export class Books {
     return this.event({
       from: this.tenant.account,
       to: withdrawal.destinationBase,
+      toMuxedId: parseAddress(withdrawal.destination).muxedId,
       amount: withdrawal.amount,
-      authNonces: [nonce],
+      spentNonces: [nonce],
       ...overrides,
     });
   }

@@ -33,6 +33,8 @@ export class ChaosRpc {
   oldestLedger = 0;
   /** Answer getEvents with the same page again this many times. */
   repeatPages = 0;
+  /** Tell the next N transfers to this address twice, the second time as another transaction. */
+  inventDeposits: { to: string; count: number } | null = null;
   /** Answer the next N simulations of a transfer with an error of the host. */
   failTransferSimulations = 0;
   /** Silently leave transfers out of this contract out of getEvents. */
@@ -95,6 +97,19 @@ export class ChaosRpc {
         body,
       });
       let text = await upstreamResponse.text();
+      if (call.method === 'getEvents' && this.inventDeposits) {
+        const invent = this.inventDeposits;
+        const to = new Address(invent.to).toScVal().toXdr('base64');
+        const answer = JSON.parse(text) as {
+          result?: { events: { topic: string[]; txHash: string }[] };
+        };
+        for (const event of answer.result?.events ?? []) {
+          if (event.topic[2] !== to || invent.count === 0) continue;
+          invent.count -= 1;
+          answer.result!.events.push({ ...event, txHash: randomBytes(32).toString('hex') });
+        }
+        text = JSON.stringify(answer);
+      }
       if (call.method === 'getEvents' && this.loseTransfersFrom) {
         const from = new Address(this.loseTransfersFrom).toScVal().toXdr('base64');
         const answer = JSON.parse(text) as { result?: { events: { topic: string[] }[] } };

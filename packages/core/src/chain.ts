@@ -1,4 +1,4 @@
-import { endOfLedgerCursor, type TokenEvent } from '@muxledger/stellar';
+import { endOfLedgerCursor, parseAddress, type TokenEvent } from '@muxledger/stellar';
 import type { Asset } from './assets.js';
 import { type Customer, findByMuxedId } from './customers.js';
 import type { Queryable, Tx } from './db.js';
@@ -17,10 +17,10 @@ export interface PoolEvent extends TokenEvent {
   closedAt: Date;
   token: string;
   /**
-   * Nonces of the authorizations the pool contributed to the transaction. Required
-   * for events that take money out of the pool.
+   * Nonces that the pool's authorizations spent in the transaction. Required for events
+   * that take money out of the pool.
    */
-  authNonces: bigint[] | null;
+  spentNonces: bigint[] | null;
 }
 
 export type Booking = 'duplicate' | 'credited' | 'suspense' | 'ignored' | 'settled' | 'unexpected';
@@ -214,26 +214,41 @@ async function bookOutflow(
  * Finds the withdrawal an outflow belongs to, by the nonce its transaction spent.
  *
  * Not by transaction hash: a signed authorization can be landed by anyone, in a
- * transaction whose hash we have never seen.
+ * transaction whose hash we have never seen. And not by what the transaction carried:
+ * authorizations that it did not use can name any nonce.
  */
 async function matchWithdrawal(tx: Tx, tenant: Tenant, asset: Asset, event: PoolEvent) {
-  if (event.authNonces === null) {
-    throw new Error(`missing authorization nonces for outflow ${event.id}`);
+  if (event.spentNonces === null) {
+    throw new Error(`missing nonces for outflow ${event.id}`);
   }
-  if (event.type === 'clawback' || event.authNonces.length === 0) return null;
+  if (event.type === 'clawback' || event.spentNonces.length === 0) return null;
   // Paying the issuer burns, and a burn event does not name the recipient.
   const base = event.type === 'burn' ? asset.issuer : event.to;
-  const { rows } = await tx.query<{ id: string; customer_id: string; attempt_id: string }>(
-    `SELECT w.id, w.customer_id, a.id AS attempt_id
+  const { rows } = await tx.query<{
+    id: string;
+    customer_id: string;
+    attempt_id: string;
+    destination: string;
+  }>(
+    `SELECT w.id, w.customer_id, w.destination, a.id AS attempt_id
        FROM withdrawal_attempts a JOIN withdrawals w ON w.id = a.withdrawal_id
       WHERE a.tenant_id = $1 AND a.nonce = ANY($2::bigint[]) AND a.state = 'live'
         AND w.asset_id = $3 AND w.amount = $4 AND w.destination_base = $5
         AND w.status = 'submitted'
-      ORDER BY a.id LIMIT 1
+      ORDER BY a.id
       FOR UPDATE OF w, a`,
-    [tenant.id, event.authNonces.map(String), asset.id, event.amount.toString(), base],
+    [tenant.id, event.spentNonces.map(String), asset.id, event.amount.toString(), base],
   );
-  return rows[0] ?? null;
+  return rows.find((w) => pays(event, w.destination)) ?? null;
+}
+
+/** Whether the event's ID is the one in the address that was to be paid. */
+function pays(event: PoolEvent, destination: string): boolean {
+  // A burn event carries no ID.
+  if (event.type === 'burn') return true;
+  return (
+    !event.hasUnusableMuxedId && event.toMuxedId === (parseAddress(destination).muxedId ?? null)
+  );
 }
 
 // ---------------------------------------------------------------- shared

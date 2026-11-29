@@ -1,12 +1,12 @@
 import {
   balanceEventFilters,
+  checkDestination,
   checkPayout,
   DirectSubmitter,
   decodeTokenEvent,
   type EventSource,
   encodeMuxedContract,
   endOfLedgerCursor,
-  extractAuthNonces,
   hostFunction,
   LedgerMetaSource,
   LocalSigner,
@@ -22,11 +22,19 @@ import {
   signAuthEntry,
   simulateCall,
   sleep,
+  spentNonces,
   transferCall,
   U64_MAX,
   unsignedAuthEntry,
 } from '@muxledger/stellar';
-import { Account, type Keypair, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Keypair,
+  MuxedAccount,
+  Operation,
+  StrKey,
+  TransactionBuilder,
+} from '@stellar/stellar-sdk';
 import { beforeAll, describe, expect, inject, it } from 'vitest';
 import { Chain, type TestAsset, type TestPool } from '../helpers/chain.js';
 
@@ -60,10 +68,9 @@ async function readAll(source: EventSource, from = startLedger) {
 
 const rpcSource = (limit?: number) =>
   new RpcEventSource({ rpc: chain.rpc, ...(limit && { limit }) });
-const metaSource = () =>
-  new LedgerMetaSource({ rpc: chain.rpc, networkPassphrase: chain.networkPassphrase });
+const metaSource = () => new LedgerMetaSource({ rpc: chain.rpc });
 
-async function pay(to: string, amount: bigint) {
+async function authorize(to: string, amount: bigint) {
   const call = transferCall({ token: usd.contract, from: pool.address, to, amount });
   const nonce = randomNonce();
   const entry = await signAuthEntry({
@@ -78,6 +85,11 @@ async function pay(to: string, amount: bigint) {
     signer: new LocalSigner(pool.operator.secret()),
     networkPassphrase: chain.networkPassphrase,
   });
+  return { call, nonce, entry };
+}
+
+async function pay(to: string, amount: bigint) {
+  const { call, nonce, entry } = await authorize(to, amount);
   const submitter = new DirectSubmitter({
     rpc: chain.rpc,
     networkPassphrase: chain.networkPassphrase,
@@ -210,10 +222,28 @@ describe('payouts', () => {
       event: { type: 'transfer', from: pool.address, to: recipient.publicKey(), amount: 7n },
     });
     for (const source of [rpcSource(), metaSource()]) {
-      expect(await source.authNonces(event!.txHash, event!.ledger, pool.address)).toEqual([nonce]);
+      expect(await source.spentNonces(event!.txHash, event!.ledger, pool.address)).toEqual([nonce]);
     }
     const tx = await chain.rpc.getTransaction(event!.txHash);
-    expect(extractAuthNonces(tx.envelopeXdr!, usd.contract)).toEqual([]);
+    expect(spentNonces(tx.resultMetaXdr!, usd.contract)).toEqual([]);
+  });
+
+  it('are not identified by authorizations that merely ride along', async () => {
+    const recipient = await chain.holder(usd, 0n);
+    const used = await authorize(recipient.publicKey(), 3n);
+    const rider = await authorize(recipient.publicKey(), 4n);
+    const from = await chain.rpc.getLatestLedger();
+    const stranger = await chain.fundedAccount();
+    const sent = await chain.sendRaw(stranger, hostFunction(used.call), [rider.entry, used.entry]);
+    expect(sent.status).toBe('SUCCESS');
+    const [event] = await readAll(rpcSource(), from);
+    for (const source of [rpcSource(), metaSource()]) {
+      const spent = await source.spentNonces(sent.hash, event!.ledger, pool.address);
+      expect(spent).toEqual([used.nonce]);
+    }
+    // The other one is still good, once.
+    const later = await chain.sendRaw(stranger, hostFunction(rider.call), [rider.entry]);
+    expect(later.status).toBe('SUCCESS');
   });
 
   it('can go to a W address', async () => {
@@ -237,7 +267,7 @@ describe('payouts', () => {
       ok: true,
       event: { type: 'burn', from: pool.address, amount: 1n },
     });
-    expect(await rpcSource().authNonces(event!.txHash, event!.ledger, pool.address)).toEqual([
+    expect(await rpcSource().spentNonces(event!.txHash, event!.ledger, pool.address)).toEqual([
       nonce,
     ]);
   });
@@ -280,6 +310,39 @@ describe('payouts', () => {
     });
     const { outcome } = await pay(recipient.publicKey(), amount);
     expect(outcome).toMatchObject({ status: 'rejected', code: 'simulation_failed' });
+  });
+});
+
+describe('destinations', () => {
+  const check = (destination: string) =>
+    checkDestination(chain.rpc, destination, chain.networkPassphrase);
+
+  it('that are contracts must exist on this network', async () => {
+    for (const address of [pool.address, encodeMuxedContract(pool.address, 7n), usd.contract]) {
+      expect(await check(address)).toBeNull();
+    }
+    const nowhere = StrKey.encodeContract(Keypair.random().rawPublicKey());
+    expect(await check(nowhere)).toBe('contract_not_found');
+    expect(await check(encodeMuxedContract(nowhere, 7n))).toBe('contract_not_found');
+  });
+
+  it('that ask for a memo are refused, unless their M address says it all', async () => {
+    const exchange = await chain.fundedAccount();
+    const account = exchange.publicKey();
+    const muxed = MuxedAccount.fromAddress(
+      new MuxedAccount(new Account(account, '0'), '42').accountId(),
+      '0',
+    ).accountId();
+    expect(await check(account)).toBeNull();
+    const ask = (value: string | null) =>
+      chain.send(exchange, Operation.manageData({ name: 'config.memo_required', value }));
+    await ask('1');
+    expect(await check(account)).toBe('memo_required');
+    expect(await check(muxed)).toBeNull();
+    await ask('0');
+    expect(await check(account)).toBeNull();
+    await ask(null);
+    expect(await check(account)).toBeNull();
   });
 });
 
