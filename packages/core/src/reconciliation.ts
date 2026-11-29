@@ -1,4 +1,5 @@
 import type { Asset } from './assets.js';
+import { getCursor } from './chain.js';
 import type { Database, Queryable, Tx } from './db.js';
 import type { EventDifference } from './event-audit.js';
 import { type AssetTotals, assetTotals } from './ledger.js';
@@ -154,8 +155,12 @@ async function recordVerdict(
   const events = reading.differences ?? [];
   const fits = reading.onChain === total && errors.length === 0 && events.length === 0;
   const status = fits ? 'ok' : 'mismatch';
-  // Good news about an earlier ledger, from an answer that took long, is no news.
-  if (status === 'ok' && previous && reading.ledgerSeq < previous.ledgerSeq) return previous;
+  // Good news about an earlier ledger, from an answer that took long, is no news. (Unless the
+  // later one has not come yet: an RPC was believed too much, and ingestion was moved back.)
+  if (status === 'ok' && previous && reading.ledgerSeq < previous.ledgerSeq) {
+    const { ledgerSeq: reached } = await getCursor(tx, tenantId, 'main');
+    if (previous.ledgerSeq <= reached) return previous;
+  }
 
   const { rows } = await tx.query<{ id: string }>(
     `INSERT INTO reconciliations

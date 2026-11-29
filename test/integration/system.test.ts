@@ -880,7 +880,7 @@ describe('attacks and crashes', () => {
       );
     await expect(undo()).rejects.toThrow('cancel them first');
     await cancel(id, b);
-    expect(await undo()).toEqual({ fromCustomer: 100n, suspense: 0n });
+    expect(await undo()).toEqual({ fromCustomer: 100n, suspense: 0n, unfunded: [] });
     await balanceIs(thief, 100n, b);
     await system.db.tx((tx) =>
       resumeWithdrawals(tx, b.tenant.id, 'cli:ops', { despiteMismatch: true }),

@@ -41,11 +41,13 @@ Operate
   reconcile <tenant>                  compare books and chain now
   rewind <tenant> --to-ledger N --reason R
                                       read ledgers again, to book events an RPC left out
-  adjust <tenant> --asset A --from F --to T --amount N --reason R
-                                      correct the books (customer ID, fees or suspense)
+  adjust <tenant> --asset A --from F --to T --amount N --reason R [--key K]
+                                      correct the books (customer ID, fees or suspense); once per key
   outflows <tenant> [--limit N]       money that left without being a payout of ours
   event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       undo an event that the chain does not have
+  event reinstate <tenant> <event-id> --direction in|out --reason R
+                                      take that back, if the chain has the event after all
   event accept <tenant> --asset A --through-ledger N --reason R
                                       events were booked right, in ledgers that no RPC has any more
   customer restore <tenant> --ref R --address W..
@@ -76,6 +78,7 @@ const COMMANDS: Record<string, Command> = {
   adjust: ops.adjustBooks,
   outflows: ops.outflows,
   'event void': ops.eventVoid,
+  'event reinstate': ops.eventReinstate,
   'event accept': ops.eventAccept,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,

@@ -75,10 +75,16 @@ muxledger account extend C...  # contracts that are archived come back when used
    ```
 
    A customer who was credited pays it back as far as they still can; the rest is a negative balance in
-   suspense. If the chain has something else in that place, `rewind` to before it afterwards. If the
-   explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it.
-6. If the books of an asset have never matched, not even once, it was listed with a wrong opening
-   balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
+   suspense. The business is told (`event.voided`). Payouts of that customer that are queued have to be
+   cancelled first. Those that are signed already are named: they are not signed again, and when their
+   signatures have expired, `withdrawal fail` takes the money back. A payout that never happened can be
+   undone once its signature has expired. If the chain has something else in that place, `rewind` to
+   before it afterwards. If the
+   explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something was
+   undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
+   and `rewind` to before it.
+6. If the books of an asset have never matched, not even once, although all events are right, it was
+   listed with a wrong opening balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
 7. `muxledger reconcile Acme`. When it says ok: `muxledger withdrawals resume Acme`. It refuses while the
    books are wrong.
 
@@ -132,7 +138,7 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                              |
 | `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                  |
-| `pending`   | nothing                                          | Paused, or the service does not run                                                                                                  |
+| `pending`   | nothing                                          | Paused, or the service does not run, or its money was undone (`event void`): cancel it                                               |
 | `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                    |
 | `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or ingestion was far behind. It fails when nothing that was forgotten can be valid any more. |
 | `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                         |
@@ -244,8 +250,10 @@ chain has not.
    requests with the same idempotency keys, which are refused as `already_paid` with the hash.
 
    ```sh
-   muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12"
+   muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12" --key ab12
    ```
+
+   With a `--key`, asking twice charges once.
 
    **Until that is done these customers have money on the books that they have already received.**
    Nothing but the pause keeps them from asking for it again.

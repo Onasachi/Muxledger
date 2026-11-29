@@ -219,6 +219,20 @@ interface Event<T extends string, D> {
   data: D;
 }
 
+/** An event that only the books or only the chain has. One that they disagree about is there twice. */
+export interface EventDifference {
+  what: 'not_on_chain' | 'not_in_books';
+  event_id: string;
+  ledger: number;
+  tx_hash: string;
+  direction: 'in' | 'out';
+  type: string;
+  from: string | null;
+  to: string | null;
+  amount: Amount;
+  muxed_id: string | null;
+}
+
 export type WebhookEvent =
   | Event<
       'deposit.credited',
@@ -244,6 +258,8 @@ export type WebhookEvent =
         ledger: number;
         withdrawals_paused: boolean;
         errors?: string[];
+        /** What is wrong about events. Then `difference` can be 0. */
+        events?: EventDifference[];
       }
     >
   | Event<
@@ -261,5 +277,29 @@ export type WebhookEvent =
         ledger: number;
         event_id: string;
         withdrawals_paused: boolean;
+      }
+    >
+  | Event<
+      'event.voided',
+      {
+        /** What was reported before, and never happened. */
+        event_id: string;
+        direction: 'in' | 'out';
+        was: 'credited' | 'suspense' | 'settled' | 'unexpected';
+        asset: string;
+        asset_contract: string;
+        amount: Amount;
+        tx_hash: string;
+        ledger: number;
+        muxed_id: string | null;
+        customer_id: string | null;
+        external_ref: string | null;
+        withdrawal_id: string | null;
+        /** Taken back from the customer, and what they could not pay back. */
+        from_customer: Amount;
+        suspense: Amount;
+        /** Payouts that were signed, and that the customer could not have afforded. */
+        unfunded_payouts?: string[];
+        reason: string;
       }
     >;

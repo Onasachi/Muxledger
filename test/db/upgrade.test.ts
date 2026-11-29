@@ -301,3 +301,117 @@ it('a database from before comes through all migrations with everything it had',
   await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
   await admin.end();
 });
+
+it('entries that were numbered out of order before there was an order are no violation', async () => {
+  const name = `upgrade_order_${randomUUID().slice(0, 8)}`;
+  const admin = new pg.Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  const url = new URL(inject('databaseUrl'));
+  url.pathname = `/${name}`;
+  const db = new Database(url.href);
+  const first = await mkdtemp(path.join(tmpdir(), 'migrations-'));
+  const [init] = (await readdir(MIGRATIONS)).sort();
+  await cp(path.join(MIGRATIONS, init!), path.join(first, init!));
+  await migrate(db, first);
+
+  const [tenant, asset, x, y] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const account = contractId();
+  await db.query(`INSERT INTO tenants (id, name, account_c) VALUES ($1, 'A', $2)`, [
+    tenant,
+    account,
+  ]);
+  await db.query(
+    `INSERT INTO ingest_cursor (tenant_id, stream, cursor, ledger_seq) VALUES ($1, 'main', 'c', 1)`,
+    [tenant],
+  );
+  await db.query(
+    `INSERT INTO assets (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger)
+     VALUES ($1, $2, $3, 'USDC', 'G', 7, 1)`,
+    [asset, tenant, contractId()],
+  );
+  const accounts = new Map<string, string>();
+  for (const [key, kind, customer] of [
+    ['fees', 'fees', null],
+    ['x', 'customer', x],
+    ['y', 'customer', y],
+  ] as const) {
+    if (customer) {
+      const id = key === 'x' ? 1n : 2n;
+      await db.query(
+        `INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [customer, tenant, key, id.toString(), encodeMuxedContract(account, id)],
+      );
+    }
+    const id = randomUUID();
+    accounts.set(key, id);
+    await db.query(
+      `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind, customer_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, tenant, asset, kind, customer],
+    );
+  }
+  // Moving fees is a transfer as any other, and needs no chain.
+  const move = async (
+    tx: { query: Database['query'] },
+    id: string,
+    from: string,
+    to: string,
+    amount: number,
+  ) => {
+    const legs = [
+      [accounts.get(from)!, -amount],
+      [accounts.get(to)!, amount],
+    ].sort((p, q) => (p[0]! < q[0]! ? -1 : 1));
+    for (const [on, n] of legs) {
+      await tx.query(
+        `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason,
+                                     ref_type, ref_id)
+         VALUES ($1, $2, $3, $4, 0, 'transfer', 'transfer', $2::uuid::text)`,
+        [tenant, id, on, n],
+      );
+    }
+    await tx.query(
+      `INSERT INTO transfers (id, tenant_id, asset_id, from_customer_id, to_customer_id, amount)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        id,
+        tenant,
+        asset,
+        from === 'fees' ? null : from === 'x' ? x : y,
+        to === 'x' ? x : y,
+        amount,
+      ],
+    );
+  };
+  await db.tx((tx) => move(tx, randomUUID(), 'fees', 'x', 1_000));
+  // One transfer holds the locks, and another arrives before it has posted. It is numbered
+  // first, and booked second.
+  let arriving: Promise<unknown> = Promise.resolve();
+  await db.tx(async (tx) => {
+    await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE', [
+      [accounts.get('x'), accounts.get('y')],
+    ]);
+    arriving = db.tx((other) => move(other, randomUUID(), 'fees', 'x', 50));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await move(tx, randomUUID(), 'x', 'y', 300);
+  });
+  await arriving;
+  const { rows } = await db.query<{ balance_after: string }>(
+    'SELECT balance_after FROM ledger_entries WHERE account_id = $1 ORDER BY id',
+    [accounts.get('x')],
+  );
+  expect(rows.map((r) => r.balance_after)).toEqual(['1000', '750', '700']);
+
+  await migrate(db, MIGRATIONS);
+  expect(await checkInvariants(db)).toEqual([]);
+  const { rows: ordered } = await db.query<{ first: string; last: string }>(
+    'SELECT first_ordered_entry() AS first, max(id) AS last FROM ledger_entries',
+  );
+  expect(Number(ordered[0]!.first)).toBeLessThanOrEqual(Number(ordered[0]!.last) + 1);
+  expect(Number(ordered[0]!.first)).toBeGreaterThan(1);
+  await db.close();
+  await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+  await admin.end();
+});

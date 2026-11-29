@@ -64,7 +64,9 @@ export async function createTenant(
   await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
   for (const stream of ['main', 'unlisted']) {
     await tx.query(
-      'INSERT INTO ingest_cursor (tenant_id, stream, cursor, ledger_seq) VALUES ($1, $2, $3, $4)',
+      `INSERT INTO ingest_cursor
+         (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at)
+       VALUES ($1, $2, $3, $4, $4, now())`,
       [id, stream, endOfLedgerCursor(params.startLedger), params.startLedger],
     );
   }
@@ -215,6 +217,9 @@ export async function resumeWithdrawals(
   actor: Actor,
   options: { despiteMismatch?: boolean } = {},
 ): Promise<boolean> {
+  // What stopped them may not be all there is, by the time they are started again.
+  const { withdrawalsPausedAt: seen } = await getTenant(tx, tenantId);
+  if (!seen) return false;
   const { rows: wrong } = await tx.query<{ code: string }>(
     `SELECT a.code FROM assets a CROSS JOIN LATERAL (
        SELECT status FROM reconciliations r
@@ -233,10 +238,13 @@ export async function resumeWithdrawals(
   }
   const { rowCount } = await tx.query(
     `UPDATE tenants SET withdrawals_paused_at = NULL, withdrawals_paused_reason = NULL
-     WHERE id = $1 AND withdrawals_paused_at IS NOT NULL`,
-    [tenantId],
+      WHERE id = $1 AND date_trunc('milliseconds', withdrawals_paused_at) = $2`,
+    [tenantId, seen],
   );
-  if (!rowCount) return false;
+  if (!rowCount) {
+    const { withdrawalsPausedReason: reason } = await getTenant(tx, tenantId);
+    throw new LedgerError('withdrawals_paused', 'payouts were stopped again meanwhile', { reason });
+  }
   await audit(tx, tenantId, {
     actor,
     action: 'withdrawals.resumed',

@@ -22,6 +22,7 @@ import {
   setWebhook,
   updateTenant,
 } from '@muxledger/core';
+import { Reconciler } from '@muxledger/reconciler';
 import {
   assetContractId,
   formatAsset,
@@ -32,6 +33,7 @@ import {
   SAC_DECIMALS,
 } from '@muxledger/stellar';
 import { checkWebhookUrl } from '@muxledger/webhooks';
+import pino from 'pino';
 import { parse, UsageError } from '../args.js';
 import { headers, read, required } from '../config.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
@@ -196,36 +198,52 @@ export const assetAdd: Command = async (argv) => {
 /** Corrects an opening balance that was wrong from the beginning. */
 export const assetCorrectOpening: Command = async (argv) => {
   const { options, args } = parse(argv, { reason: {} }, ['tenant', 'asset']);
-  const { networkPassphrase } = chain();
+  const { rpc, networkPassphrase } = await connect('reconcile');
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const asset = await resolveAsset(db, tenant.id, args.asset);
+    // Compares the events as well. If they are right and the total is not, it never was.
+    const reconciler = new Reconciler({
+      db,
+      rpc,
+      networkPassphrase,
+      logger: pino({ level: 'silent' }),
+    });
+    const now = await reconciler.reconcileAsset(asset);
+    if (now.status === 'ok') return print('the books match the chain; nothing to correct');
+    if (now.status !== 'mismatch') {
+      throw new UsageError(`cannot compare with the chain at the moment: ${now.status}`);
+    }
+    if (now.difference === 0n || now.detail['events'] || now.detail['errors']) {
+      throw new UsageError('it is not the opening balance that is wrong; see reconcile');
+    }
     // Two opinions, if there are two to be had.
-    const differences: bigint[] = [];
-    for (const use of ['live', 'reconcile'] as const) {
-      const { rpc } = await connect(use);
-      const balance = await readTokenBalance(
-        rpc,
-        asset.contract,
-        tenant.account,
-        networkPassphrase,
-      );
-      const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
-      if (ledgerSeq < balance.ledger) {
-        throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not at ${balance.ledger} yet`);
-      }
-      const total = await ledgerTotalAt(db, tenant.id, asset.id, balance.ledger);
-      differences.push(balance.amount - total);
-    }
-    const [difference] = differences as [bigint, bigint];
-    if (differences.some((d) => d !== difference)) {
-      throw new UsageError(`the RPCs do not agree: ${differences.join(' and ')}`);
-    }
-    if (difference === 0n) return print('the books match the chain; nothing to correct');
-    await db.tx((tx) =>
-      correctOpening(tx, asset, { difference, reason: options.reason, actor: operator() }),
+    const other = await connect('live');
+    const balance = await readTokenBalance(
+      other.rpc,
+      asset.contract,
+      tenant.account,
+      networkPassphrase,
     );
-    print({ asset: asset.code, corrected_by: difference });
+    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+    if (ledgerSeq < balance.ledger) {
+      throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not at ${balance.ledger} yet`);
+    }
+    const total = await ledgerTotalAt(db, tenant.id, asset.id, balance.ledger);
+    if (balance.amount - total !== now.difference) {
+      throw new UsageError(
+        `the RPCs do not agree: ${now.difference} and ${balance.amount - total}`,
+      );
+    }
+    const correctedBy = await db.tx((tx) =>
+      correctOpening(tx, asset, {
+        onChain: now.onChain,
+        ledgerSeq: now.ledgerSeq,
+        reason: options.reason,
+        actor: operator(),
+      }),
+    );
+    print({ asset: asset.code, corrected_by: correctedBy });
   });
 };
 

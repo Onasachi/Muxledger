@@ -136,13 +136,14 @@ async function bookInflow(
   prepared: Prepared,
 ): Promise<Booking> {
   const { customer, status, detail } = attribute(asset, event, prepared);
-  const rowId = await record(tx, tenant, asset, event, 'in', {
+  const recorded = await record(tx, tenant, asset, event, 'in', {
     status,
     detail,
     customerId: customer?.id ?? null,
   });
-  if (!rowId) return 'duplicate';
+  if (!recorded) return 'duplicate';
   if (status === 'ignored') return 'ignored';
+  const { row: rowId, subject } = recorded;
 
   const account = (owner: string) => prepared.accounts.get(accountKey(asset.id, owner))!;
   await post(tx, {
@@ -164,7 +165,7 @@ async function bookInflow(
       tenant.id,
       'deposit.credited',
       { customer_id: customer.id, external_ref: customer.externalRef, ...data },
-      event.id,
+      subject,
     );
   } else {
     await enqueue(
@@ -172,7 +173,7 @@ async function bookInflow(
       tenant.id,
       'deposit.suspense',
       { suspense_id: event.id, reason: detail, ...data },
-      event.id,
+      subject,
     );
   }
   return status;
@@ -204,21 +205,22 @@ async function bookOutflow(
   prepared: Prepared,
 ): Promise<Booking> {
   if (event.ledger <= asset.openingLedger || event.amount <= 0n) {
-    const id = await record(tx, tenant, asset, event, 'out', {
+    const recorded = await record(tx, tenant, asset, event, 'out', {
       status: 'ignored',
       detail: event.amount <= 0n ? 'zero_amount' : 'before_opening',
     });
-    return id ? 'ignored' : 'duplicate';
+    return recorded ? 'ignored' : 'duplicate';
   }
 
   const match = await matchWithdrawal(tx, tenant, asset, event);
-  const rowId = await record(tx, tenant, asset, event, 'out', {
+  const recorded = await record(tx, tenant, asset, event, 'out', {
     status: match ? 'settled' : 'unexpected',
     detail: match ? null : event.type,
     withdrawalId: match?.id ?? null,
     customerId: match?.customer_id ?? null,
   });
-  if (!rowId) return 'duplicate';
+  if (!recorded) return 'duplicate';
+  const { row: rowId, subject } = recorded;
 
   if (match) {
     await settleWithdrawal(tx, {
@@ -260,7 +262,7 @@ async function bookOutflow(
       ledger: event.ledger,
       event_id: event.id,
     },
-    subject: event.id,
+    subject,
   });
   return 'unexpected';
 }
@@ -326,8 +328,8 @@ async function record(
     customerId?: string | null;
     withdrawalId?: string | null;
   },
-): Promise<string | null> {
-  const { rows } = await tx.query<{ id: string }>(
+): Promise<{ row: string; subject: string } | null> {
+  const { rows } = await tx.query<{ id: string; undone: string }>(
     `INSERT INTO chain_events
        (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
         token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail,
@@ -337,10 +339,14 @@ async function record(
       WHERE NOT EXISTS (
         SELECT 1 FROM chain_events v
          WHERE v.tenant_id = $1 AND v.event_id = $2 AND v.direction = $3 AND v.status = 'void'
-           AND v.tx_hash = $6 AND v.token_c = $9 AND v.amount = $13
-           AND v.to_muxed_id IS NOT DISTINCT FROM $14)
+           AND NOT v.void_lifted AND v.event_type = $4 AND v.tx_hash = $6 AND v.token_c = $9
+           AND v.from_addr IS NOT DISTINCT FROM $11 AND v.to_addr IS NOT DISTINCT FROM $12
+           AND v.amount = $13 AND v.to_muxed_id IS NOT DISTINCT FROM $14
+           AND v.spent_nonces IS NOT DISTINCT FROM $20)
      ON CONFLICT DO NOTHING
-     RETURNING id`,
+     RETURNING id, (SELECT count(*) FROM chain_events v
+                     WHERE v.tenant_id = $1 AND v.event_id = $2 AND v.direction = $3
+                       AND v.status = 'void') AS undone`,
     [
       tenant.id,
       event.id,
@@ -364,8 +370,13 @@ async function record(
       direction === 'out' ? (event.spentNonces ?? []).map(String) : null,
     ],
   );
-  if (!rows[0]) await assertSame(tx, tenant, event, direction);
-  return rows[0]?.id ?? null;
+  if (!rows[0]) {
+    await assertSame(tx, tenant, event, direction);
+    return null;
+  }
+  // What is booked after it was undone is news.
+  const { id, undone } = rows[0];
+  return { row: id, subject: undone === '0' ? event.id : `${event.id}/${undone}` };
 }
 
 /** An event that is read again is the one that was booked, or somebody is wrong about it. */
@@ -443,6 +454,12 @@ export async function getCursor(
   };
 }
 
+/** No Stellar network closes ledgers faster than this, by far. */
+const MAX_LEDGERS_PER_SECOND = 3;
+const LEDGER_SLACK = 20;
+/** The most that can have closed since the tip last moved. (Clocks can be set back.) */
+const PASSED = `${MAX_LEDGERS_PER_SECOND} * GREATEST(0, EXTRACT(EPOCH FROM now() - advanced_at))`;
+
 /** Ledgers that ingestion is behind when something is out of the ordinary. */
 export const FAR_BEHIND = 20;
 
@@ -472,6 +489,10 @@ export async function advanceCursor(
                                ELSE advanced_at END,
             latest_closed_at = CASE WHEN latest_ledger IS NULL OR latest_ledger <= $6 THEN $7
                                     ELSE latest_closed_at END,
+            -- What was not used of the time that passed, up to a little.
+            slack = CASE WHEN latest_ledger < $6
+                         THEN LEAST(${LEDGER_SLACK}, slack + ${PASSED} - ($6 - latest_ledger))
+                         ELSE slack END,
             latest_ledger = GREATEST(latest_ledger, $6)
       WHERE tenant_id = $1 AND stream = $2 AND cursor = $3`,
     [
@@ -487,10 +508,6 @@ export async function advanceCursor(
   return rowCount === 1;
 }
 
-/** No Stellar network closes ledgers faster than this, by far. */
-const MAX_LEDGERS_PER_SECOND = 3;
-const LEDGER_SLACK = 20;
-
 /**
  * Refuses progress that cannot be. An RPC that serves another network, or that makes things
  * up, would otherwise move ingestion past ledgers that have not closed yet, and what
@@ -505,9 +522,9 @@ export async function assertPlausible(
     throw new Error(`the RPC is at ledger ${batch.latestLedger}, and served ${batch.ledger}`);
   }
   const { rows } = await db.query<{ most: string | null }>(
-    `SELECT floor(latest_ledger + $2 * EXTRACT(EPOCH FROM now() - advanced_at) + $3) AS most
+    `SELECT floor(latest_ledger + ${PASSED} + slack) AS most
        FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
-    [tenantId, MAX_LEDGERS_PER_SECOND, LEDGER_SLACK],
+    [tenantId],
   );
   const most = rows[0]?.most;
   if (most && batch.latestLedger > Number(most)) {
@@ -520,16 +537,35 @@ export async function assertPlausible(
 /**
  * Moves ingestion back, so that it reads ledgers again. Events that were booked before are
  * recognised as duplicates; events that were missed are booked. Afterwards the events of
- * these ledgers are compared with the chain again.
+ * these ledgers are compared with the chain again, and what was found about them before, good
+ * or bad, does not count any more.
+ *
+ * @param tip where the chain is, if it has to be said again: an RPC may have claimed too much
  */
-export async function rewindCursor(tx: Tx, tenantId: string, toLedger: number): Promise<boolean> {
+export async function rewindCursor(
+  tx: Tx,
+  tenantId: string,
+  toLedger: number,
+  tip?: number,
+): Promise<boolean> {
   const { rowCount } = await tx.query(
-    `UPDATE ingest_cursor SET cursor = $2, ledger_seq = $3
+    `UPDATE ingest_cursor
+        SET cursor = $2, ledger_seq = $3,
+            latest_ledger = COALESCE($4, latest_ledger),
+            advanced_at = CASE WHEN $4 IS NULL THEN advanced_at ELSE now() END,
+            behind_ledger = LEAST(behind_ledger, COALESCE($4, behind_ledger))
       WHERE tenant_id = $1 AND stream = 'main' AND ledger_seq > $3`,
-    [tenantId, endOfLedgerCursor(toLedger), toLedger],
+    [tenantId, endOfLedgerCursor(toLedger), toLedger, tip ?? null],
   );
-  if (rowCount) await compareAgain(tx, tenantId, toLedger);
-  return rowCount === 1;
+  if (!rowCount) return false;
+  await compareAgain(tx, tenantId, toLedger);
+  await tx.query(
+    `UPDATE books_proofs SET ledger_seq = LEAST(ledger_seq, $2),
+                             refuted_ledger = LEAST(refuted_ledger, $2)
+      WHERE tenant_id = $1 AND (ledger_seq > $2 OR refuted_ledger > $2)`,
+    [tenantId, toLedger],
+  );
+  return true;
 }
 
 export async function recordIngestError(

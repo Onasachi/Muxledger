@@ -281,7 +281,8 @@ export async function sendingStopped(db: Queryable, withdrawalId: string): Promi
   const { rows } = await db.query<{ reason: string | null }>(
     `SELECT CASE WHEN t.withdrawals_paused_at IS NOT NULL THEN 'payouts are paused'
                  WHEN NOT a.enabled THEN 'the asset is disabled'
-                 WHEN c.status <> 'active' THEN 'the customer is disabled' END AS reason
+                 WHEN c.status <> 'active' THEN 'the customer is disabled'
+                 WHEN w.unfunded > 0 THEN 'its money never arrived' END AS reason
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -318,7 +319,7 @@ export async function leaseWithdrawals(
                  AND (x.lease_until IS NULL OR x.lease_until < now())
                  AND (x.status = 'submitted'
                       OR (t.withdrawals_paused_at IS NULL AND a.enabled
-                          AND c.status = 'active'))
+                          AND c.status = 'active' AND x.unfunded = 0))
                ORDER BY x.next_attempt_at, x.id
                LIMIT $1
                  FOR UPDATE OF x SKIP LOCKED
@@ -443,7 +444,7 @@ export async function beginAttempt(
     // The shared locks make whoever pauses or disables wait for signatures under way, so
     // that afterwards there are none.
     `SELECT w.status, t.withdrawals_paused_at IS NOT NULL
-              OR NOT a.enabled OR c.status <> 'active' AS stopped
+              OR NOT a.enabled OR c.status <> 'active' OR w.unfunded > 0 AS stopped
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -651,10 +652,11 @@ export async function failWithdrawal(
   );
   if (!before[0]) return 'not_pending';
   const refusal = await mayHaveBeenMade(tx, before[0].tenant_id, BigInt(before[0].nonce), unmade);
-  const { rows } = await tx.query<{ status: WithdrawalStatus; tenant_id: string }>(
-    'SELECT status, tenant_id FROM withdrawals WHERE id = $1 FOR UPDATE',
-    [id],
-  );
+  const { rows } = await tx.query<{
+    status: WithdrawalStatus;
+    tenant_id: string;
+    unfunded: string;
+  }>('SELECT status, tenant_id, unfunded FROM withdrawals WHERE id = $1 FOR UPDATE', [id]);
   if (rows[0]?.status !== 'pending') return 'not_pending';
   if (await liveAttempt(tx, id)) return 'not_pending';
   if (refusal) return refusal;
@@ -665,6 +667,7 @@ export async function failWithdrawal(
     [id, failure.code, failure.message.slice(0, 500)],
   );
   const withdrawal = await getWithdrawal(tx, rows[0].tenant_id, id);
+  await takeBack(tx, withdrawal, BigInt(rows[0].unfunded));
   await enqueue(
     tx,
     withdrawal.tenantId,
@@ -676,6 +679,25 @@ export async function failWithdrawal(
     withdrawal.id,
   );
   return 'failed';
+}
+
+/** Of a hold that was released, what had never arrived goes to where its loss was booked. */
+async function takeBack(tx: Tx, withdrawal: Withdrawal, unfunded: bigint): Promise<void> {
+  if (unfunded === 0n) return;
+  const { tenantId, assetId, accountId: account } = withdrawal;
+  const available = await lockAvailable(tx, account);
+  const amount = available < unfunded ? available : unfunded;
+  if (amount <= 0n) return;
+  await post(tx, {
+    tenantId,
+    reason: 'void',
+    refType: 'withdrawal',
+    refId: withdrawal.id,
+    legs: [
+      { account, amount: -amount },
+      { account: await accountId(tx, { tenantId, assetId, kind: 'suspense' }), amount },
+    ],
+  });
 }
 
 /**

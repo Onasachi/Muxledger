@@ -199,6 +199,7 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 | `withdrawal.failed`       | A payout will not happen                                                                                                                                        |
 | `reconciliation.mismatch` | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                       |
 | `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours. |
+| `event.voided`            | A deposit or a payout that was reported before never happened, and an operator undid it. What really happened instead is reported as usual.                     |
 
 ```json
 {

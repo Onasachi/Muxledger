@@ -7,7 +7,8 @@ export type WebhookEventType =
   | 'withdrawal.confirmed'
   | 'withdrawal.failed'
   | 'reconciliation.mismatch'
-  | 'outflow.unexpected';
+  | 'outflow.unexpected'
+  | 'event.voided';
 
 export interface WebhookEvent {
   id: string;

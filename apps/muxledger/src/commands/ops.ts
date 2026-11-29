@@ -2,6 +2,7 @@ import {
   acceptEvents,
   adjust,
   audit,
+  type BookedEvent,
   booksDigest,
   checkInvariants,
   comparedThrough,
@@ -18,10 +19,12 @@ import {
   noticeLineage,
   parseAmount,
   pinNetwork,
+  reinstateEvent,
   resolveAsset,
   rewindCursor,
   migrate as runMigrations,
   spentBy,
+  type Tenant,
   voidEvent,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
@@ -29,6 +32,7 @@ import {
   decodeTokenEvent,
   findEvent,
   LedgerMetaSource,
+  RpcEventSource,
   readContextRules,
   readContractInstance,
   readGuardians,
@@ -106,9 +110,11 @@ export const reconcile: Command = async (argv) => {
 
 /** Corrects the books with a new entry. */
 export const adjustBooks: Command = async (argv) => {
-  const { options, args } = parse(argv, { asset: {}, from: {}, to: {}, amount: {}, reason: {} }, [
-    'tenant',
-  ]);
+  const { options, args } = parse(
+    argv,
+    { asset: {}, from: {}, to: {}, amount: {}, reason: {}, key: { optional: true } },
+    ['tenant'],
+  );
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const amount = parseAmount(options.amount);
@@ -121,6 +127,7 @@ export const adjustBooks: Command = async (argv) => {
           amount,
           reason: options.reason,
           actor: operator(),
+          ...(options.key && { key: options.key }),
         }),
       ),
     );
@@ -149,8 +156,11 @@ export const rewind: Command = async (argv) => {
       );
     }
     const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+    // Whatever has been claimed before, this is where the chain is.
+    const tip = await (await connect('reconcile')).rpc.getLatestLedger();
+    if (toLedger > tip) throw new UsageError(`the chain is at ledger ${tip}`);
     const moved = await db.tx(async (tx) => {
-      const ok = await rewindCursor(tx, tenant.id, toLedger);
+      const ok = await rewindCursor(tx, tenant.id, toLedger, tip);
       if (ok) {
         await audit(tx, tenant.id, {
           actor: operator(),
@@ -165,6 +175,41 @@ export const rewind: Command = async (argv) => {
   });
 };
 
+/** What the chain has in the place of an event that was booked. */
+async function lookUp(
+  tenant: Tenant,
+  booked: BookedEvent,
+): Promise<'same' | 'other' | 'other_nonces' | 'nothing'> {
+  const { rpc } = await connect('reconcile');
+  const found = await findEvent(rpc, tenant.account, {
+    id: booked.eventId,
+    token: booked.token,
+  });
+  if (!found) return 'nothing';
+  const decoded = decodeTokenEvent(found.topics, found.data);
+  const same =
+    decoded.ok &&
+    found.txHash === booked.txHash &&
+    decoded.event.type === booked.type &&
+    decoded.event.from === booked.from &&
+    decoded.event.to === booked.to &&
+    decoded.event.amount === booked.amount &&
+    decoded.event.toMuxedId === booked.toMuxedId;
+  if (!same) return 'other';
+  if (booked.direction === 'in' || !booked.spentNonces) return 'same';
+  const source = new RpcEventSource({ rpc });
+  const nonces = await source.spentNonces(booked.txHash, booked.ledger, tenant.account);
+  const set = (list: bigint[]) => [...new Set(list)].sort().join();
+  return nonces && set(nonces) !== set(booked.spentNonces) ? 'other_nonces' : 'same';
+}
+
+const signatureLedgers = () => Number(read(process.env, 'WITHDRAWAL_AUTH_TTL_LEDGERS') ?? 60);
+
+function parseDirection(value: string): 'in' | 'out' {
+  if (value !== 'in' && value !== 'out') throw new UsageError('--direction must be in or out');
+  return value;
+}
+
 /**
  * Undoes an event that never happened. The chain is asked first, through the RPC that
  * balances are read from: what it knows cannot be undone.
@@ -175,10 +220,8 @@ export const eventVoid: Command = async (argv) => {
     { direction: {}, reason: {}, unverified: { default: 'no' } },
     ['tenant', 'event-id'],
   );
-  const { direction, reason } = options;
-  if (direction !== 'in' && direction !== 'out') {
-    throw new UsageError('--direction must be in or out');
-  }
+  const direction = parseDirection(options.direction);
+  const { reason } = options;
   const eventId = args['event-id'];
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
@@ -186,34 +229,57 @@ export const eventVoid: Command = async (argv) => {
     if (!booked) throw new UsageError('no such event');
     let note = '';
     if (options.unverified !== 'yes') {
-      const { rpc } = await connect('reconcile');
-      const found = await findEvent(rpc, tenant.account, {
-        id: eventId,
-        token: booked.token,
-      });
-      const decoded = found && decodeTokenEvent(found.topics, found.data);
-      const same =
-        decoded?.ok &&
-        found?.txHash === booked.txHash &&
-        decoded.event.type === booked.type &&
-        decoded.event.from === booked.from &&
-        decoded.event.to === booked.to &&
-        decoded.event.amount === booked.amount &&
-        decoded.event.toMuxedId === booked.toMuxedId;
-      if (same) throw new UsageError('the chain has this event, so it cannot be undone');
-      if (found) {
+      const found = await lookUp(tenant, booked);
+      if (found === 'same') {
+        throw new UsageError('the chain has this event, so it cannot be undone');
+      }
+      if (found !== 'nothing') {
         note = `the chain has something else there; rewind to ledger ${booked.ledger - 1} to book it`;
       }
     }
     const moved = await db.tx((tx) =>
-      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator() }),
+      voidEvent(tx, tenant.id, {
+        eventId,
+        direction,
+        reason,
+        actor: operator(),
+        signatureLedgers: signatureLedgers(),
+      }),
     );
     print({
       event_id: eventId,
       taken_from_customer: moved.fromCustomer,
       moved_to_suspense: moved.suspense,
+      ...(moved.unfunded.length > 0 && {
+        payouts_without_money: moved.unfunded,
+        what_to_do: 'cancel them with withdrawal fail once their signatures have expired',
+      }),
       ...(note && { note }),
     });
+  });
+};
+
+/** Takes back that an event was undone, if the chain has it after all. */
+export const eventReinstate: Command = async (argv) => {
+  const { options, args } = parse(argv, { direction: {}, reason: {} }, ['tenant', 'event-id']);
+  const direction = parseDirection(options.direction);
+  const eventId = args['event-id'];
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const booked = await getBookedEvent(db, tenant.id, eventId, direction);
+    if (!booked) throw new UsageError('no such event');
+    if ((await lookUp(tenant, booked)) !== 'same') {
+      throw new UsageError('the chain does not have this event as it was booked');
+    }
+    const { ledger } = await db.tx((tx) =>
+      reinstateEvent(tx, tenant.id, {
+        eventId,
+        direction,
+        reason: options.reason,
+        actor: operator(),
+      }),
+    );
+    print({ event_id: eventId, note: `rewind to ledger ${ledger - 1} to book it` });
   });
 };
 
@@ -268,10 +334,11 @@ export const withdrawalFail: Command = async (argv) => {
       );
     }
     await caughtUp(db, tenant.id, elsewhere ? elsewhere.ledger : ledger);
-    const signatureLedgers = Number(read(process.env, 'WITHDRAWAL_AUTH_TTL_LEDGERS') ?? 60);
     const result = await db.tx(async (tx) => {
       const failure = { code: 'cancelled', message: options.reason };
-      const unmade = elsewhere ? 'spent_elsewhere' : { unspentAt: ledger, signatureLedgers };
+      const unmade = elsewhere
+        ? 'spent_elsewhere'
+        : { unspentAt: ledger, signatureLedgers: signatureLedgers() };
       const outcome = await failWithdrawal(tx, id, failure, unmade);
       if (outcome === 'failed') {
         await audit(tx, tenant.id, {
@@ -286,7 +353,7 @@ export const withdrawalFail: Command = async (argv) => {
     if (result === 'failed') return print('cancelled');
     if (result === 'replaced') await noticeLineage(db, ledger);
     if (result === 'replaced' || typeof result === 'object') {
-      const until = typeof result === 'object' ? result.until : ledger + signatureLedgers;
+      const until = typeof result === 'object' ? result.until : ledger + signatureLedgers();
       throw new UsageError(
         'this database was restored, or took over from another, or ingestion was far behind: ' +
           `it may have forgotten a signature, which can be valid until ledger ${until}; try again then`,

@@ -12,7 +12,6 @@ import {
   type Customer,
   checkInvariants,
   closeDeadAttempt,
-  correctOpening,
   countAttempts,
   createApiKey,
   createAsset,
@@ -45,6 +44,7 @@ import {
   pauseWithdrawals,
   pinNetwork,
   post,
+  type Queryable,
   ROLES,
   recordOutcome,
   recordReconciliation,
@@ -57,7 +57,6 @@ import {
   revokeApiKey,
   rewindCursor,
   SecretBox,
-  SUSPENSE,
   sendingStopped,
   setAssetEnabled,
   setCustomerStatus,
@@ -66,7 +65,6 @@ import {
   transfer,
   unlistedSink,
   updateTenant,
-  voidEvent,
   webhookSecrets,
 } from '@muxledger/core';
 import { encodeMuxedContract, endOfLedgerCursor, payoutNonce, U64_MAX } from '@muxledger/stellar';
@@ -958,6 +956,12 @@ describe('deposits', () => {
     expect((await totals(b)).suspense).toBe(100n);
     const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
     expect(item!.reason).toBe('customer_disabled');
+    // Nor can it be assigned to them while they are.
+    const assign = () =>
+      db.tx((tx) =>
+        assignSuspense(tx, b.tenant.id, { id: item!.id, customerId: c.id, actor: 'ops' }),
+      );
+    await expect(assign()).rejects.toMatchObject({ code: 'customer_disabled' });
   });
 
   it('of a disabled asset stay in the books, in suspense', async () => {
@@ -1858,6 +1862,42 @@ describe('withdrawals', () => {
     expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops'))).toBe(true);
     await b.attempt(queued);
   });
+
+  it('are not started again over an alert that nobody has seen', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const theft = () =>
+      b.event({ from: b.tenant.account, to: accountAddress(), amount: 5n, spentNonces: [] });
+    await b.ingest([theft()]);
+    const resume = (meanwhile?: () => Promise<unknown>) =>
+      db.tx(async (tx) => {
+        // As `resumeWithdrawals` does: first it looks.
+        const seen = await b.tenantNow();
+        expect(seen.withdrawalsPausedAt).not.toBeNull();
+        const query: Queryable['query'] = async (text, values) => {
+          if (String(text).startsWith('UPDATE tenants')) await meanwhile?.();
+          return tx.query(text, values);
+        };
+        return resumeWithdrawals({ query } as never, b.tenant.id, 'ops');
+      });
+    await expect(resume(() => b.ingest([theft()]))).rejects.toMatchObject({
+      code: 'withdrawals_paused',
+      message: 'payouts were stopped again meanwhile',
+    });
+    const paused = await b.tenantNow();
+    expect(paused.withdrawalsPausedReason!.match(/unexpected transfer/g)).toHaveLength(2);
+    // The same alert again says nothing new.
+    await db.tx((tx) =>
+      pauseWithdrawals(tx, b.tenant.id, paused.withdrawalsPausedReason!.split('; ')[0]!, 'system'),
+    );
+    expect(await b.tenantNow()).toEqual(paused);
+    // Nor does a human who stops what is stopped.
+    expect(await db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, 'drill', 'ops'))).toBe(false);
+    expect(await resume()).toBe(true);
+    expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
+    expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops'))).toBe(false);
+  });
 });
 
 describe('unexpected outflows', () => {
@@ -2064,6 +2104,25 @@ describe('reconciliation', () => {
     expect(await run(b, 111n)).toMatchObject({ status: 'ok' });
   });
 
+  it('raises the alarm while somebody changes the tenant', async () => {
+    const b = await Books.create(db);
+    await b.deposit(await b.customer(), 100n);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const change = db.tx(async (tx) => {
+      await tx.query(`UPDATE tenants SET name = 'Acme Ltd' WHERE id = $1`, [b.tenant.id]);
+      await held;
+    });
+    const verdict = run(b, 99n);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    release();
+    await change;
+    expect(await verdict).toMatchObject({ status: 'mismatch' });
+    expect((await b.tenantNow()).withdrawalsPausedReason).toContain('mismatch of -1');
+  });
+
   it('takes proofs back when it finds a mismatch', async () => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -2168,138 +2227,6 @@ describe('reconciliation', () => {
       expect(result).toMatchObject({ status: 'ok', ledgerSeq: b.ledger - 20 });
       expect(await checks(b)).toBe(1);
     });
-  });
-});
-
-describe('an event that never happened', () => {
-  const undo = (b: Books, eventId: string, direction: 'in' | 'out' = 'in') =>
-    db.tx((tx) =>
-      voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-20', actor: 'cli:ops' }),
-    );
-  const mismatch = async (b: Books, onChain: bigint) =>
-    (await recordReconciliation(db, b.asset, { onChain, ledgerSeq: b.ledger })).status;
-
-  it('is undone where it was booked', async () => {
-    const b = await Books.create(db);
-    const c = await b.customer();
-    await b.deposit(c, 100n);
-    const invented = await b.deposit(c, 40n);
-    const stray = await b.deposit(null, 7n);
-    expect(await mismatch(b, 100n)).toBe('mismatch');
-    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 40n, suspense: 0n });
-    expect(await undo(b, stray.id)).toEqual({ fromCustomer: 0n, suspense: -7n });
-    expect(await mismatch(b, 100n)).toBe('ok');
-    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n });
-    expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
-    // As of its own ledger, too.
-    expect(await ledgerTotalAt(db, b.tenant.id, b.asset.id, invented.ledger)).toBe(100n);
-
-    // Once, and it does not come back when the RPC repeats itself.
-    await expect(undo(b, invented.id)).rejects.toMatchObject({ code: 'invalid_request' });
-    expect(await b.ingest([invented, stray])).toEqual(['duplicate', 'duplicate']);
-    await expect(undo(b, 'nothing')).rejects.toMatchObject({ code: 'not_found' });
-    const { rows } = await db.query<{ target: string }>(
-      `SELECT target FROM audit_log WHERE tenant_id = $1 AND action = 'event.voided' ORDER BY id`,
-      [b.tenant.id],
-    );
-    expect(rows.map((r) => r.target)).toEqual([invented.id, stray.id]);
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
-  });
-
-  it('leaves in suspense what the customer no longer has', async () => {
-    const b = await Books.create(db);
-    const [c, friend] = [await b.customer(), await b.customer()];
-    const invented = await b.deposit(c, 100n);
-    await move(b, c.id, friend.id, 60n);
-    const signed = await b.withdraw(c, 10n);
-    await b.attempt(signed); // nothing can be done about it, so it is not there either
-    const queued = await b.withdraw(c, 5n);
-    // This one would go out as soon as the books match.
-    await expect(undo(b, invented.id)).rejects.toMatchObject({
-      code: 'invalid_request',
-      details: { withdrawals: [queued.id] },
-    });
-    await b.fail(queued, 'cancelled', 'INC-20');
-    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 30n, suspense: -70n });
-    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 10n, held: 10n, available: 0n });
-    expect(await totals(b)).toMatchObject({ suspense: -70n, world: 0n, customers: 70n });
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
-  });
-
-  it('is undone after it was assigned', async () => {
-    const b = await Books.create(db);
-    const c = await b.customer();
-    const invented = await b.deposit(null, 30n);
-    const assign = { id: invented.id, customerId: c.id, actor: 'ops' };
-    await db.tx((tx) => assignSuspense(tx, b.tenant.id, assign));
-    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 30n, suspense: 0n });
-    expect(await totals(b)).toMatchObject({ suspense: 0n, customers: 0n, world: 0n });
-  });
-
-  it('gives back an outflow, and even a payout', async () => {
-    const b = await Books.create(db);
-    const c = await b.customer();
-    await b.deposit(c, 100n);
-    const outflow = b.event({
-      from: b.tenant.account,
-      to: accountAddress(),
-      amount: 5n,
-      spentNonces: [],
-    });
-    await b.ingest([outflow]);
-    expect(await undo(b, outflow.id, 'out')).toEqual({ fromCustomer: 0n, suspense: 5n });
-    expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
-
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
-    const w = await b.withdraw(c, 40n, { fee: 2n });
-    const { nonce } = await b.attempt(w);
-    const lie = b.payoutEvent(w, nonce);
-    await b.ingest([lie]);
-    // The payout was booked. The money turns up in suspense, for whoever makes it good.
-    expect(await undo(b, lie.id, 'out')).toEqual({ fromCustomer: 0n, suspense: 40n });
-    expect(await mismatch(b, 100n)).toBe('ok');
-    await db.tx((tx) =>
-      adjust(tx, b.tenant.id, {
-        asset: 'USDC',
-        from: SUSPENSE,
-        to: c.id,
-        amount: 40n,
-        reason: 'INC-20',
-        actor: 'cli:ops',
-      }),
-    );
-    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 98n });
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
-  });
-
-  it('makes room for what really happened there', async () => {
-    const b = await Books.create(db);
-    const c = await b.customer();
-    const wrong = await b.deposit(c, 1_000n);
-    const right = { ...wrong, amount: 10n };
-    await expect(b.ingest([right])).rejects.toThrow('not what it was');
-    await undo(b, wrong.id);
-    expect(await b.ingest([right])).toEqual(['credited']);
-    expect(await b.ingest([right])).toEqual(['duplicate']);
-    expect(await b.ingest([wrong])).toEqual(['duplicate']);
-    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 10n });
-    expect(await mismatch(b, 10n)).toBe('ok');
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
-  });
-
-  it('can be an opening balance, as long as the books never matched', async () => {
-    const b = await Books.create(db, { openingBalance: 500n });
-    expect(await mismatch(b, 480n)).toBe('mismatch');
-    const correct = () =>
-      db.tx((tx) =>
-        correctOpening(tx, b.asset, { difference: -20n, reason: 'INC-21', actor: 'cli:ops' }),
-      );
-    await correct();
-    expect(await mismatch(b, 480n)).toBe('ok');
-    expect(await totals(b)).toMatchObject({ suspense: 480n, world: -480n });
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
-    // From here on, a difference is something that happened.
-    await expect(correct()).rejects.toMatchObject({ code: 'invalid_request' });
   });
 });
 
@@ -2526,6 +2453,101 @@ describe('ingestion', () => {
     expect(await advance(1_013 + 17_280)).toBe(true);
   });
 
+  describe('by an RPC that is ahead of time', () => {
+    const poll = async (b: Books, ledger: number) => {
+      const sink = ledgerSink(db, b.tenant.id);
+      const { cursor, tokens } = await sink.target();
+      const to = endOfLedgerCursor(ledger);
+      return sink.commit({ from: cursor, to, ledger, latestLedger: ledger, tokens, events: [] });
+    };
+    const reached = async (b: Books) => (await getCursor(db, b.tenant.id, 'main')).ledgerSeq;
+
+    it('does not follow it, not even in small steps', async () => {
+      const b = await Books.create(db);
+      let claimed = 1_000;
+      const run = async () => {
+        for (;;) {
+          claimed += 5;
+          await poll(b, claimed);
+        }
+      };
+      await expect(run()).rejects.toThrow('cannot have closed yet');
+      // As much as it takes to be wrong for a moment, and the time that has passed.
+      expect(await reached(b)).toBeLessThan(1_050);
+      // What was not used of an hour is not saved up.
+      await db.query(
+        `UPDATE ingest_cursor SET advanced_at = now() - interval '1 hour' WHERE tenant_id = $1`,
+        [b.tenant.id],
+      );
+      claimed = await reached(b);
+      expect(await poll(b, claimed + 700)).toBe(true);
+      await expect(poll(b, claimed + 760)).rejects.toThrow('cannot have closed yet');
+    });
+
+    it('does not follow it from the very first page', async () => {
+      const b = await Books.create(db);
+      await expect(poll(b, 5_000)).rejects.toThrow('cannot have closed yet');
+    });
+
+    it('can be brought back, with everything that was found in the meantime', async () => {
+      const b = await Books.create(db);
+      const c = await b.customer();
+      await b.deposit(c, 1_000n);
+      const tip = b.ledger;
+      const inTheFuture = async (status: 'ok' | 'mismatch') => {
+        await db.query(`UPDATE ingest_cursor SET latest_ledger = 99000 WHERE tenant_id = $1`, [
+          b.tenant.id,
+        ]);
+        await poll(b, 99_000);
+        b.ledger = 99_000;
+        expect((await b.reconcile(status === 'ok' ? 0n : -1n)).status).toBe(status);
+        // An operator notices.
+        expect(await db.tx((tx) => rewindCursor(tx, b.tenant.id, tip, tip))).toBe(true);
+        b.ledger = tip;
+      };
+      await inTheFuture('ok');
+      // What was proven about a time that has not come proves nothing.
+      const w = await b.withdraw(c, 10n);
+      expect(w.requestedLedger).toBe(tip);
+      expect(await isBacked(db, w)).toBe(true); // through `tip`, which was looked at
+      b.ledger += 1;
+      await poll(b, b.ledger);
+      const later = await b.withdraw(c, 10n);
+      expect(await isBacked(db, later)).toBe(false);
+      expect((await b.reconcile()).status).toBe('ok');
+      expect(await isBacked(db, later)).toBe(true);
+      expect((await b.reconcile(-1n)).status).toBe('mismatch');
+      expect(await isBacked(db, later)).toBe(false);
+      await expect(
+        db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops')),
+      ).rejects.toMatchObject({ code: 'books_mismatch' });
+
+      await inTheFuture('mismatch');
+      // Nor does it refute anything that is found from now on.
+      for (let i = 0; i < 2; i++) {
+        b.ledger += 1;
+        await poll(b, b.ledger);
+        expect(await b.reconcile()).toMatchObject({ status: 'ok', ledgerSeq: b.ledger });
+      }
+      expect(await isBacked(db, later)).toBe(true);
+      expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'))).toBe(true);
+      // And nobody can claim the future again.
+      await expect(poll(b, 50_000)).rejects.toThrow('cannot have closed yet');
+    });
+
+    it('is not thrown off by a clock that was set back', async () => {
+      const b = await Books.create(db);
+      await poll(b, 1_001);
+      // What the old primary wrote, seen from the new one.
+      await db.query(
+        `UPDATE ingest_cursor SET advanced_at = now() + interval '1 hour' WHERE tenant_id = $1`,
+        [b.tenant.id],
+      );
+      expect(await poll(b, 1_001)).toBe(true);
+      expect(await poll(b, 1_002)).toBe(true);
+    });
+  });
+
   it('is not thrown off by a source that is behind', async () => {
     const b = await Books.create(db);
     const sink = ledgerSink(db, b.tenant.id);
@@ -2541,7 +2563,12 @@ describe('ingestion', () => {
     // History comes from somewhere else, and that is far behind.
     const behind = await poll(1_002, 1_005, new Date('2026-11-29T11:00:00Z'));
     expect(behind).toMatchObject({ latestLedger: 1_019, latestClosedAt: now });
-    // The first one is asked again. A minute has not passed, but nothing is wrong.
+    // The first one is asked again, some seconds later. Nothing is wrong.
+    await db.query(
+      `UPDATE ingest_cursor SET advanced_at = advanced_at - interval '10 seconds'
+        WHERE tenant_id = $1`,
+      [b.tenant.id],
+    );
     const back = await poll(1_003, 1_030, new Date('2026-11-29T12:00:10Z'));
     expect(back.latestLedger).toBe(1_030);
   });

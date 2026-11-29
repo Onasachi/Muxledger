@@ -371,4 +371,42 @@ describe('Ingestor', () => {
     expect(errors).toEqual(['getEvents: down', 'odd']);
     expect(sink.stored).toHaveLength(1);
   });
+
+  it('asks another source about transactions that the first has forgotten', async () => {
+    const out = transfer(3, 1, { from: POOL });
+    const source = new FakeSource([out], 5);
+    source.nonces = () => null;
+    const backfill = new FakeSource([], 5);
+    backfill.nonces = () => [9n];
+    const sink = new FakeSink();
+    await drain(new Ingestor({ source, backfill, sink }));
+    expect(sink.stored[0]!.spentNonces).toEqual([9n]);
+
+    const alone = new Ingestor({ source, sink: new FakeSink() });
+    await expect(alone.pollOnce()).rejects.toBeInstanceOf(TransactionUnavailableError);
+    backfill.nonces = () => null;
+    const neither = new Ingestor({ source, backfill, sink: new FakeSink() });
+    await expect(neither.pollOnce()).rejects.toBeInstanceOf(TransactionUnavailableError);
+  });
+
+  it('does not hurry a source that stands still', async () => {
+    const source = new FakeSource([], 5);
+    // Its cursor stays where it is, although its tip is higher.
+    const stuck: EventPage = {
+      events: [],
+      cursor: endOfLedgerCursor(3),
+      scannedThrough: 3,
+      latestLedger: 5,
+    };
+    source.read = async () => {
+      source.reads += 1;
+      return stuck;
+    };
+    const ingestor = new Ingestor({ source, sink: new FakeSink(), pollMs: 50 });
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 400);
+    await ingestor.run(stop.signal);
+    expect(source.reads).toBeGreaterThan(3);
+    expect(source.reads).toBeLessThan(15);
+  });
 });

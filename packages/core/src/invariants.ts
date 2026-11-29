@@ -52,7 +52,7 @@ export async function checkInvariants(
        FROM (SELECT tenant_id, id, balance_after,
                     sum(amount) OVER (PARTITION BY account_id ORDER BY id) AS running
                FROM ledger_entries) q
-      WHERE balance_after <> running`,
+      WHERE balance_after <> running AND id >= first_ordered_entry()`,
   );
   await check(
     'every entry is the one that was written',
@@ -132,6 +132,47 @@ export async function checkInvariants(
             END, false)`,
   );
   await check(
+    'every entry is on the account, and of the amount, that follows from what happened',
+    `SELECT e.tenant_id, e.id AS subject, e.reason || ' ' || e.amount || ' on ' || a.kind AS detail
+       FROM ledger_entries e
+       JOIN ledger_accounts a ON a.id = e.account_id
+       LEFT JOIN chain_events c ON e.ref_type = 'chain_event' AND c.id::text = e.ref_id
+                               AND c.tenant_id = e.tenant_id AND c.asset_id = a.asset_id
+       LEFT JOIN withdrawals w ON e.ref_type = 'withdrawal' AND w.id::text = e.ref_id
+                              AND w.tenant_id = e.tenant_id AND w.asset_id = a.asset_id
+      WHERE NOT COALESCE(CASE e.reason
+              WHEN 'deposit' THEN c.direction = 'in' AND CASE a.kind
+                WHEN 'world' THEN e.amount = -c.amount
+                WHEN 'customer' THEN e.amount = c.amount AND c.resolved_at IS NULL
+                                     AND c.customer_id = a.customer_id
+                WHEN 'suspense' THEN e.amount = c.amount
+                                     AND (c.customer_id IS NULL OR c.resolved_at IS NOT NULL)
+                ELSE false END
+              WHEN 'outflow' THEN c.direction = 'out' AND CASE a.kind
+                WHEN 'world' THEN e.amount = c.amount
+                WHEN 'suspense' THEN e.amount = -c.amount
+                ELSE false END
+              WHEN 'assignment' THEN c.direction = 'in' AND c.resolved_at IS NOT NULL AND CASE a.kind
+                WHEN 'suspense' THEN e.amount = -c.amount
+                WHEN 'customer' THEN e.amount = c.amount AND c.customer_id = a.customer_id
+                ELSE false END
+              WHEN 'withdrawal' THEN (a.kind = 'world' AND e.amount = w.amount)
+                                  OR (a.id = w.account_id AND e.amount = -w.amount)
+              WHEN 'fee' THEN (a.kind = 'fees' AND e.amount = w.fee)
+                           OR (a.id = w.account_id AND e.amount = -w.fee)
+              WHEN 'opening' THEN a.kind IN ('world','suspense')
+              ELSE true
+            END, false)`,
+  );
+  await check(
+    'what happened once is booked once, on two accounts',
+    `SELECT tenant_id, ref_id AS subject, reason || ' ' || count(*) AS detail
+       FROM ledger_entries
+      WHERE reason IN ('deposit','outflow','assignment','withdrawal','fee')
+      GROUP BY tenant_id, ref_type, ref_id, reason
+     HAVING count(*) <> 2 OR count(DISTINCT account_id) <> 2 OR count(DISTINCT txn_id) <> 1`,
+  );
+  await check(
     'every deposit was credited to whom it was for',
     `SELECT c.tenant_id, c.id AS subject,
             c.amount || ' to ' || c.customer_id || ', credited ' || COALESCE(b.amount, 0) AS detail
@@ -161,7 +202,7 @@ export async function checkInvariants(
                 sum(e.amount) FILTER (WHERE e.reason = 'fee' AND a.kind = 'fees') AS kept,
                 count(*) AS n
            FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
-          WHERE e.ref_type = 'withdrawal' AND e.ref_id = w.id::text
+          WHERE e.ref_type = 'withdrawal' AND e.ref_id = w.id::text AND e.reason <> 'void'
        ) b ON true
       WHERE (w.status = 'confirmed'
              AND (COALESCE(b.paid, 0), COALESCE(b.left_pool, 0), COALESCE(b.fee, 0),
@@ -228,10 +269,16 @@ export async function checkInvariants(
                 SELECT 1 FROM withdrawals w WHERE w.id::text = e.ref_id
                    AND w.tenant_id = e.tenant_id AND w.status = 'confirmed'
                    AND abs(e.amount) = w.fee)
-              WHEN 'void' THEN NOT EXISTS (
-                SELECT 1 FROM audit_log l JOIN chain_events c ON c.event_id = l.target
-                 WHERE l.tenant_id = e.tenant_id AND l.action = 'event.voided'
-                   AND c.tenant_id = e.tenant_id AND c.id::text = e.ref_id)
+              WHEN 'void' THEN NOT CASE e.ref_type
+                WHEN 'withdrawal' THEN EXISTS (
+                  SELECT 1 FROM withdrawals w WHERE w.id::text = e.ref_id
+                     AND w.tenant_id = e.tenant_id AND w.status = 'failed'
+                     AND abs(e.amount) <= w.unfunded)
+                ELSE EXISTS (
+                  SELECT 1 FROM audit_log l JOIN chain_events c ON c.event_id = l.target
+                   WHERE l.tenant_id = e.tenant_id AND l.action = 'event.voided'
+                     AND c.tenant_id = e.tenant_id AND c.id::text = e.ref_id)
+              END
               ELSE false
             END`,
   );

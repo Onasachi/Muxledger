@@ -3,7 +3,7 @@ import { type Actor, audit } from './audit.js';
 import { getCustomer } from './customers.js';
 import type { Tx } from './db.js';
 import { LedgerError } from './errors.js';
-import { uuid } from './ids.js';
+import { derivedUuid, uuid } from './ids.js';
 import { type AccountKind, accountId, lockAvailable, post } from './ledger.js';
 import { FEES, insufficient } from './transfers.js';
 
@@ -27,8 +27,10 @@ export async function adjust(
     amount: bigint;
     reason: string;
     actor: Actor;
+    /** Done once, however often it is asked for. */
+    key?: string;
   },
-): Promise<{ txnId: string }> {
+): Promise<{ txnId: string; repeated: boolean }> {
   if (params.from === params.to) {
     throw new LedgerError('invalid_request', 'both sides are the same account');
   }
@@ -48,6 +50,19 @@ export async function adjust(
     [source, target],
   ]);
 
+  const txnId = params.key === undefined ? uuid() : derivedUuid(tenantId, 'adjust', params.key);
+  const { rows: before } = await tx.query<{ account_id: string; amount: string }>(
+    `SELECT account_id, amount FROM ledger_entries WHERE ref_type = 'adjustment' AND ref_id = $1`,
+    [txnId],
+  );
+  if (before.length > 0) {
+    const on = (account: string) => before.find((e) => e.account_id === account)?.amount;
+    if (on(source) === `-${params.amount}` && on(target) === `${params.amount}`) {
+      return { txnId, repeated: true };
+    }
+    throw new LedgerError('invalid_request', 'this key was used for something else');
+  }
+
   let available = await lockAvailable(tx, source);
   if (params.from === SUSPENSE) {
     // What is waiting to be assigned belongs to whoever sent it.
@@ -60,7 +75,6 @@ export async function adjust(
   }
   if (available < params.amount) throw insufficient(available);
 
-  const txnId = uuid();
   await post(tx, {
     tenantId,
     txnId,
@@ -85,5 +99,5 @@ export async function adjust(
       reason: params.reason,
     },
   });
-  return { txnId };
+  return { txnId, repeated: false };
 }

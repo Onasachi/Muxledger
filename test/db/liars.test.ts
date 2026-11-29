@@ -268,14 +268,6 @@ describe('an RPC that serves events', () => {
     const paid = await b.withdraw(victim, 1_700n);
     const { worker, signed } = payouts(db, liar, { proof: honest });
     await worker.processOnce();
-    // Once a ledger was found wrong, it takes a later one.
-    expect(signed).toEqual([]);
-    b.ledger += 1;
-    passes(s, b.ledger);
-    await ingest.pollOnce();
-    await verdict(s);
-    await db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [paid.id]);
-    await worker.processOnce();
     expect(signed).toHaveLength(1);
     expect((await b.reload(paid)).status).toBe('submitted');
   });

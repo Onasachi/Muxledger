@@ -4,7 +4,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodeMuxedContract, readTokenBalance } from '@muxledger/stellar';
+import { Database, ledgerSink, listTenants } from '@muxledger/core';
+import { Ingestor } from '@muxledger/ingestor';
+import { encodeMuxedContract, RpcEventSource, readTokenBalance } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
@@ -37,6 +39,15 @@ async function query<T extends pg.QueryResultRow>(sql: string): Promise<T[]> {
   const { rows } = await client.query<T>(sql);
   await client.end();
   return rows;
+}
+
+async function eventually<T>(look: () => Promise<T | undefined>): Promise<T> {
+  for (let i = 0; i < 60; i++) {
+    const found = await look();
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error('nothing happened');
 }
 
 async function json<T = Record<string, unknown>>(...args: string[]): Promise<T> {
@@ -326,6 +337,87 @@ describe('setting up a business from the command line', () => {
     ).toMatchObject([{ detail: { from_ledger: at, to_ledger: at - 5, reason: 'drill' } }]);
   });
 
+  it('undoes what the chain does not have, and takes that back if it has it after all', async () => {
+    const db = new Database(env['DATABASE_URL']!);
+    const [tenant] = await listTenants(db);
+    const stop = new AbortController();
+    const ingesting = new Ingestor({
+      source: new RpcEventSource({ rpc: chain.rpc }),
+      sink: ledgerSink(db, tenant!.id),
+      pollMs: 200,
+    }).run(stop.signal);
+    const rewind = (to: number) =>
+      run('rewind', 'Acme', '--to-ledger', String(to), '--reason', 'drill');
+    const [customer] = await query<{ address_w: string }>(
+      `SELECT address_w FROM customers WHERE external_ref = 'lost'`,
+    );
+    const sender = await chain.holder(usd, 50n);
+    await chain.transfer(sender, usd.contract, customer!.address_w, 50n);
+    const event = await eventually(async () => {
+      const [found] = await query<{ event_id: string; ledger_seq: string }>(
+        `SELECT event_id, ledger_seq FROM chain_events WHERE amount = 50 AND status = 'credited'`,
+      );
+      return found;
+    });
+    const reconciled = async () => {
+      const { code, out } = await run('reconcile', 'Acme');
+      return { code, asset: (JSON.parse(out) as { status: string; detail: object }[])[0]! };
+    };
+    expect(await reconciled()).toMatchObject({ code: 0, asset: { status: 'ok' } });
+    const undo = (...more: string[]) =>
+      run('event', 'void', 'Acme', event.event_id, '--direction', 'in', '--reason', 'r', ...more);
+    const reinstate = () =>
+      run('event', 'reinstate', 'Acme', event.event_id, '--direction', 'in', '--reason', 'r');
+
+    expect((await undo()).err).toContain('the chain has this event');
+    expect((await reinstate()).err).toContain('it was not undone');
+    // Somebody insists, and is wrong.
+    expect(JSON.parse((await undo('--unverified', 'yes')).out)).toMatchObject({
+      taken_from_customer: '50',
+      moved_to_suspense: '0',
+    });
+    expect(await reconciled()).toMatchObject({
+      code: 1,
+      asset: {
+        status: 'mismatch',
+        difference: '50',
+        detail: { events: [{ what: 'not_in_books', event_id: event.event_id, amount: '50' }] },
+      },
+    });
+    expect((await run('withdrawals', 'resume', 'Acme')).err).toContain('do not match the chain');
+    expect((await run('asset', 'correct-opening', 'Acme', 'USDX', '--reason', 'r')).err).toContain(
+      'it is not the opening balance that is wrong',
+    );
+    const accept = (ledger: number) =>
+      run(
+        ...['event', 'accept', 'Acme', '--asset', 'USDX', '--reason', 'r'],
+        ...['--through-ledger', String(ledger)],
+      );
+    expect((await accept(1)).err).toContain('compared through ledger');
+
+    const back = JSON.parse((await reinstate()).out) as { note: string };
+    expect(back.note).toContain(`rewind to ledger ${Number(event.ledger_seq) - 1}`);
+    expect((await rewind(Number(event.ledger_seq) - 1)).code).toBe(0);
+    expect(await reconciled()).toMatchObject({ code: 0, asset: { status: 'ok' } });
+    expect((await run('withdrawals', 'resume', 'Acme')).code).toBe(0);
+    expect((await run('asset', 'correct-opening', 'Acme', 'USDX', '--reason', 'r')).out).toContain(
+      'nothing to correct',
+    );
+    expect((await run('verify')).out).toContain('all ledger invariants hold');
+
+    // An RPC of another network knows of nothing, and is not asked.
+    const passphrase = env['STELLAR_NETWORK_PASSPHRASE']!;
+    env['STELLAR_NETWORK_PASSPHRASE'] = 'Another Network';
+    const before = Number(event.ledger_seq) - 1;
+    const refused = [undo(), reinstate(), rewind(before), run('reconcile', 'Acme')];
+    const errors = await Promise.all(refused.map(async (command) => (await command).err));
+    env['STELLAR_NETWORK_PASSPHRASE'] = passphrase;
+    for (const error of errors) expect(error).toContain('RPC is on');
+    stop.abort();
+    await ingesting;
+    await db.close();
+  });
+
   describe('admin operations', () => {
     const file = path.join(dir, 'intent.json');
     const build = async (...args: string[]) => {
@@ -586,7 +678,7 @@ describe('setting up a business from the command line', () => {
         account,
         chain.networkPassphrase,
       );
-      expect(amount).toBe(0n);
+      expect(amount).toBe(50n); // the deposit from above
     });
   });
 });

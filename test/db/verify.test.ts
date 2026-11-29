@@ -1,0 +1,359 @@
+/**
+ * `muxledger verify` derives everything again without relying on the triggers. Here they are
+ * out of the way, and it has to find what they would have refused.
+ */
+import { randomUUID } from 'node:crypto';
+import {
+  assetTotals,
+  assignSuspense,
+  type Customer,
+  checkInvariants,
+  type Database,
+  recordReconciliation,
+  transfer,
+} from '@muxledger/core';
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { createDatabase } from '../helpers/db.js';
+import { accountAddress, Books } from '../helpers/fixtures.js';
+
+let db: Database;
+let owner: Database;
+let drop: () => Promise<void>;
+
+beforeAll(async () => {
+  ({ db, owner, drop } = await createDatabase(inject('databaseUrl')));
+  await owner.query(
+    `CREATE OR REPLACE FUNCTION entry_follows(e ledger_entries, account ledger_accounts)
+     RETURNS BOOLEAN LANGUAGE sql AS 'SELECT true'`,
+  );
+  await owner.query('ALTER TABLE chain_events DISABLE TRIGGER chain_event_booked');
+});
+afterAll(() => drop());
+
+const found = async (b: Books) =>
+  [...new Set((await checkInvariants(db, b.tenant.id)).map((v) => v.invariant))].sort();
+
+const PLACE = 'every entry is on the account, and of the amount, that follows from what happened';
+const ONCE = 'what happened once is booked once, on two accounts';
+const WORLD = 'world moved only for what came from the chain';
+
+async function account(b: Books, who: Customer | 'world' | 'suspense' | 'fees'): Promise<string> {
+  const { rows } = await owner.query<{ id: string }>(
+    `SELECT id FROM ledger_accounts WHERE asset_id = $1 AND (customer_id::text = $2 OR kind = $2)`,
+    [b.asset.id, typeof who === 'string' ? who : who.id],
+  );
+  return rows[0]!.id;
+}
+
+/** Entries written by somebody who found a way around the triggers. */
+async function write(
+  b: Books,
+  reason: string,
+  legs: [account: string, amount: bigint][],
+  ref: { type?: string; id?: string; ledger?: number } = {},
+) {
+  const txn = randomUUID();
+  await owner.tx(async (tx) => {
+    for (const [id, amount] of legs) {
+      await tx.query(
+        `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason,
+                                     ref_type, ref_id, ledger_seq)
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)`,
+        [
+          b.tenant.id,
+          txn,
+          id,
+          amount.toString(),
+          reason,
+          ref.type ?? null,
+          ref.id ?? null,
+          ref.ledger ?? null,
+        ],
+      );
+    }
+  });
+}
+
+const eventRow = async (b: Books, eventId: string) =>
+  (
+    await owner.query<{ id: string }>(
+      'SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2',
+      [b.tenant.id, eventId],
+    )
+  ).rows[0]!.id;
+
+async function scene() {
+  const b = await Books.create(db);
+  const [victim, thief] = [await b.customer(), await b.customer()];
+  const deposit = await b.deposit(victim, 1_000n);
+  await b.deposit(thief, 1n);
+  expect(await found(b)).toEqual([]);
+  return { b, victim, thief, deposit };
+}
+
+describe('verify finds', () => {
+  it.each([
+    ['deposit', undefined],
+    ['withdrawal', undefined],
+    ['outflow', undefined],
+    ['assignment', undefined],
+    ['fee', undefined],
+    ['opening', undefined],
+    ['deposit', 'chain_event'],
+    ['withdrawal', 'withdrawal'],
+  ])('%s entries (of %s) that take from one customer for another', async (reason, type) => {
+    const { b, victim, thief } = await scene();
+    const legs: [string, bigint][] = [
+      [await account(b, victim), -900n],
+      [await account(b, thief), 900n],
+    ];
+    await write(b, reason, legs, type ? { type, id: 'no-such-thing' } : {});
+    expect(await found(b)).toContain(PLACE);
+  });
+
+  it('a deposit that was booked twice, or to two customers', async () => {
+    const { b, victim, thief, deposit } = await scene();
+    const ref = {
+      type: 'chain_event',
+      id: await eventRow(b, deposit.id),
+      ledger: deposit.ledger,
+    };
+    await write(
+      b,
+      'deposit',
+      [
+        [await account(b, 'world'), -1_000n],
+        [await account(b, victim), 1_000n],
+      ],
+      ref,
+    );
+    expect(await found(b)).toContain(ONCE);
+    await write(
+      b,
+      'deposit',
+      [
+        [await account(b, 'world'), -1_000n],
+        [await account(b, thief), 1_000n],
+      ],
+      ref,
+    );
+    expect(await found(b)).toContain(PLACE);
+  });
+
+  it('legs that were added to a deposit', async () => {
+    const { b, victim, thief, deposit } = await scene();
+    const ref = { type: 'chain_event', id: await eventRow(b, deposit.id), ledger: deposit.ledger };
+    await write(
+      b,
+      'deposit',
+      [
+        [await account(b, victim), -5n],
+        [await account(b, thief), 5n],
+      ],
+      ref,
+    );
+    expect(await found(b)).toEqual(expect.arrayContaining([PLACE, ONCE]));
+  });
+
+  it('an assignment that was paid by another customer, instead of suspense', async () => {
+    const { b, victim, thief } = await scene();
+    const stray = await b.deposit(null, 500n);
+    await db.tx((tx) =>
+      assignSuspense(tx, b.tenant.id, { id: stray.id, customerId: thief.id, actor: 'x' }),
+    );
+    expect(await found(b)).toEqual([]);
+    await write(
+      b,
+      'assignment',
+      [
+        [await account(b, victim), -500n],
+        [await account(b, thief), 500n],
+      ],
+      { type: 'chain_event', id: await eventRow(b, stray.id) },
+    );
+    expect(await found(b)).toEqual(expect.arrayContaining([PLACE, ONCE]));
+  });
+
+  it('a deposit in suspense that went to a customer', async () => {
+    const { b, thief } = await scene();
+    const { rows } = await owner.query<{ id: string }>(
+      `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
+         op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, closed_at, status,
+         detail)
+       VALUES ($1, 'x', 'in', 'transfer', $2, 'x', 0, 0, $3, $4, 'G', $5, 70, now(), 'suspense',
+               'no_id') RETURNING id`,
+      [b.tenant.id, b.ledger, b.asset.contract, b.asset.id, b.tenant.account],
+    );
+    await write(
+      b,
+      'deposit',
+      [
+        [await account(b, 'world'), -70n],
+        [await account(b, thief), 70n],
+      ],
+      { type: 'chain_event', id: rows[0]!.id, ledger: b.ledger },
+    );
+    expect(await found(b)).toContain(PLACE);
+  });
+
+  it('an outflow that a customer paid for, and a fee that was taken twice', async () => {
+    const { b, victim } = await scene();
+    const out = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 5n,
+      spentNonces: [],
+    });
+    await b.ingest([out]);
+    expect(await found(b)).toEqual([]);
+    const ref = { type: 'chain_event', id: await eventRow(b, out.id), ledger: out.ledger };
+    await write(
+      b,
+      'outflow',
+      [
+        [await account(b, victim), -5n],
+        [await account(b, 'world'), 5n],
+      ],
+      ref,
+    );
+    expect(await found(b)).toEqual(expect.arrayContaining([PLACE, ONCE]));
+
+    const second = await scene();
+    const w = await second.b.withdraw(second.victim, 10n, { fee: 2n });
+    const { nonce } = await second.b.attempt(w);
+    await second.b.ingest([second.b.payoutEvent(w, nonce)]);
+    expect(await found(second.b)).toEqual([]);
+    await write(
+      second.b,
+      'fee',
+      [
+        [await account(second.b, second.victim), -2n],
+        [await account(second.b, 'fees'), 2n],
+      ],
+      { type: 'withdrawal', id: w.id },
+    );
+    expect(await found(second.b)).toContain(ONCE);
+  });
+
+  it('world that moved without the chain', async () => {
+    const { b, victim } = await scene();
+    await owner.query('ALTER TABLE ledger_entries DISABLE TRIGGER ledger_entry_apply');
+    await owner.query('ALTER TABLE ledger_entries ENABLE TRIGGER ledger_entry_apply');
+    await write(
+      b,
+      'deposit',
+      [
+        [await account(b, 'world'), -9n],
+        [await account(b, victim), 9n],
+      ],
+      { type: 'chain_event', id: '0', ledger: 1_001 },
+    );
+    expect(await found(b)).toEqual(expect.arrayContaining([PLACE, WORLD]));
+  });
+
+  it('whatever was changed about an entry', async () => {
+    const { b, victim, thief } = await scene();
+    await db.tx((tx) =>
+      transfer(tx, b.tenant.id, {
+        from: victim.id,
+        to: thief.id,
+        asset: b.asset.id,
+        amount: 1n,
+      }),
+    );
+    const { rows } = await owner.query<{ id: string }>(
+      'SELECT id FROM ledger_entries WHERE tenant_id = $1 ORDER BY id DESC LIMIT 1',
+      [b.tenant.id],
+    );
+    const changes: [string, string][] = [
+      ['amount', 'amount + 1'],
+      ['balance_after', 'balance_after + 1'],
+      ['reason', `'adjust'`],
+      ['ref_type', `'x'`],
+      ['ref_id', `'x'`],
+      ['ledger_seq', '5'],
+      ['note', `'x'`],
+      ['txn_id', 'gen_random_uuid()'],
+      ['created_at', `created_at + interval '1 second'`],
+      ['hash', `'\\x00'`],
+      ['id', 'id + 1000000'],
+    ];
+    for (const [column, value] of changes) {
+      const violations = await owner
+        .tx(async (tx) => {
+          await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER USER');
+          await tx.query(`UPDATE ledger_entries SET ${column} = ${value} WHERE id = $1`, [
+            rows[0]!.id,
+          ]);
+          throw new Found(await checkInvariants(tx, b.tenant.id));
+        })
+        .catch((error: unknown) => {
+          if (error instanceof Found) return error.violations.map((v) => v.invariant);
+          throw error;
+        });
+      expect(violations, column).toContain('every entry is the one that was written');
+    }
+  });
+
+  it('the order of entries that were written since there is one', async () => {
+    const { b, victim } = await scene();
+    const { rows } = await owner.query<{ first: string }>('SELECT first_ordered_entry() AS first');
+    expect(rows[0]!.first).toBe('1');
+    await b.deposit(victim, 5n);
+    const violations = await owner
+      .tx(async (tx) => {
+        await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER USER');
+        const { rows: last } = await tx.query<{ id: string }>(
+          'SELECT id FROM ledger_entries WHERE account_id = $1 ORDER BY id DESC LIMIT 2',
+          [await account(b, victim)],
+        );
+        await tx.query('UPDATE ledger_entries SET id = -1 WHERE id = $1', [last[0]!.id]);
+        throw new Found(await checkInvariants(tx, b.tenant.id));
+      })
+      .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+    expect(violations).toContain('every entry has the balance that follows from those before it');
+  });
+});
+
+class Found extends Error {
+  constructor(readonly violations: { invariant: string }[]) {
+    super('found');
+  }
+}
+
+describe('reconciliation finds', () => {
+  /** Sets what only triggers set. */
+  const set = (sql: string, params: unknown[]) =>
+    owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE ledger_accounts DISABLE TRIGGER USER');
+      await tx.query(sql, params);
+      await tx.query('ALTER TABLE ledger_accounts ENABLE TRIGGER USER');
+    });
+  const judge = (b: Books, onChain: bigint) =>
+    recordReconciliation(db, b.asset, { onChain, ledgerSeq: b.ledger });
+
+  it('holds that belong to no payout', async () => {
+    const { b, victim } = await scene();
+    expect(await judge(b, 1_001n)).toMatchObject({ status: 'ok' });
+    await set('UPDATE ledger_accounts SET held = held + 1 WHERE id = $1', [
+      await account(b, victim),
+    ]);
+    expect(await judge(b, 1_001n)).toMatchObject({
+      status: 'mismatch',
+      difference: 0n,
+      detail: { errors: ['holds are 1, open withdrawals 0'] },
+    });
+  });
+
+  it('balances that come from nowhere', async () => {
+    const { b, thief } = await scene();
+    await set('UPDATE ledger_accounts SET balance = balance + 7 WHERE id = $1', [
+      await account(b, thief),
+    ]);
+    expect(await judge(b, 1_001n)).toMatchObject({
+      status: 'mismatch',
+      detail: { errors: ['account balances sum to 7, not zero'] },
+    });
+    expect((await assetTotals(db, b.tenant.id, b.asset.id)).customers).toBe(1_008n);
+  });
+});

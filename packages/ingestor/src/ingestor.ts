@@ -93,6 +93,8 @@ export interface PollResult {
   ledger: number;
   latestLedger: number;
   caughtUp: boolean;
+  /** Whether there was progress. */
+  moved: boolean;
   backfilling: boolean;
 }
 
@@ -161,7 +163,8 @@ export class Ingestor {
       try {
         const result = await this.pollOnce(signal);
         failures = 0;
-        if (!result.caughtUp) pause = 0;
+        // A source that stands still is not asked again and again.
+        if (!result.caughtUp && result.moved) pause = 0;
       } catch (error) {
         if (signal.aborted) return;
         failures += 1;
@@ -176,7 +179,8 @@ export class Ingestor {
   async pollOnce(signal?: AbortSignal): Promise<PollResult> {
     const target = await this.#sink.target();
     if (this.#mode === 'balance' && target.tokens.length === 0) {
-      return { events: 0, ledger: 0, latestLedger: 0, caughtUp: true, backfilling: false };
+      const nothing = { events: 0, ledger: 0, latestLedger: 0, backfilling: false };
+      return { ...nothing, caughtUp: true, moved: false };
     }
     const filters =
       this.#mode === 'balance'
@@ -194,6 +198,8 @@ export class Ingestor {
       ledger: seen,
       latestLedger: page.latestLedger,
       caughtUp: complete && page.scannedThrough >= page.latestLedger,
+      // If somebody else moved the cursor, there is something new to read.
+      moved: page.cursor !== from || !complete,
       backfilling,
     };
     this.#onPoll?.(result);
@@ -282,7 +288,13 @@ export class Ingestor {
   ): Promise<bigint[]> {
     const known = this.#nonces.get(event.txHash);
     if (known) return known;
-    const nonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
+    let nonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
+    if (nonces === null && this.#backfill && source !== this.#backfill) {
+      // An RPC can keep transactions for less time than events.
+      nonces = await this.#backfill
+        .spentNonces(event.txHash, event.ledger, account, signal)
+        .catch(() => null);
+    }
     if (nonces === null) throw new TransactionUnavailableError(event.txHash);
     // Asking costs a request, and a page that has to be read again asks again.
     for (const oldest of this.#nonces.keys()) {

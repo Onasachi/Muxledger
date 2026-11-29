@@ -121,6 +121,7 @@ export async function assignSuspense(
   const load = async (lock: boolean) => {
     const { rows } = await tx.query<SuspenseRow>(
       `${SELECT} WHERE e.tenant_id = $1 AND e.event_id = $2 AND e.direction = 'in'
+          AND e.status <> 'void'
        ${lock ? 'FOR UPDATE OF e' : ''}`,
       [tenantId, params.id],
     );
