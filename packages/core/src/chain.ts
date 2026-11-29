@@ -443,6 +443,9 @@ export async function getCursor(
   };
 }
 
+/** Ledgers that ingestion is behind when something is out of the ordinary. */
+export const FAR_BEHIND = 20;
+
 /**
  * Advances the cursor if nobody else moved it meanwhile. Moving it backwards (to pick
  * up a newly listed asset) must win over a page that was read before.
@@ -462,6 +465,8 @@ export async function advanceCursor(
   const { rowCount } = await tx.query(
     `UPDATE ingest_cursor
         SET cursor = $4, ledger_seq = $5, polled_at = now(), error = NULL,
+            behind_ledger = CASE WHEN $6 - ledger_seq > ${FAR_BEHIND} THEN $6
+                                 ELSE behind_ledger END,
             -- A source that is behind does not turn the clock back.
             advanced_at = CASE WHEN latest_ledger IS NULL OR latest_ledger < $6 THEN now()
                                ELSE advanced_at END,

@@ -10,7 +10,6 @@ import {
   comparedThrough,
   customerBalances,
   type Database,
-  failWithdrawal,
   getTenant,
   isBacked,
   latestReconciliations,
@@ -249,7 +248,7 @@ describe('an RPC that serves events', () => {
     expect(await alerts()).toBe(before);
 
     // The way out: undo it, use another RPC, read again.
-    await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'cancelled', message: 'stolen' }));
+    expect(await b.fail(w, 'cancelled')).toBe('failed');
     await db.tx((tx) =>
       voidEvent(tx, b.tenant.id, {
         eventId: real.id,

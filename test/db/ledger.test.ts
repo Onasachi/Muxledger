@@ -24,7 +24,6 @@ import {
   declareUnpaid,
   extendLease,
   FEES,
-  failWithdrawal,
   fittingOutflow,
   getCursor,
   idempotent,
@@ -132,7 +131,7 @@ describe('with many customers', () => {
       await b.deposit(other, 1n);
       await move(b, c.id, other.id, 1n);
       const w = await b.withdraw(c, 1n);
-      await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+      await b.fail(w);
     }
     // A handful per operation, and not twenty thousand.
     expect((await rowsRead()) - before).toBeLessThan(20_000);
@@ -284,7 +283,7 @@ describe('what the database itself refuses', () => {
     const c = await b.customer();
     await b.deposit(c, 100n);
     const w = await b.withdraw(c, 10n);
-    await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+    await b.fail(w);
     await expect(
       db.query(`UPDATE withdrawals SET status = 'pending', error_code = NULL WHERE id = $1`, [
         w.id,
@@ -1697,8 +1696,7 @@ describe('withdrawals', () => {
     await b.deposit(c, 100n);
     const w = await b.withdraw(c, 40n);
     await b.attempt(w);
-    const fail = () => db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
-    expect(await fail()).toBe(false);
+    expect(await b.fail(w)).toBe('not_pending');
     expect(await balanceOf(b, c.id)).toMatchObject({ held: 40n, available: 60n });
   });
 
@@ -1743,7 +1741,7 @@ describe('withdrawals', () => {
     expect((await balanceOf(b, c.id)).held).toBe(40n);
 
     // Now it may fail for good, and the hold is released.
-    await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'expired', message: 'never landed' }));
+    await b.fail(w, 'expired', 'never landed');
     expect(await balanceOf(b, c.id)).toMatchObject({ balance: 100n, held: 0n });
     expect((await b.outbox()).at(-1)).toMatchObject({
       type: 'withdrawal.failed',
@@ -2221,7 +2219,7 @@ describe('an event that never happened', () => {
       code: 'invalid_request',
       details: { withdrawals: [queued.id] },
     });
-    await db.tx((tx) => failWithdrawal(tx, queued.id, { code: 'cancelled', message: 'INC-20' }));
+    await b.fail(queued, 'cancelled', 'INC-20');
     expect(await undo(b, invented.id)).toEqual({ fromCustomer: 30n, suspense: -70n });
     expect(await balanceOf(b, c.id)).toMatchObject({ balance: 10n, held: 10n, available: 0n });
     expect(await totals(b)).toMatchObject({ suspense: -70n, world: 0n, customers: 70n });
@@ -2320,7 +2318,7 @@ describe('ingestion', () => {
           const [x, y] = [pick(), pick()];
           if (x.id !== y.id) await move(b, x.id, y.id, 1n);
           const w = await b.withdraw(pick(), 1n);
-          await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+          await b.fail(w);
         }
       }),
     );

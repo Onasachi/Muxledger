@@ -615,22 +615,49 @@ export async function closeDeadAttempt(
   return true;
 }
 
+/** How it is known that a payout which is not signed was not made, and will not be. */
+export type Unmade =
+  /** The chain was asked at this ledger, and had not seen its nonce. */
+  | { unspentAt: number; signatureLedgers: number }
+  /** Its nonce was spent on something else. */
+  | 'spent_elsewhere';
+
+export type Failing =
+  | 'failed'
+  /** It is signed, or over. */
+  | 'not_pending'
+  /** Ingestion has not got to the ledger at which the chain was asked. */
+  | 'behind'
+  /** This database is not the one it was: see `noticeLineage`. */
+  | 'replaced'
+  /** A signature that it has forgotten can be valid until this ledger. */
+  | { until: number };
+
 /**
- * Fails a withdrawal and releases its hold. Only allowed while no signature is out:
- * releasing the hold earlier would let the customer spend money that a signed payout
- * can still move.
+ * Fails a withdrawal and releases its hold. Only allowed while no signature is out, not even
+ * one that this database does not know of (any more): releasing the hold earlier would let the
+ * customer spend money that a signed payout can still move.
  */
 export async function failWithdrawal(
   tx: Tx,
   id: string,
   failure: { code: string; message: string },
-): Promise<boolean> {
+  unmade: Unmade,
+): Promise<Failing> {
+  // Before the row is locked: ingestion takes these locks in this order.
+  const { rows: before } = await tx.query<{ tenant_id: string; nonce: string }>(
+    'SELECT tenant_id, nonce FROM withdrawals WHERE id = $1',
+    [id],
+  );
+  if (!before[0]) return 'not_pending';
+  const refusal = await mayHaveBeenMade(tx, before[0].tenant_id, BigInt(before[0].nonce), unmade);
   const { rows } = await tx.query<{ status: WithdrawalStatus; tenant_id: string }>(
     'SELECT status, tenant_id FROM withdrawals WHERE id = $1 FOR UPDATE',
     [id],
   );
-  if (rows[0]?.status !== 'pending') return false;
-  if (await liveAttempt(tx, id)) return false;
+  if (rows[0]?.status !== 'pending') return 'not_pending';
+  if (await liveAttempt(tx, id)) return 'not_pending';
+  if (refusal) return refusal;
 
   await tx.query(
     `UPDATE withdrawals SET status = 'failed', error_code = $2, error = $3, lease_until = NULL
@@ -648,7 +675,52 @@ export async function failWithdrawal(
     },
     withdrawal.id,
   );
-  return true;
+  return 'failed';
+}
+
+/**
+ * Why a payout may have been made after all, if it may. What progress implies was committed no
+ * later than the progress, so the locked read that follows is sure to see a settlement.
+ */
+async function mayHaveBeenMade(
+  tx: Tx,
+  tenantId: string,
+  nonce: bigint,
+  unmade: Unmade,
+): Promise<Failing | null> {
+  const { rows } = await tx.query<{
+    ledger_seq: string;
+    behind_ledger: string | null;
+    known: boolean;
+    longest: number;
+  }>(
+    `SELECT c.ledger_seq, c.behind_ledger, lineage_is_known() AS known,
+            (SELECT COALESCE(max(expiration_ledger - signed_ledger), 0)::int FROM (
+               SELECT expiration_ledger, signed_ledger FROM withdrawal_attempts
+                WHERE tenant_id = $1 AND signed_ledger > 0 ORDER BY id DESC LIMIT 1000) a
+            ) AS longest
+       FROM ingest_cursor c WHERE c.tenant_id = $1 AND c.stream = 'main'`,
+    [tenantId],
+  );
+  const { ledger_seq: reached, behind_ledger: behind, known, longest } = rows[0]!;
+  if (unmade === 'spent_elsewhere') {
+    const paid = await spentBy(tx, tenantId, nonce);
+    // Its own event may come later in the same transaction.
+    return paid && paid.ledger <= Number(reached) ? null : 'behind';
+  }
+  if (!known) return 'replaced';
+  if (Number(reached) < unmade.unspentAt) return 'behind';
+  if (behind === null) return null;
+  const until = Number(behind) + Math.max(longest, unmade.signatureLedgers);
+  return unmade.unspentAt < until ? { until } : null;
+}
+
+/** Notices that this database was restored, or took over, when the chain was at a ledger. */
+export async function noticeLineage(db: Queryable, ledger: number): Promise<boolean> {
+  const { rows } = await db.query<{ noticed: boolean }>('SELECT notice_lineage($1) AS noticed', [
+    ledger,
+  ]);
+  return rows[0]!.noticed;
 }
 
 /**

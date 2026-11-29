@@ -157,6 +157,12 @@ more, and the payout waits for a human (`withdrawal unpaid`).
 And should all of that fail, because a database lost its last seconds or somebody started an old
 backup: the second signature has the same nonce as the first, and the chain refuses it.
 
+That protects from paying twice, not from refunding what was paid. So a payout that this database does not
+know to be signed fails only if the chain says that its nonce was not spent, ingestion has got to that
+ledger, and no signature that was forgotten can still be valid. A database that was restored or took over
+shows it (another cluster, another timeline, or ingestion far behind), and then giving up takes as long as
+signatures live.
+
 ## Reconciliation
 
 Every few minutes, after every payout, and when something asks for it:

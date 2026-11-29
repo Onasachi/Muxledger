@@ -5,6 +5,7 @@ import {
   booksDigest,
   checkInvariants,
   comparedThrough,
+  type Database,
   declareUnpaid,
   failWithdrawal,
   getBookedEvent,
@@ -14,6 +15,7 @@ import {
   listAssets,
   listTenants,
   listUnexpectedOutflows,
+  noticeLineage,
   parseAmount,
   pinNetwork,
   resolveAsset,
@@ -33,6 +35,7 @@ import {
   readNonce,
   readPayoutStatus,
   SimulationError,
+  sleep,
 } from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import pino from 'pino';
@@ -254,9 +257,23 @@ export const withdrawalFail: Command = async (argv) => {
     const tenant = await findTenant(db, args.tenant);
     const id = args['withdrawal-id'];
     const withdrawal = await getWithdrawal(db, tenant.id, id);
-    const failed = await db.tx(async (tx) => {
-      const ok = await failWithdrawal(tx, id, { code: 'cancelled', message: options.reason });
-      if (ok) {
+    // This database may have forgotten that it was signed.
+    const { rpc } = await connect('reconcile');
+    const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
+    const elsewhere = await spentBy(db, tenant.id, withdrawal.nonce);
+    if (spent && !elsewhere && withdrawal.status === 'pending') {
+      throw new UsageError(
+        'the chain says that this payout was made; it settles when ingestion gets there, ' +
+          'and if it does not, use another RPC and rewind',
+      );
+    }
+    await caughtUp(db, tenant.id, elsewhere ? elsewhere.ledger : ledger);
+    const signatureLedgers = Number(read(process.env, 'WITHDRAWAL_AUTH_TTL_LEDGERS') ?? 60);
+    const result = await db.tx(async (tx) => {
+      const failure = { code: 'cancelled', message: options.reason };
+      const unmade = elsewhere ? 'spent_elsewhere' : { unspentAt: ledger, signatureLedgers };
+      const outcome = await failWithdrawal(tx, id, failure, unmade);
+      if (outcome === 'failed') {
         await audit(tx, tenant.id, {
           actor: operator(),
           action: 'withdrawal.cancelled',
@@ -264,18 +281,36 @@ export const withdrawalFail: Command = async (argv) => {
           detail: { reason: options.reason },
         });
       }
-      return ok;
+      return outcome;
     });
-    if (!failed) {
+    if (result === 'failed') return print('cancelled');
+    if (result === 'replaced') await noticeLineage(db, ledger);
+    if (result === 'replaced' || typeof result === 'object') {
+      const until = typeof result === 'object' ? result.until : ledger + signatureLedgers;
       throw new UsageError(
-        withdrawal.status === 'submitted'
-          ? 'this payout is signed and can still happen; it will resolve when its signature expires'
-          : `this payout is ${withdrawal.status}`,
+        'this database was restored, or took over from another, or ingestion was far behind: ' +
+          `it may have forgotten a signature, which can be valid until ledger ${until}; try again then`,
       );
     }
-    print('cancelled');
+    throw new UsageError(
+      withdrawal.status === 'submitted'
+        ? 'this payout is signed and can still happen; it will resolve when its signature expires'
+        : `this payout is ${withdrawal.status}`,
+    );
   });
 };
+
+async function caughtUp(db: Database, tenantId: string, ledger: number): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const { ledgerSeq } = await getCursor(db, tenantId, 'main');
+    if (ledgerSeq >= ledger) return;
+    if (Date.now() >= deadline) {
+      throw new UsageError(`ingestion is at ledger ${ledgerSeq}, and not at ${ledger} yet`);
+    }
+    await sleep(500);
+  }
+}
 
 /**
  * A human's word that a payout whose signature expired was never made. For when the chain
@@ -399,6 +434,17 @@ export const doctor: Command = async (argv) => {
         print(
           `  note  database: ${rows[0].name} may do anything; services need less (muxledger_app)`,
         );
+      }
+      const { rows: lineage } = await db.query<{ now: string; known: boolean }>(
+        'SELECT current_lineage() AS now, lineage_is_known() AS known',
+      );
+      if (lineage[0]?.now === 'unknown') {
+        print(
+          '  note  database: does not say whether it was restored or promoted; see operations.md',
+        );
+      }
+      if (!lineage[0]?.known) {
+        print('  note  database: was restored or promoted since a payout last failed');
       }
       return 'reachable, pinned to this network';
     });

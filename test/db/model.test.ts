@@ -466,7 +466,7 @@ async function apply(w: World, s: Step): Promise<void> {
     case 'fail': {
       const withdrawal = pick(await w.openWithdrawals(), s.which);
       if (withdrawal) {
-        await db.tx((tx) => failWithdrawal(tx, withdrawal.id, { code: 'x', message: 'x' }));
+        await fail(w, withdrawal);
       }
       return;
     }
@@ -503,10 +503,27 @@ async function checkAgainstChain(w: World): Promise<void> {
   }
 }
 
+/** As the worker does: the chain is asked, and ingestion has to get there. */
+async function fail(w: World, { id }: { id: string }): Promise<void> {
+  const { nonce } = await getWithdrawal(db, w.books.tenant.id, id);
+  if (w.spent(nonce)) return;
+  await db.tx((tx) =>
+    failWithdrawal(
+      tx,
+      id,
+      { code: 'x', message: 'x' },
+      {
+        unspentAt: w.books.ledger,
+        signatureLedgers: MAX_TTL,
+      },
+    ),
+  );
+}
+
 /** Fails whatever can be failed. */
 async function giveUp(w: World): Promise<void> {
   for (const { id } of await w.openWithdrawals()) {
-    await db.tx((tx) => failWithdrawal(tx, id, { code: 'x', message: 'x' }));
+    await fail(w, { id });
   }
 }
 
@@ -530,6 +547,11 @@ async function run(steps: Step[], rpc: World['rpc'], secondLook = false): Promis
   );
   w.ingested = books.ledger;
   for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
+  // If it was far behind, then until nothing that was forgotten can be valid.
+  books.ledger += MAX_TTL;
+  w.balanceAt.set(books.ledger, w.balance);
+  await books.ingest([], books.ledger);
+  w.ingested = books.ledger;
   await giveUp(w);
   return w;
 }
@@ -639,6 +661,7 @@ it('nothing is paid twice, or refunded after it was paid, even by an RPC that lo
       for (const event of w.lost) await w.books.book(event);
       w.secondLook = true;
       w.books.ledger += 1;
+      w.balanceAt.set(w.books.ledger, w.balance);
       await w.books.ingest([], w.books.ledger);
       w.ingested = w.books.ledger;
       await checkAgainstChain(w);

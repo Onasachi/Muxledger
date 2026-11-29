@@ -128,18 +128,19 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 
 `GET /v1/withdrawals/:id`, then the withdrawals service's log, which names it.
 
-| Status      | Log                                              |                                                                                                      |
-| ----------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                              |
-| `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                  |
-| `pending`   | nothing                                          | Paused, or the service does not run                                                                  |
-| `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                    |
-| `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                         |
-| `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                |
-| `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch? |
-| `submitted` | `its event was never reported to us`             | It was paid, and the RPC left that out. Another RPC, and `rewind`.                                   |
-| `submitted` | `money left on terms that fit this payout`       | See below                                                                                            |
-| `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                            |
+| Status      | Log                                              |                                                                                                                                      |
+| ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                              |
+| `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                  |
+| `pending`   | nothing                                          | Paused, or the service does not run                                                                                                  |
+| `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                    |
+| `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or ingestion was far behind. It fails when nothing that was forgotten can be valid any more. |
+| `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                         |
+| `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                                                |
+| `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch?                                 |
+| `submitted` | `its event was never reported to us`             | It was paid, and the RPC left that out. Another RPC, and `rewind`.                                                                   |
+| `submitted` | `money left on terms that fit this payout`       | See below                                                                                                                            |
+| `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                                                            |
 
 A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. A
 `submitted` one cannot, because its signature is out. Wait until it expires.
@@ -257,9 +258,14 @@ chain has not.
 
 If somebody skips all this and starts everything at once, no payout is made twice: nothing is signed
 until ingestion has caught up, by then the first unexpected outflow has tripped the breaker (unless the
-tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Steps 4
-and 5 are the ones that nothing replaces: what was paid but is not on the books, and what had failed but
-is in the queue. Synchronous replication makes all of this unnecessary. It is worth it.
+tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Nor is one
+refunded that was made, or still can be: payouts do not fail until the longest signature that may have
+been forgotten has expired. Steps 4 and 5 are the ones that nothing replaces: what was paid but is not on
+the books, and what had failed but is in the queue. Synchronous replication makes all of this unnecessary.
+It is worth it.
+
+`doctor` says if your Postgres does not tell that it was restored or promoted. Then keep the withdrawals
+service off for `WITHDRAWAL_AUTH_TTL_LEDGERS` (about five minutes) after either.
 
 ## Corrections
 

@@ -49,6 +49,7 @@ x-payout-env: &payout-env
   RELAYER_API_KEY: ${RELAYER_API_KEY:-}
   RELAYER_PLUGIN_ID: ${RELAYER_PLUGIN_ID:-}
   RELAYER_CONCURRENCY: ${RELAYER_CONCURRENCY:-8}
+  WITHDRAWAL_AUTH_TTL_LEDGERS: ${WITHDRAWAL_AUTH_TTL_LEDGERS:-60}
   VAULT_ADDR: ${VAULT_ADDR:-}
   VAULT_TOKEN: ${VAULT_TOKEN:-}
   VAULT_NAMESPACE: ${VAULT_NAMESPACE:-}
@@ -177,7 +178,6 @@ services:
     environment:
       <<: [*env, *payout-env, *proof-env]
       DATABASE_URL: postgres://muxledger_withdrawals:${WITHDRAWALS_DB_PASSWORD}@postgres:5432/muxledger
-      WITHDRAWAL_AUTH_TTL_LEDGERS: ${WITHDRAWAL_AUTH_TTL_LEDGERS:-60}
       WITHDRAWAL_MAX_ATTEMPTS: ${WITHDRAWAL_MAX_ATTEMPTS:-3}
     networks: [data, out]
     depends_on: *after-migration

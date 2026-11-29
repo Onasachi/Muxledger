@@ -10,6 +10,8 @@ import {
   createCustomer,
   createTenant,
   type Database,
+  type Failing,
+  failWithdrawal,
   getCursor,
   getTenant,
   getWithdrawal,
@@ -181,6 +183,21 @@ export class Books {
       ledgerSeq: this.ledger,
       onChain: total + difference,
     });
+  }
+
+  /** Gives up on a payout that the chain, at its tip, has not seen. */
+  fail(withdrawal: { id: string }, code = 'x', message = code): Promise<Failing> {
+    return this.db.tx((tx) =>
+      failWithdrawal(
+        tx,
+        withdrawal.id,
+        { code, message },
+        {
+          unspentAt: this.ledger,
+          signatureLedgers: 0,
+        },
+      ),
+    );
   }
 
   /** The outflow event a landed attempt produces. */

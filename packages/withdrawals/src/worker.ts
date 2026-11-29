@@ -6,14 +6,17 @@ import {
   countAttempts,
   type Database,
   extendLease,
+  FAR_BEHIND,
   failWithdrawal,
   fittingOutflow,
   getCursor,
   getTenant,
+  getWithdrawal,
   isBacked,
   lastAttempt,
   leaseWithdrawals,
   liveAttempt,
+  noticeLineage,
   raiseAlert,
   recordOutcome,
   recordSigned,
@@ -42,6 +45,7 @@ import {
   type Submitter,
   signAuthEntry,
   simulateCall,
+  sleep,
   transferCall,
   unsignedAuthEntry,
 } from '@muxledger/stellar';
@@ -74,6 +78,8 @@ export interface WithdrawalWorkerOptions {
    */
   maxAttempts?: number;
   pollMs?: number;
+  /** How long to wait for ingestion to reach the ledger at which the chain was asked. */
+  catchUpMs?: number;
   /** Withdrawals in hand at once. Defaults to what the submitter can take. */
   concurrency?: number;
   onOutcome?: (outcome: string) => void;
@@ -91,7 +97,7 @@ interface PayoutRule {
  * may speak against paying: a stolen key, or, after a restore from a backup, the very
  * payout that is about to be made.
  */
-const MAX_UNSEEN_LEDGERS = 20;
+const MAX_UNSEEN_LEDGERS = FAR_BEHIND;
 /** Resubmitting closer to expiry than this is pointless. */
 const MIN_REMAINING_LEDGERS = 3;
 const RESUBMIT_AFTER_MS = 20_000;
@@ -189,31 +195,37 @@ export class WithdrawalWorker {
   // -------------------------------------------------------------- new payouts
 
   async #start(withdrawal: Withdrawal, signal?: AbortSignal): Promise<void> {
-    const { db, logger } = this.#o;
+    const { db, logger, rpc, proofRpc = rpc } = this.#o;
+    const tenant = await getTenant(db, withdrawal.tenantId);
+    if (await sendingStopped(db, withdrawal.id)) return releaseWithdrawal(db, withdrawal.id, 5);
+
+    // Whoever serves the events does not decide alone how far the chain is.
+    const latestLedger = await rpc.getLatestLedger(signal);
+    const tip =
+      proofRpc === rpc
+        ? latestLedger
+        : Math.max(latestLedger, await proofRpc.getLatestLedger(signal));
+    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+    if (tip - ledgerSeq > MAX_UNSEEN_LEDGERS) {
+      const log = { tenant: tenant.id, unseen: tip - ledgerSeq };
+      logger.warn(log, 'ingestion is behind; not signing payouts');
+      return releaseWithdrawal(db, withdrawal.id, 5);
+    }
+    if (ledgerSeq - latestLedger > MAX_UNSEEN_LEDGERS) {
+      const log = { tenant: tenant.id, behind: ledgerSeq - latestLedger };
+      logger.warn(log, 'the RPC is behind; not signing payouts');
+      return releaseWithdrawal(db, withdrawal.id, 5);
+    }
+
+    const paid = await spentBy(db, tenant.id, withdrawal.nonce);
+    if (paid) {
+      const message = `a payout with this key was already made in ${paid.tx_hash}`;
+      return this.#fail(withdrawal, 'already_paid', message, 'spent_elsewhere');
+    }
     const attempts = await countAttempts(db, withdrawal.id);
     if (attempts >= this.#maxAttempts) {
       const { code, message } = await this.#verdict(withdrawal, attempts);
       return this.#fail(withdrawal, code, message);
-    }
-
-    const tenant = await getTenant(db, withdrawal.tenantId);
-    if (await sendingStopped(db, withdrawal.id)) return releaseWithdrawal(db, withdrawal.id, 5);
-    const paid = await spentBy(db, tenant.id, withdrawal.nonce);
-    if (paid) {
-      const message = `a payout with this key was already made in ${paid.tx_hash}`;
-      return this.#fail(withdrawal, 'already_paid', message);
-    }
-
-    const latestLedger = await this.#o.rpc.getLatestLedger(signal);
-    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
-    const unseen = latestLedger - ledgerSeq;
-    if (unseen > MAX_UNSEEN_LEDGERS) {
-      logger.warn({ tenant: tenant.id, unseen }, 'ingestion is behind; not signing payouts');
-      return releaseWithdrawal(db, withdrawal.id, 5);
-    }
-    if (unseen < -MAX_UNSEEN_LEDGERS) {
-      logger.warn({ tenant: tenant.id, unseen }, 'the RPC is behind; not signing payouts');
-      return releaseWithdrawal(db, withdrawal.id, 5);
     }
 
     if (!(await isBacked(db, withdrawal))) {
@@ -512,26 +524,7 @@ export class WithdrawalWorker {
       return 'wait';
     }
     if (spent) {
-      logger.error(log, 'this payout was made, but its event was never reported to us');
-      if (!tenant.withdrawalsPausedAt) {
-        await db.tx((tx) =>
-          raiseAlert(tx, tenant.id, {
-            type: 'outflow.unexpected',
-            reason: `payout ${withdrawal.id} was made, but the RPC did not report it`,
-            data: {
-              kind: 'unreported',
-              withdrawal_id: withdrawal.id,
-              asset: withdrawal.asset,
-              asset_contract: withdrawal.token,
-              amount: withdrawal.amount.toString(),
-              to: withdrawal.destinationBase,
-              tx_hash: attempt.txHash ?? '',
-              ledger,
-              event_id: '',
-            },
-          }),
-        );
-      }
+      await this.#unreported(tenant, withdrawal, { ledger, txHash: attempt.txHash });
       return 'wait';
     }
     if (ledger < attempt.expirationLedger) return 'wait';
@@ -540,6 +533,36 @@ export class WithdrawalWorker {
     // promise the money again.
     logger.error(log, 'the chain no longer remembers this nonce; a human has to decide');
     return 'wait';
+  }
+
+  /** The chain says that a payout was made, and whoever serves the events did not. */
+  async #unreported(
+    tenant: Tenant,
+    withdrawal: Withdrawal,
+    { ledger, txHash }: { ledger: number; txHash: string | null },
+  ): Promise<void> {
+    this.#o.logger.error(
+      { withdrawal: withdrawal.id, ledger },
+      'this payout was made, but its event was never reported to us',
+    );
+    if (tenant.withdrawalsPausedAt) return;
+    await this.#o.db.tx((tx) =>
+      raiseAlert(tx, tenant.id, {
+        type: 'outflow.unexpected',
+        reason: `payout ${withdrawal.id} was made, but the RPC did not report it`,
+        data: {
+          kind: 'unreported',
+          withdrawal_id: withdrawal.id,
+          asset: withdrawal.asset,
+          asset_contract: withdrawal.token,
+          amount: withdrawal.amount.toString(),
+          to: withdrawal.destinationBase,
+          tx_hash: txHash ?? '',
+          ledger,
+          event_id: '',
+        },
+      }),
+    );
   }
 
   async #failedOnChain(attempt: Attempt): Promise<boolean> {
@@ -564,13 +587,56 @@ export class WithdrawalWorker {
 
   // -------------------------------------------------------------- helpers
 
-  async #fail(withdrawal: Withdrawal, code: string, message: string): Promise<void> {
-    const failed = await this.#o.db.tx((tx) =>
-      failWithdrawal(tx, withdrawal.id, { code, message }),
+  /**
+   * Gives up on a payout, if it was certainly not made and certainly will not be: this
+   * database may have forgotten that it was signed.
+   */
+  async #fail(
+    withdrawal: Withdrawal,
+    code: string,
+    message: string,
+    evidence?: 'spent_elsewhere',
+  ): Promise<void> {
+    const { db, logger, onOutcome } = this.#o;
+    const ledger = evidence ? 0 : await this.#unspentAt(withdrawal);
+    if (ledger === null) return releaseWithdrawal(db, withdrawal.id, 15);
+    const unmade = evidence ?? { unspentAt: ledger, signatureLedgers: this.#ttl };
+    const result = await db.tx((tx) =>
+      failWithdrawal(tx, withdrawal.id, { code, message }, unmade),
     );
-    if (failed)
-      this.#o.logger.warn({ withdrawal: withdrawal.id, code }, `withdrawal failed: ${message}`);
-    this.#o.onOutcome?.('failed');
+    const log = { withdrawal: withdrawal.id, code };
+    if (result === 'failed') {
+      logger.warn(log, `withdrawal failed: ${message}`);
+      return onOutcome?.('failed');
+    }
+    if (result === 'replaced') {
+      await noticeLineage(db, ledger);
+      logger.error({ ledger }, 'this database was restored, or has taken over from another');
+    } else if (typeof result === 'object') {
+      logger.warn(
+        { ...log, until: result.until },
+        'not giving up on a payout yet: a signature that was forgotten may still be valid',
+      );
+    }
+    await releaseWithdrawal(db, withdrawal.id, 5);
+  }
+
+  /** A ledger at which the chain had not seen a payout, and that ingestion has reached. */
+  async #unspentAt(withdrawal: Withdrawal): Promise<number | null> {
+    const { db, rpc, proofRpc = rpc } = this.#o;
+    const tenant = await getTenant(db, withdrawal.tenantId);
+    const { spent, ledger } = await readNonce(proofRpc, tenant.account, withdrawal.nonce);
+    const deadline = Date.now() + (this.#o.catchUpMs ?? 20_000);
+    for (;;) {
+      const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+      if (ledgerSeq >= ledger) break;
+      if (Date.now() >= deadline) return null;
+      await sleep(200);
+    }
+    if (!spent) return ledger;
+    const now = await getWithdrawal(db, tenant.id, withdrawal.id);
+    if (now.status === 'pending') await this.#unreported(tenant, now, { ledger, txHash: null });
+    return null;
   }
 
   /** The chain is the source of truth for rules; they are only cached briefly. */

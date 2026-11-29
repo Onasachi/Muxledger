@@ -391,6 +391,18 @@ async function withSubmitter(
   }
 }
 
+/** As the command line does. */
+async function cancel(id: string, b: Business) {
+  const unspentAt = await system.chain.rpc.getLatestLedger();
+  await eventually(
+    async () => (await getCursor(system.db, b.tenant.id, 'main')).ledgerSeq >= unspentAt,
+    'ingestion',
+  );
+  const unmade = { unspentAt, signatureLedgers: 60 };
+  const failure = { code: 'cancelled', message: 'test' };
+  expect(await system.db.tx((tx) => failWithdrawal(tx, id, failure, unmade))).toBe('failed');
+}
+
 async function drive(worker: WithdrawalWorker, id: string, timeoutMs = 90_000) {
   return eventually(
     async () => {
@@ -778,7 +790,7 @@ describe('attacks and crashes', () => {
 
     // Undone, and read again from an RPC that tells the truth.
     system.rpc.swapIds = null;
-    await system.db.tx((tx) => failWithdrawal(tx, id, { code: 'cancelled', message: 'test' }));
+    await cancel(id, b);
     const { rows } = await system.db.query<{ event_id: string }>(
       `SELECT event_id FROM chain_events WHERE tenant_id = $1 AND customer_id = $2`,
       [b.tenant.id, thief.customer_id],
@@ -867,7 +879,7 @@ describe('attacks and crashes', () => {
         }),
       );
     await expect(undo()).rejects.toThrow('cancel them first');
-    await system.db.tx((tx) => failWithdrawal(tx, id, { code: 'cancelled', message: 'test' }));
+    await cancel(id, b);
     expect(await undo()).toEqual({ fromCustomer: 100n, suspense: 0n });
     await balanceIs(thief, 100n, b);
     await system.db.tx((tx) =>

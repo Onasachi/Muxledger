@@ -79,6 +79,7 @@ const GRANTS: Record<Role, string[]> = {
     ...PRUNE.map((t) => `DELETE ON ${t}`),
     'EXECUTE ON FUNCTION last_settled_entry()',
     'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
+    'EXECUTE ON FUNCTION notice_lineage(bigint)',
   ],
   api: [
     START,
@@ -121,6 +122,7 @@ const GRANTS: Record<Role, string[]> = {
     START,
     ...ALARM,
     ...GAUGES,
+    'EXECUTE ON FUNCTION notice_lineage(bigint)',
     'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
@@ -158,7 +160,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('pause_withdrawals(uuid, text, text)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('notice_lineage(bigint)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.
