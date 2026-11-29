@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { ActionForm } from '@/components/action-form';
+import { AssignForm } from '@/components/assign-form';
 import { Amount, Mono, Page, Pager, Table, TxLink } from '@/components/ui';
 import { api, decimals, status } from '@/lib/api';
 import { formatTime, SUSPENSE_REASONS } from '@/lib/format';
@@ -74,23 +74,11 @@ export default async function Suspense({
                     customer
                   </Link>
                 ) : (
-                  <ActionForm
+                  <AssignForm
                     action={assignSuspense}
                     idempotencyKey={crypto.randomUUID()}
-                    submit="Assign"
-                    variant="button-quiet"
-                    confirm="Credit this deposit? This cannot be undone here."
-                    className="flex flex-wrap items-center gap-2"
-                  >
-                    <input type="hidden" name="suspense_id" value={s.suspense_id} />
-                    <input
-                      name="customer"
-                      className="input min-w-40"
-                      required
-                      aria-label="Customer reference, deposit address or ID"
-                      placeholder="user_8841 or W…"
-                    />
-                  </ActionForm>
+                    suspenseId={s.suspense_id}
+                  />
                 ),
             },
           ]}

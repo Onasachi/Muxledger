@@ -134,9 +134,20 @@ export function registerRoutes(app: App, options: ApiOptions): void {
         tags: ['customers'],
         querystring: Type.Object({
           ...s.PageQuery,
-          external_ref: Type.Optional(Type.String({ maxLength: 255 })),
+          external_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+          match: Type.Optional(
+            Type.String({
+              minLength: 1,
+              maxLength: 255,
+              description: 'Exactly a reference, address, muxed ID or ID.',
+            }),
+          ),
           search: Type.Optional(
-            Type.String({ maxLength: 255, description: 'Reference, address, muxed ID or ID.' }),
+            Type.String({
+              minLength: 1,
+              maxLength: 255,
+              description: 'Part of a reference, or an address, muxed ID or ID.',
+            }),
           ),
         }),
         response: { 200: s.page(s.Customer), ...errors },
@@ -144,11 +155,12 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     },
     async (request) => {
       const { limit, cursor } = paging(request.query, /^\d{1,20}$/);
-      const { external_ref, search } = request.query;
+      const { external_ref, match, search } = request.query;
       const customers = await listCustomers(db, request.apiKey.tenantId, {
         limit,
         ...(cursor && { before: cursor }),
         ...(external_ref && { externalRef: external_ref }),
+        ...(match && { match }),
         ...(search && { search }),
       });
       return paged(customers, limit, present.customer, (c) => c.muxedId.toString());

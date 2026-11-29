@@ -66,31 +66,31 @@ Codes are stable. Messages are for humans and can change.
 
 ## Endpoints
 
-| Method | Path                                    | Scope    |                                                                                       |
-| ------ | --------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| POST   | `/v1/customers`                         | write    | Create a customer and their `W...` address                                            |
-| GET    | `/v1/customers`                         | read     | List; filter with `external_ref`, or `search` by reference, address or ID             |
-| GET    | `/v1/customers/:id`                     | read     | Customer and address                                                                  |
-| PATCH  | `/v1/customers/:id`                     | write    | `{"status": "active" \| "disabled"}`. Deposits to a disabled customer go to suspense. |
-| GET    | `/v1/customers/:id/balances`            | read     | Balance, held and available, per asset                                                |
-| GET    | `/v1/customers/:id/entries`             | read     | Ledger history; filter with `asset`                                                   |
-| POST   | `/v1/transfers`                         | write    | Move money between two customers                                                      |
-| GET    | `/v1/transfers/:id`                     | read     |                                                                                       |
-| POST   | `/v1/withdrawals`                       | withdraw | Pay out                                                                               |
-| GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                             |
-| GET    | `/v1/withdrawals/:id`                   | read     |                                                                                       |
-| POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                               |
-| POST   | `/v1/withdrawals/resume`                | withdraw |                                                                                       |
-| GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                  |
-| POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                           |
-| GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                               |
-| GET    | `/v1/reconciliation/history`            | read     | `only=mismatch` for mismatches                                                        |
-| POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                       |
-| GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                         |
-| GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                |
-| GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                  |
-| POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                       |
-| GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                 |
+| Method | Path                                    | Scope    |                                                                                             |
+| ------ | --------------------------------------- | -------- | ------------------------------------------------------------------------------------------- |
+| POST   | `/v1/customers`                         | write    | Create a customer and their `W...` address                                                  |
+| GET    | `/v1/customers`                         | read     | List; `match` finds exactly one reference, address or ID, `search` also part of a reference |
+| GET    | `/v1/customers/:id`                     | read     | Customer and address                                                                        |
+| PATCH  | `/v1/customers/:id`                     | write    | `{"status": "active" \| "disabled"}`. Deposits to a disabled customer go to suspense.       |
+| GET    | `/v1/customers/:id/balances`            | read     | Balance, held and available, per asset                                                      |
+| GET    | `/v1/customers/:id/entries`             | read     | Ledger history; filter with `asset`                                                         |
+| POST   | `/v1/transfers`                         | write    | Move money between two customers                                                            |
+| GET    | `/v1/transfers/:id`                     | read     |                                                                                             |
+| POST   | `/v1/withdrawals`                       | withdraw | Pay out                                                                                     |
+| GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                                   |
+| GET    | `/v1/withdrawals/:id`                   | read     |                                                                                             |
+| POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                                     |
+| POST   | `/v1/withdrawals/resume`                | withdraw |                                                                                             |
+| GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                        |
+| POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                                 |
+| GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                                     |
+| GET    | `/v1/reconciliation/history`            | read     | `only=mismatch` for mismatches                                                              |
+| POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                             |
+| GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                               |
+| GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                      |
+| GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                        |
+| POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                             |
+| GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                       |
 
 Without authentication: `GET /healthz` (the process runs), `GET /readyz` (it reaches the
 database), `GET /openapi.json`, and, if `PUBLIC_PAY=true`, `GET /v1/public/pay/:address`, which

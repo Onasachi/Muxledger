@@ -1,8 +1,9 @@
 'use server';
 
+import type { Customer } from '@muxledger/sdk';
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
-import { type ActionState, api, attempt } from '@/lib/api';
+import { ActionError, type ActionState, type AssignState, api, attempt } from '@/lib/api';
 
 // Every action goes through the API with the key of the signed-in user, which checks the
 // scope. There is nothing to authorize here that it does not.
@@ -37,30 +38,48 @@ export async function setCustomerStatus(_: ActionState, form: FormData): Promise
   return result;
 }
 
-export async function assignSuspense(_: ActionState, form: FormData): Promise<ActionState> {
-  const id = text(form, 'suspense_id');
+/**
+ * Finds a customer, and credits the deposit to them once they have been shown and confirmed.
+ * A search that finds something similar is a suggestion, never a match.
+ */
+export async function assignSuspense(_: AssignState, form: FormData): Promise<AssignState> {
   const who = text(form, 'customer');
+  const confirmed = text(form, 'customer_id');
+  if (!who) return { error: 'Enter a reference, deposit address or ID.' };
+  if (confirmed) {
+    const result = await attempt(async (mux) => {
+      const item = await mux.suspense.assign(
+        text(form, 'suspense_id'),
+        { customer_id: confirmed },
+        once(form),
+      );
+      return `Credited to ${(await mux.customers.get(item.customer_id ?? confirmed)).external_ref}`;
+    });
+    revalidatePath('/suspense');
+    return result;
+  }
+
+  let match: Customer | undefined;
   const result = await attempt(async (mux) => {
-    // Accepts whatever support has at hand: reference, deposit address, muxed ID or ID.
-    const { data } = await mux.customers.list({ search: who, limit: 2 });
-    const exact = (await mux.customers.list({ external_ref: who, limit: 1 })).data[0];
-    const customer = exact ?? (data.length === 1 ? data[0] : undefined);
-    if (!customer) {
+    const { data } = await mux.customers.list({ match: who, limit: 2 });
+    if (data.length > 1) {
       throw new ActionError(
-        data.length === 0 ? `No customer matches "${who}".` : `Several customers match "${who}".`,
+        `"${who}" is the reference of one customer and the ID of another. Use the address.`,
       );
     }
-    await mux.suspense.assign(id, { customer_id: customer.customer_id }, once(form));
-    return `Assigned to ${customer.external_ref}`;
-  }).catch((error: unknown) => {
-    if (error instanceof ActionError) return { error: error.message };
-    throw error;
+    match = data[0];
+    if (match) return '';
+    const similar = (await mux.customers.list({ search: who, limit: 3 })).data;
+    throw new ActionError(
+      similar.length === 0
+        ? `No customer matches "${who}".`
+        : `No customer is called "${who}". Similar: ${similar.map((c) => c.external_ref).join(', ')}`,
+    );
   });
-  revalidatePath('/suspense');
-  return result;
+  if (!match) return result;
+  const { customer_id, external_ref, address_w, status } = match;
+  return { asked: who, match: { customer_id, external_ref, address_w, status } };
 }
-
-class ActionError extends Error {}
 
 export async function pauseWithdrawals(_: ActionState, form: FormData): Promise<ActionState> {
   const result = await attempt(async (mux) => {

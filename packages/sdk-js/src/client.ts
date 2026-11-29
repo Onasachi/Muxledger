@@ -84,7 +84,13 @@ export class MuxLedger {
     get: (id: string): Promise<Customer> => this.#get(`/v1/customers/${enc(id)}`),
 
     list: (
-      params: PageOptions & { external_ref?: string; search?: string } = {},
+      params: PageOptions & {
+        external_ref?: string;
+        /** Exactly a reference, address, muxed ID or ID. */
+        match?: string;
+        /** Part of a reference, or an address, muxed ID or ID. */
+        search?: string;
+      } = {},
     ): Promise<Page<Customer>> => this.#get('/v1/customers', { ...params }),
 
     /** Deposits to a disabled customer go to suspense. */

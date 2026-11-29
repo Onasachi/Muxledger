@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { encodeMuxedContract, parseAddress, U64_MAX } from '@muxledger/stellar';
+import { encodeMuxedContract, isMuxedContract, parseAddress, U64_MAX } from '@muxledger/stellar';
 import { type Actor, audit } from './audit.js';
 import { pgCode, pgConstraint, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
@@ -194,26 +194,49 @@ export async function findByMuxedId(
 export async function listCustomers(
   db: Queryable,
   tenantId: string,
-  params: { limit: number; before?: string; externalRef?: string; search?: string },
+  params: {
+    limit: number;
+    before?: string;
+    externalRef?: string;
+    /** Part of a reference, or exactly an address, deposit ID or customer ID. */
+    search?: string;
+    /** Exactly a reference, address, deposit ID or customer ID. */
+    match?: string;
+  },
 ): Promise<Customer[]> {
+  const key = params.match ?? params.search;
+  const ids = key === undefined ? null : await identifiers(db, tenantId, key);
   const { rows } = await db.query<CustomerRow>(
     `SELECT ${COLUMNS} FROM customers
       WHERE tenant_id = $1
         AND ($2::numeric IS NULL OR muxed_id < $2)
         AND ($3::text IS NULL OR external_ref = $3)
-        AND ($4::text IS NULL OR external_ref ILIKE '%' || $4 || '%'
-             OR address_w = $4 OR muxed_id::text = $4 OR id::text = $4)
-      ORDER BY muxed_id DESC LIMIT $5`,
+        AND ($4::text IS NULL OR external_ref = $4 OR id = $6 OR muxed_id = $7)
+        AND ($5::text IS NULL OR external_ref ILIKE '%' || $5 || '%' OR id = $6 OR muxed_id = $7)
+      ORDER BY muxed_id DESC LIMIT $8`,
     [
       tenantId,
       params.before ?? null,
       params.externalRef ?? null,
+      params.match ?? null,
       // LIKE wildcards in user input are literals.
       params.search?.replace(/[\\%_]/g, '\\$&') ?? null,
+      ids?.id ?? null,
+      ids?.muxedId ?? null,
       params.limit,
     ],
   );
   return rows.map(fromRow);
+}
+
+/** What else a text may stand for, besides a reference. */
+async function identifiers(db: Queryable, tenantId: string, text: string) {
+  if (isUuid(text)) return { id: text, muxedId: null };
+  if (/^\d{1,20}$/.test(text)) return { id: null, muxedId: text };
+  if (!isMuxedContract(text)) return null;
+  const { base, muxedId } = parseAddress(text);
+  const { account } = await getTenant(db, tenantId);
+  return base === account ? { id: null, muxedId: muxedId!.toString() } : null;
 }
 
 /** Deposits to a disabled customer go to suspense. Their balance stays theirs. */

@@ -1,5 +1,5 @@
 import 'server-only';
-import { MuxLedger, MuxLedgerError } from '@muxledger/sdk';
+import { type Customer, MuxLedger, MuxLedgerError } from '@muxledger/sdk';
 import { redirect } from 'next/navigation';
 import { cache } from 'react';
 import { sessionKey } from './session';
@@ -45,6 +45,15 @@ export interface ActionState {
   error?: string;
 }
 
+export interface AssignState extends ActionState {
+  /** What was typed, and who that is. */
+  asked?: string;
+  match?: Pick<Customer, 'customer_id' | 'external_ref' | 'address_w' | 'status'>;
+}
+
+/** A refusal with a message for the person at the screen. */
+export class ActionError extends Error {}
+
 /** Turns a mutation into something a form can show. */
 export async function attempt(run: (mux: MuxLedger) => Promise<string>): Promise<ActionState> {
   const mux = await api();
@@ -55,6 +64,7 @@ export async function attempt(run: (mux: MuxLedger) => Promise<string>): Promise
       if (error.status === 401) redirect('/login');
       return { error: error.message };
     }
+    if (error instanceof ActionError) return { error: error.message };
     return { error: 'MuxLedger did not answer. It is safe to try again.' };
   }
 }

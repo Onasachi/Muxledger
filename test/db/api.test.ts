@@ -238,6 +238,30 @@ describe('customers', () => {
     expect((await call('GET', '/v1/customers?external_ref=u%25_1')).body.data).toHaveLength(1);
   });
 
+  it('can be matched exactly, by anything that identifies them', async () => {
+    const c = await newCustomer('user_88');
+    const longer = await newCustomer('user_881');
+    const numeric = await newCustomer(c.muxed_id); // a reference that is another one's ID
+    const match = async (q: string) =>
+      (await call('GET', `/v1/customers?match=${encodeURIComponent(q)}`)).body.data.map(
+        (m: { customer_id: string }) => m.customer_id,
+      );
+    expect(await match('user_88')).toEqual([c.customer_id]);
+    expect(await match('user_881')).toEqual([longer.customer_id]);
+    expect(await match('user_8')).toEqual([]);
+    expect(await match('USER_88')).toEqual([]);
+    expect(await match(' user_88')).toEqual([]);
+    expect(await match('%')).toEqual([]);
+    expect(await match(c.address_w)).toEqual([c.customer_id]);
+    expect(await match(c.customer_id)).toEqual([c.customer_id]);
+    expect(await match(c.muxed_id)).toEqual([numeric.customer_id, c.customer_id]);
+    // The same ID in another pool is somebody else's.
+    expect(await match(encodeMuxedContract(contractId(), BigInt(c.muxed_id)))).toEqual([]);
+    for (const empty of ['match=', 'search=', 'external_ref=']) {
+      expect((await call('GET', `/v1/customers?${empty}`)).status, empty).toBe(400);
+    }
+  });
+
   it('can be disabled, which diverts deposits to suspense', async () => {
     const c = await newCustomer();
     const r = await call('PATCH', `/v1/customers/${c.customer_id}`, {
