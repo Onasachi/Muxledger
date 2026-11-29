@@ -48,6 +48,7 @@ import {
   revokeApiKey,
   rewindCursor,
   SecretBox,
+  sendingStopped,
   setAssetEnabled,
   setCustomerStatus,
   setWebhook,
@@ -813,6 +814,75 @@ describe('withdrawals', () => {
     // And so is its end.
     expect(await quick(151n)).toMatchObject({ status: 'ok' });
     expect(await rows()).toBe(3);
+  });
+
+  it.each(['asset', 'customer', 'tenant'] as const)(
+    'are not signed or sent while their %s is stopped',
+    async (what) => {
+      const b = await Books.create(db);
+      const c = await b.customer();
+      await b.deposit(c, 100n);
+      const queued = await b.withdraw(c, 10n);
+      const signed = await b.withdraw(c, 10n);
+      await b.attempt(signed);
+      const stop = () =>
+        db.tx(async (tx) => {
+          if (what === 'asset') return setAssetEnabled(tx, b.tenant.id, b.asset.id, false);
+          if (what === 'tenant') return pauseWithdrawals(tx, b.tenant.id, 'test', 'test');
+          return setCustomerStatus(tx, b.tenant.id, c.id, 'disabled', 'test');
+        });
+      await stop();
+      await expect(b.attempt(queued)).rejects.toThrow('attempt refused');
+      for (const w of [queued, signed]) {
+        expect(await sendingStopped(db, w.id)).toMatch(/disabled|paused/);
+      }
+      // What is signed already has to be followed, whatever happens.
+      const due = await leaseWithdrawals(db, { limit: 100, leaseSeconds: 60 });
+      const mine = due.filter((w) => w.tenantId === b.tenant.id).map((w) => w.id);
+      expect(mine).toEqual([signed.id]);
+      const event = b.payoutEvent(signed, signed.nonce);
+      expect(await b.ingest([event])).toEqual(['settled']);
+
+      await db.tx(async (tx) => {
+        await setAssetEnabled(tx, b.tenant.id, b.asset.id, true);
+        await resumeWithdrawals(tx, b.tenant.id, 'test');
+        await setCustomerStatus(tx, b.tenant.id, c.id, 'active', 'test');
+      });
+      expect(await sendingStopped(db, queued.id)).toBeNull();
+      await b.attempt(queued);
+    },
+  );
+
+  it('cannot slip past somebody who stops them at the same time', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 10n);
+    await b.reconcile();
+    const params = {
+      withdrawal: w,
+      signedLedger: b.ledger,
+      expirationLedger: b.ledger + 60,
+      func: 'func',
+      auth: 'auth',
+    };
+    // The pause is not committed yet when the signature is about to be recorded.
+    let begun: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await pauseWithdrawals(tx, b.tenant.id, 'test', 'test');
+      begun = db.tx((other) => beginAttempt(other, params));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(await begun).toBeNull();
+  });
+
+  it('of a disabled asset are refused, and so are transfers', async () => {
+    const b = await Books.create(db);
+    const [x, y] = [await b.customer(), await b.customer()];
+    await b.deposit(x, 100n);
+    await setAssetEnabled(db, b.tenant.id, b.asset.id, false);
+    await expect(b.withdraw(x, 10n)).rejects.toMatchObject({ code: 'asset_disabled' });
+    await expect(move(b, x.id, y.id, 1n)).rejects.toMatchObject({ code: 'asset_disabled' });
   });
 
   it('have one nonce, which depends on nothing a database could forget', async () => {

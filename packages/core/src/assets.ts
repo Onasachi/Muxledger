@@ -136,6 +136,11 @@ export async function resolveAsset(db: Queryable, tenantId: string, ref: string)
   return fromRow(rows[0]!);
 }
 
+/** A disabled asset neither moves between customers nor leaves. */
+export function assertEnabled(asset: Asset): void {
+  if (!asset.enabled) throw new LedgerError('asset_disabled', `${asset.code} is disabled`);
+}
+
 export async function setAssetEnabled(
   db: Queryable,
   tenantId: string,

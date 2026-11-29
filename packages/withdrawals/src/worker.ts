@@ -19,6 +19,7 @@ import {
   recordSigned,
   releaseWithdrawal,
   requestReconciliation,
+  sendingStopped,
   spentBy,
   type Tenant,
   type Withdrawal,
@@ -196,7 +197,7 @@ export class WithdrawalWorker {
     }
 
     const tenant = await getTenant(db, withdrawal.tenantId);
-    if (tenant.withdrawalsPausedAt) return releaseWithdrawal(db, withdrawal.id, 5);
+    if (await sendingStopped(db, withdrawal.id)) return releaseWithdrawal(db, withdrawal.id, 5);
     const paid = await spentBy(db, tenant.id, withdrawal.nonce);
     if (paid) {
       const message = `a payout with this key was already made in ${paid.tx_hash}`;
@@ -474,7 +475,7 @@ export class WithdrawalWorker {
     // pause means that nothing more is sent, not even what is signed already.
     if (
       worthRepeating &&
-      !(await getTenant(db, withdrawal.tenantId)).withdrawalsPausedAt &&
+      !(await sendingStopped(db, withdrawal.id)) &&
       !(await this.#failedOnChain(attempt))
     ) {
       return this.#submit(withdrawal, attempt, signal);

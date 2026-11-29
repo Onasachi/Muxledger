@@ -1,5 +1,5 @@
 import { InvalidAddressError, parseAddress, payoutNonce } from '@muxledger/stellar';
-import { resolveAsset } from './assets.js';
+import { assertEnabled, resolveAsset } from './assets.js';
 import { type Actor, audit } from './audit.js';
 import { getCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
@@ -123,6 +123,7 @@ export async function requestWithdrawal(
     });
   }
   const asset = await resolveAsset(tx, tenantId, params.asset);
+  assertEnabled(asset);
   const customer = await getCustomer(tx, tenantId, params.customerId);
   if (customer.status === 'disabled') {
     throw new LedgerError('customer_disabled', 'customer is disabled');
@@ -273,8 +274,27 @@ export async function listWithdrawals(
 // ---------------------------------------------------------------- processing
 
 /**
- * Leases open withdrawals that are due. Paused tenants are skipped, except for
- * withdrawals that already have a signature out: those must be followed to their end.
+ * Why nothing may be sent for a withdrawal at the moment, not even again: payouts are
+ * paused, or its asset or customer was disabled after it was requested.
+ */
+export async function sendingStopped(db: Queryable, withdrawalId: string): Promise<string | null> {
+  const { rows } = await db.query<{ reason: string | null }>(
+    `SELECT CASE WHEN t.withdrawals_paused_at IS NOT NULL THEN 'payouts are paused'
+                 WHEN NOT a.enabled THEN 'the asset is disabled'
+                 WHEN c.status <> 'active' THEN 'the customer is disabled' END AS reason
+       FROM withdrawals w
+       JOIN tenants t ON t.id = w.tenant_id
+       JOIN assets a ON a.id = w.asset_id
+       JOIN customers c ON c.id = w.customer_id
+      WHERE w.id = $1`,
+    [withdrawalId],
+  );
+  return rows[0]?.reason ?? null;
+}
+
+/**
+ * Leases open withdrawals that are due. Those that may not be signed are skipped, but
+ * withdrawals that already have a signature out must be followed to their end.
  */
 export async function leaseWithdrawals(
   db: Queryable,
@@ -284,11 +304,15 @@ export async function leaseWithdrawals(
     `UPDATE withdrawals w
         SET lease_until = now() + make_interval(secs => $2)
        FROM (
-         SELECT x.id FROM withdrawals x JOIN tenants t ON t.id = x.tenant_id
+         SELECT x.id FROM withdrawals x
+           JOIN tenants t ON t.id = x.tenant_id
+           JOIN assets a ON a.id = x.asset_id
+           JOIN customers c ON c.id = x.customer_id
           WHERE x.status IN ('pending','submitted')
             AND x.next_attempt_at <= now()
             AND (x.lease_until IS NULL OR x.lease_until < now())
-            AND (x.status = 'submitted' OR t.withdrawals_paused_at IS NULL)
+            AND (x.status = 'submitted'
+                 OR (t.withdrawals_paused_at IS NULL AND a.enabled AND c.status = 'active'))
           ORDER BY x.next_attempt_at, x.id
           LIMIT $1
           FOR UPDATE OF x SKIP LOCKED
@@ -405,14 +429,20 @@ export async function beginAttempt(
     auth: string;
   },
 ): Promise<Attempt | null> {
-  const { rows: current } = await tx.query<{ status: WithdrawalStatus; paused: boolean }>(
-    `SELECT w.status, t.withdrawals_paused_at IS NOT NULL AS paused
-       FROM withdrawals w JOIN tenants t ON t.id = w.tenant_id
-      WHERE w.id = $1 FOR UPDATE OF w`,
+  const { rows: current } = await tx.query<{ status: WithdrawalStatus; stopped: boolean }>(
+    // The shared locks make whoever pauses or disables wait for signatures under way, so
+    // that afterwards there are none.
+    `SELECT w.status, t.withdrawals_paused_at IS NOT NULL
+              OR NOT a.enabled OR c.status <> 'active' AS stopped
+       FROM withdrawals w
+       JOIN tenants t ON t.id = w.tenant_id
+       JOIN assets a ON a.id = w.asset_id
+       JOIN customers c ON c.id = w.customer_id
+      WHERE w.id = $1 FOR UPDATE OF w FOR SHARE OF t, a, c`,
     [params.withdrawal.id],
   );
   // The breaker may have tripped since the withdrawal was leased.
-  if (current[0]?.status !== 'pending' || current[0].paused) return null;
+  if (current[0]?.status !== 'pending' || current[0].stopped) return null;
   if (!(await isBacked(tx, params.withdrawal))) return null;
   if (await spentBy(tx, params.withdrawal.tenantId, params.withdrawal.nonce)) return null;
 

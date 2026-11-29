@@ -1,4 +1,4 @@
-import { resolveAsset } from './assets.js';
+import { assertEnabled, resolveAsset } from './assets.js';
 import { getCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
@@ -27,6 +27,7 @@ export async function transfer(
   params: { from: string; to: string; asset: string; amount: bigint; memo?: string },
 ): Promise<Transfer> {
   const asset = await resolveAsset(tx, tenantId, params.asset);
+  assertEnabled(asset);
   const from = params.from === FEES ? null : await getCustomer(tx, tenantId, params.from);
   const to = await getCustomer(tx, tenantId, params.to);
   if (from?.id === to.id) {
