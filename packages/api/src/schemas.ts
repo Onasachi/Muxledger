@@ -1,0 +1,277 @@
+import { Type } from 'typebox';
+
+// Strings of digits: amounts and IDs exceed what a JSON number can hold exactly.
+export const Amount = Type.String({
+  pattern: '^(0|[1-9][0-9]{0,38})$',
+  description: "Integer in the asset's smallest unit, as a string.",
+  examples: ['250000000'],
+});
+export const Uuid = Type.String({ format: 'uuid' });
+const Timestamp = Type.String({ format: 'date-time' });
+const Nullable = <T extends ReturnType<typeof Type.String>>(schema: T) =>
+  Type.Union([schema, Type.Null()]);
+
+export const IdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 64 }) });
+
+export const PageQuery = {
+  limit: Type.Optional(
+    Type.String({ pattern: '^[0-9]{1,3}$', description: '1 to 200, default 50.' }),
+  ),
+  cursor: Type.Optional(Type.String({ maxLength: 64, description: 'From `next_cursor`.' })),
+};
+
+export const page = <T extends ReturnType<typeof Type.Object>>(item: T) =>
+  Type.Object({ data: Type.Array(item), next_cursor: Nullable(Type.String()) });
+
+export const ErrorBody = Type.Object({
+  error: Type.Object({
+    code: Type.String(),
+    message: Type.String(),
+    details: Type.Optional(Type.Unknown()),
+  }),
+  request_id: Type.String(),
+});
+
+// ---------------------------------------------------------------- customers
+
+export const CreateCustomer = Type.Object(
+  {
+    external_ref: Type.String({
+      minLength: 1,
+      maxLength: 255,
+      description: 'Your own user ID.',
+    }),
+  },
+  { additionalProperties: false },
+);
+
+export const UpdateCustomer = Type.Object(
+  { status: Type.Union([Type.Literal('active'), Type.Literal('disabled')]) },
+  { additionalProperties: false },
+);
+
+export const Customer = Type.Object({
+  customer_id: Uuid,
+  external_ref: Type.String(),
+  address_w: Type.String({ description: 'Deposit address. Never changes.' }),
+  muxed_id: Type.String(),
+  status: Type.String(),
+  created_at: Timestamp,
+});
+
+export const Balance = Type.Object({
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  issuer: Nullable(Type.String()),
+  decimals: Type.Integer(),
+  balance: Type.String(),
+  held: Type.String({ description: 'Reserved for withdrawals that are under way.' }),
+  available: Type.String(),
+});
+
+export const Entry = Type.Object({
+  entry_id: Type.String(),
+  txn_id: Uuid,
+  asset: Type.String(),
+  amount: Type.String({ description: 'Signed.' }),
+  balance_after: Type.String(),
+  reason: Type.String(),
+  ref_type: Nullable(Type.String()),
+  ref_id: Nullable(Type.String()),
+  ledger: Type.Union([Type.Integer(), Type.Null()]),
+  created_at: Timestamp,
+});
+
+// ---------------------------------------------------------------- money movement
+
+export const CreateTransfer = Type.Object(
+  {
+    from_customer_id: Type.Union([Uuid, Type.Literal('fees')], {
+      description: 'A customer, or `fees` to move fees you collected.',
+    }),
+    to_customer_id: Uuid,
+    asset: Type.String({ minLength: 1, maxLength: 128 }),
+    amount: Amount,
+    memo: Type.Optional(Type.String({ maxLength: 255 })),
+  },
+  { additionalProperties: false },
+);
+
+export const Transfer = Type.Object({
+  transfer_id: Uuid,
+  from_customer_id: Type.String(),
+  to_customer_id: Uuid,
+  asset: Type.String(),
+  amount: Type.String(),
+  memo: Nullable(Type.String()),
+  created_at: Timestamp,
+});
+
+export const CreateWithdrawal = Type.Object(
+  {
+    customer_id: Uuid,
+    asset: Type.String({
+      minLength: 1,
+      maxLength: 128,
+      description: 'Code, `CODE:ISSUER` or contract address.',
+    }),
+    amount: Amount,
+    destination: Type.String({
+      minLength: 1,
+      maxLength: 128,
+      description: 'G, M, C or W address.',
+    }),
+    fee: Type.Optional(Amount),
+  },
+  { additionalProperties: false },
+);
+
+export const Withdrawal = Type.Object({
+  withdrawal_id: Uuid,
+  customer_id: Uuid,
+  external_ref: Type.String(),
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  amount: Type.String(),
+  fee: Type.String(),
+  destination: Type.String(),
+  status: Type.Union([
+    Type.Literal('pending'),
+    Type.Literal('submitted'),
+    Type.Literal('confirmed'),
+    Type.Literal('failed'),
+  ]),
+  tx_hash: Nullable(Type.String()),
+  ledger: Type.Union([Type.Integer(), Type.Null()]),
+  error: Type.Union([Type.Object({ code: Type.String(), message: Type.String() }), Type.Null()]),
+  created_at: Timestamp,
+  updated_at: Timestamp,
+});
+
+export const Pause = Type.Object(
+  { reason: Type.String({ minLength: 1, maxLength: 255 }) },
+  { additionalProperties: false },
+);
+
+export const PauseState = Type.Object({
+  paused: Type.Boolean(),
+  reason: Nullable(Type.String()),
+  since: Nullable(Type.String()),
+});
+
+// ---------------------------------------------------------------- suspense
+
+export const AssignSuspense = Type.Object({ customer_id: Uuid }, { additionalProperties: false });
+
+export const Suspense = Type.Object({
+  suspense_id: Type.String(),
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  amount: Type.String(),
+  reason: Type.String({
+    description:
+      'no_id, unknown_id, unusable_id, customer_disabled or asset_disabled: why it could not be credited.',
+  }),
+  from: Nullable(Type.String()),
+  muxed_id: Nullable(Type.String()),
+  tx_hash: Type.String(),
+  ledger: Type.Integer(),
+  closed_at: Timestamp,
+  customer_id: Nullable(Type.String()),
+  resolved_at: Nullable(Type.String()),
+});
+
+// ---------------------------------------------------------------- operations
+
+export const ReconciliationResult = Type.Object({
+  asset: Type.String(),
+  status: Type.Union([Type.Literal('ok'), Type.Literal('mismatch')]),
+  ledger: Type.Integer({ description: 'Both sides are as of this ledger.' }),
+  on_chain: Type.String(),
+  ledger_total: Type.String(),
+  difference: Type.String(),
+  detail: Type.Record(Type.String(), Type.Unknown()),
+  checked_at: Timestamp,
+});
+
+export const Reconciliation = Type.Object({
+  status: Type.Union([Type.Literal('ok'), Type.Literal('mismatch'), Type.Literal('unknown')]),
+  withdrawals: PauseState,
+  data: Type.Array(ReconciliationResult),
+});
+
+export const Asset = Type.Object({
+  asset_id: Uuid,
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  issuer: Nullable(Type.String()),
+  decimals: Type.Integer(),
+  enabled: Type.Boolean(),
+  totals: Type.Object({
+    customers: Type.String(),
+    suspense: Type.String(),
+    fees: Type.String(),
+    held: Type.String(),
+    pool: Type.String({ description: 'What the pool should hold on-chain.' }),
+  }),
+});
+
+export const UnlistedToken = Type.Object({
+  token: Type.String(),
+  claimed_asset: Nullable(Type.String()),
+  events: Type.Integer(),
+  last_amount: Nullable(Type.String()),
+  last_from: Nullable(Type.String()),
+  last_tx_hash: Type.String(),
+  last_ledger: Type.Integer(),
+  seen_at: Timestamp,
+});
+
+export const Delivery = Type.Object({
+  event_id: Type.String(),
+  type: Type.String(),
+  status: Type.Union([Type.Literal('pending'), Type.Literal('delivered'), Type.Literal('failed')]),
+  attempts: Type.Integer(),
+  last_status: Type.Union([Type.Integer(), Type.Null()]),
+  last_error: Nullable(Type.String()),
+  next_try_at: Nullable(Type.String()),
+  created_at: Timestamp,
+  data: Type.Record(Type.String(), Type.Unknown()),
+});
+
+export const Status = Type.Object({
+  tenant: Type.Object({
+    tenant_id: Uuid,
+    name: Type.String(),
+    account: Type.String({ description: 'Pooled smart account.' }),
+  }),
+  network_passphrase: Type.String(),
+  withdrawals: PauseState,
+  ingestion: Type.Object({
+    ledger: Type.Integer(),
+    latest_ledger: Type.Union([Type.Integer(), Type.Null()]),
+    lag: Type.Union([Type.Integer(), Type.Null()]),
+    polled_at: Nullable(Type.String()),
+    error: Nullable(Type.String()),
+  }),
+  open: Type.Object({
+    withdrawals: Type.Integer(),
+    suspense: Type.Integer(),
+    webhooks: Type.Integer(),
+    failed_webhooks: Type.Integer(),
+  }),
+});
+
+export const PublicPay = Type.Object({
+  name: Type.String(),
+  address_w: Type.String(),
+  network_passphrase: Type.String(),
+  assets: Type.Array(
+    Type.Object({
+      asset: Type.String(),
+      asset_contract: Type.String(),
+      issuer: Nullable(Type.String()),
+      decimals: Type.Integer(),
+    }),
+  ),
+});

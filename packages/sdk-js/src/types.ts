@@ -1,0 +1,245 @@
+/** An integer in the asset's smallest unit, as a string of digits. */
+export type Amount = string;
+
+export interface Page<T> {
+  data: T[];
+  /** Pass as `cursor` to get the next page. Null on the last one. */
+  next_cursor: string | null;
+}
+
+export interface Customer {
+  customer_id: string;
+  external_ref: string;
+  /** The `W...` deposit address. Never changes. */
+  address_w: string;
+  /** u64 as a string: do not turn it into a number. */
+  muxed_id: string;
+  status: 'active' | 'disabled';
+  created_at: string;
+}
+
+export interface Balance {
+  asset: string;
+  asset_contract: string;
+  issuer: string | null;
+  decimals: number;
+  balance: Amount;
+  held: Amount;
+  available: Amount;
+}
+
+export interface Entry {
+  entry_id: string;
+  txn_id: string;
+  asset: string;
+  /** Signed. */
+  amount: Amount;
+  balance_after: Amount;
+  reason:
+    | 'deposit'
+    | 'withdrawal'
+    | 'transfer'
+    | 'fee'
+    | 'assignment'
+    | 'outflow'
+    | 'opening'
+    | 'adjust';
+  ref_type: string | null;
+  ref_id: string | null;
+  ledger: number | null;
+  created_at: string;
+}
+
+export interface Transfer {
+  transfer_id: string;
+  /** A customer ID, or `fees`. */
+  from_customer_id: string;
+  to_customer_id: string;
+  asset: string;
+  amount: Amount;
+  memo: string | null;
+  created_at: string;
+}
+
+export interface Withdrawal {
+  withdrawal_id: string;
+  customer_id: string;
+  external_ref: string;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  fee: Amount;
+  destination: string;
+  /** `confirmed` and `failed` are final. */
+  status: 'pending' | 'submitted' | 'confirmed' | 'failed';
+  tx_hash: string | null;
+  ledger: number | null;
+  error: { code: string; message: string } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PauseState {
+  paused: boolean;
+  reason: string | null;
+  since: string | null;
+}
+
+export interface SuspenseItem {
+  suspense_id: string;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  reason: 'no_id' | 'unknown_id' | 'unusable_id' | 'customer_disabled' | 'asset_disabled';
+  from: string | null;
+  muxed_id: string | null;
+  tx_hash: string;
+  ledger: number;
+  closed_at: string;
+  customer_id: string | null;
+  resolved_at: string | null;
+}
+
+export interface ReconciliationResult {
+  asset: string;
+  status: 'ok' | 'mismatch';
+  ledger: number;
+  on_chain: Amount;
+  ledger_total: Amount;
+  difference: Amount;
+  detail: Record<string, unknown>;
+  checked_at: string;
+}
+
+export interface Reconciliation {
+  status: 'ok' | 'mismatch' | 'unknown';
+  withdrawals: PauseState;
+  data: ReconciliationResult[];
+}
+
+export interface AssetInfo {
+  asset_id: string;
+  asset: string;
+  asset_contract: string;
+  issuer: string | null;
+  decimals: number;
+  enabled: boolean;
+  totals: {
+    customers: Amount;
+    suspense: Amount;
+    fees: Amount;
+    held: Amount;
+    pool: Amount;
+  };
+}
+
+export interface UnlistedToken {
+  token: string;
+  claimed_asset: string | null;
+  events: number;
+  last_amount: Amount | null;
+  last_from: string | null;
+  last_tx_hash: string;
+  last_ledger: number;
+  seen_at: string;
+}
+
+export interface Delivery {
+  event_id: string;
+  type: WebhookEvent['type'];
+  status: 'pending' | 'delivered' | 'failed';
+  attempts: number;
+  last_status: number | null;
+  last_error: string | null;
+  next_try_at: string | null;
+  created_at: string;
+  data: Record<string, unknown>;
+}
+
+export interface Status {
+  tenant: { tenant_id: string; name: string; account: string };
+  network_passphrase: string;
+  withdrawals: PauseState;
+  ingestion: {
+    ledger: number;
+    latest_ledger: number | null;
+    lag: number | null;
+    polled_at: string | null;
+    error: string | null;
+  };
+  open: { withdrawals: number; suspense: number; webhooks: number; failed_webhooks: number };
+}
+
+// ---------------------------------------------------------------- webhooks
+
+interface DepositData {
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  muxed_id: string | null;
+  from: string | null;
+  tx_hash: string;
+  ledger: number;
+  event_id: string;
+}
+
+interface WithdrawalData {
+  withdrawal_id: string;
+  customer_id: string;
+  external_ref: string;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  fee: Amount;
+  destination: string;
+}
+
+interface Event<T extends string, D> {
+  /** Unique. Delivery is at-least-once: ignore IDs you have already handled. */
+  id: string;
+  type: T;
+  created_at: string;
+  data: D;
+}
+
+export type WebhookEvent =
+  | Event<
+      'deposit.credited',
+      DepositData & {
+        customer_id: string;
+        external_ref: string;
+        /** Set when the deposit was assigned from suspense. */
+        suspense_id?: string;
+      }
+    >
+  | Event<'deposit.suspense', DepositData & { suspense_id: string; reason: SuspenseItem['reason'] }>
+  | Event<'withdrawal.confirmed', WithdrawalData & { tx_hash: string; ledger: number }>
+  | Event<'withdrawal.failed', WithdrawalData & { error: { code: string; message: string } }>
+  | Event<
+      'reconciliation.mismatch',
+      {
+        reconciliation_id: string;
+        asset: string;
+        asset_contract: string;
+        on_chain: Amount;
+        ledger_total: Amount;
+        difference: Amount;
+        ledger: number;
+        withdrawals_paused: boolean;
+        errors?: string[];
+      }
+    >
+  | Event<
+      'outflow.unexpected',
+      {
+        kind: 'transfer' | 'burn' | 'clawback';
+        asset: string;
+        asset_contract: string;
+        amount: Amount;
+        to: string | null;
+        tx_hash: string;
+        ledger: number;
+        event_id: string;
+        withdrawals_paused: boolean;
+      }
+    >;
