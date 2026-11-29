@@ -29,6 +29,8 @@ export interface ApiOptions {
   logger: FastifyBaseLogger;
   /** Requests per minute and API key. */
   rateLimitPerMinute?: number;
+  /** Reconciliations older than this say nothing about now. */
+  reconcileStaleMs?: number;
   /** Serve what the hosted pay page needs without authentication. */
   publicPay?: boolean;
   /** Addresses of proxies whose forwarding headers are believed. */

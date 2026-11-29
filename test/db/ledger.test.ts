@@ -28,6 +28,7 @@ import {
   latestReconciliations,
   leaseOutbox,
   leaseWithdrawals,
+  ledgerSink,
   ledgerTotalAt,
   listSuspense,
   liveAttempt,
@@ -56,7 +57,15 @@ import {
   updateTenant,
   webhookSecrets,
 } from '@muxledger/core';
-import { encodeMuxedContract, endOfLedgerCursor, payoutNonce, U64_MAX } from '@muxledger/stellar';
+import { Reconciler } from '@muxledger/reconciler';
+import {
+  encodeMuxedContract,
+  endOfLedgerCursor,
+  payoutNonce,
+  RpcClient,
+  U64_MAX,
+} from '@muxledger/stellar';
+import { nativeToScVal, SorobanDataBuilder } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, MIGRATIONS } from '../helpers/db.js';
 import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
@@ -1141,6 +1150,11 @@ describe('withdrawals', () => {
     expect(await fate()).toBe('unproven');
     expect(await close()).toBe(false);
 
+    // A match at the same ledger does not settle it. One at a later ledger does.
+    expect((await b.reconcile()).status).toBe('ok');
+    expect(await fate()).toBe('unproven');
+    b.ledger += 1;
+    await b.ingest([], b.ledger);
     expect((await b.reconcile()).status).toBe('ok');
     expect(await fate()).toBe('dead');
     expect(await close()).toBe(true);
@@ -1428,6 +1442,214 @@ describe('reconciliation', () => {
     expect((await b.tenantNow()).withdrawalsPausedAt).not.toBeNull();
     await run(b, 98n);
     expect(await alerts()).toHaveLength(3);
+  });
+
+  it('raises the alarm even while somebody is changing the tenant', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const tenants = 'UPDATE tenants SET name = name WHERE id = $1';
+    let verdict: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await tx.query(tenants, [b.tenant.id]);
+      verdict = run(b, 99n);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(await verdict).toMatchObject({ status: 'mismatch' });
+    expect((await b.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+    // And while many do.
+    const busy = new AbortController();
+    const noise = Promise.all(
+      Array.from({ length: 4 }, async () => {
+        while (!busy.signal.aborted) await db.query(tenants, [b.tenant.id]);
+      }),
+    );
+    for (const onChain of [98n, 97n, 96n]) {
+      expect(await run(b, onChain)).toMatchObject({ status: 'mismatch' });
+    }
+    busy.abort();
+    await noise;
+    expect((await b.outbox()).filter((e) => e.type === 'reconciliation.mismatch')).toHaveLength(4);
+  });
+
+  it('is not fooled by an old answer that arrives late', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const before = b.ledger;
+    await b.deposit(c, 11n);
+    expect(await run(b, 100n)).toMatchObject({ status: 'mismatch', difference: -11n });
+    expect(await run(b, 100n, before)).toMatchObject({ status: 'mismatch', ledgerSeq: b.ledger });
+    expect((await latestReconciliations(db, b.tenant.id))[0]).toMatchObject({
+      status: 'mismatch',
+      ledgerSeq: b.ledger,
+    });
+    expect(await run(b, 111n)).toMatchObject({ status: 'ok' });
+  });
+
+  it('takes proofs back when it finds a mismatch', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    await b.reconcile();
+    expect(await isBacked(db, w)).toBe(true);
+    b.ledger += 5;
+    await b.ingest([], b.ledger);
+    expect((await b.reconcile(-1n)).status).toBe('mismatch');
+    expect(await isBacked(db, w)).toBe(false);
+
+    // Resuming does not help, nor does proof from before.
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const sign = () =>
+      db.tx((tx) =>
+        beginAttempt(tx, {
+          withdrawal: w,
+          signedLedger: b.ledger,
+          expirationLedger: b.ledger + 60,
+          func: 'func',
+          auth: 'auth',
+        }),
+      );
+    expect(await sign()).toBeNull();
+    expect(await run(b, 100n, b.ledger - 1)).toMatchObject({ status: 'mismatch' });
+    expect(await isBacked(db, w)).toBe(false);
+    expect(await sign()).toBeNull();
+
+    b.ledger += 1;
+    await b.ingest([], b.ledger);
+    await b.attempt(w);
+    await expect(
+      db.query('UPDATE books_proofs SET refuted_ledger = 0 WHERE tenant_id = $1', [b.tenant.id]),
+    ).rejects.toThrow('only move forward');
+  });
+
+  it('keeps a mismatch from before anything was proven', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    expect((await b.reconcile(-1n)).status).toBe('mismatch');
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    const w = await b.withdraw(c, 40n);
+    expect(await isBacked(db, w)).toBe(false);
+  });
+
+  describe('by the reconciler', () => {
+    /** An RPC that says how old it is, and that the pool is empty. */
+    const reconciler = (tip: { ledger: number; age?: number }) =>
+      new Reconciler({
+        db,
+        networkPassphrase: 'test',
+        logger: { info() {}, warn() {}, error() {} },
+        catchUpMs: 0,
+        rpc: new RpcClient({
+          url: 'http://rpc.invalid',
+          fetch: async (_, init) => {
+            const { id, method } = JSON.parse(String(init?.body));
+            const seconds = Math.floor((Date.now() - (tip.age ?? 1_000)) / 1_000);
+            const zero = nativeToScVal(0n, { type: 'i128' }).toXdr('base64');
+            const result = {
+              latestLedger: tip.ledger,
+              ...(method === 'getHealth' && { latestLedgerCloseTime: String(seconds) }),
+              ...(method === 'getLedgerEntries' && { entries: [] }),
+              ...(method === 'simulateTransaction' && {
+                results: [{ xdr: zero, auth: [] }],
+                minResourceFee: '1',
+                transactionData: new SorobanDataBuilder().build().toXdr('base64'),
+              }),
+            };
+            return new Response(JSON.stringify({ jsonrpc: '2.0', id, result }));
+          },
+        }),
+      });
+    const checks = async (b: Books) =>
+      (await db.query('SELECT 1 FROM reconciliations WHERE tenant_id = $1', [b.tenant.id]))
+        .rowCount;
+
+    it.each([
+      ['a chain that has stood still', { behind: 0, age: 600_000 }],
+      ['a ledger long before the one that was ingested', { behind: 100 }],
+    ])('is not satisfied by %s', async (_, { behind, ...tip }) => {
+      const b = await Books.create(db);
+      b.ledger += 200;
+      await b.ingest([], b.ledger);
+      const ledger = b.ledger - behind;
+      const [result] = await reconciler({ ledger, ...tip }).reconcileTenant(b.tenant.id);
+      expect(result).toMatchObject({ status: 'stale' });
+      expect(await checks(b)).toBe(0);
+      expect(
+        (await db.query('SELECT 1 FROM books_proofs WHERE tenant_id = $1', [b.tenant.id])).rowCount,
+      ).toBe(0);
+      // Bad news counts, however old.
+      const c = await b.customer();
+      const event = b.event({ amount: 5n, toMuxedId: c.muxedId, ledger: ledger - 1 });
+      await b.ingest([event]);
+      const [bad] = await reconciler({ ledger, ...tip }).reconcileTenant(b.tenant.id);
+      expect(bad).toMatchObject({ status: 'mismatch', difference: -5n });
+    });
+
+    it('is satisfied by a recent one', async () => {
+      const b = await Books.create(db);
+      b.ledger += 200;
+      await b.ingest([], b.ledger);
+      const [result] = await reconciler({ ledger: b.ledger - 20 }).reconcileTenant(b.tenant.id);
+      expect(result).toMatchObject({ status: 'ok', ledgerSeq: b.ledger - 20 });
+      expect(await checks(b)).toBe(1);
+    });
+  });
+});
+
+describe('ingestion', () => {
+  it('does not follow an RPC into the future', async () => {
+    const b = await Books.create(db);
+    const sink = ledgerSink(db, b.tenant.id);
+    const advance = async (ledger: number, latestLedger = ledger) => {
+      const { cursor } = await sink.target();
+      const to = endOfLedgerCursor(ledger);
+      return sink.commit({ from: cursor, to, ledger, latestLedger, events: [] });
+    };
+    expect(await advance(1_010)).toBe(true);
+    expect(await advance(1_011)).toBe(true);
+    // Another network, or somebody who makes things up.
+    await expect(advance(60_000_000)).rejects.toThrow('cannot have closed yet');
+    await expect(advance(1_100)).rejects.toThrow('cannot have closed yet');
+    // More than there is.
+    await expect(advance(1_013, 1_012)).rejects.toThrow('and served 1013');
+    expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(1_011);
+    expect(await advance(1_013)).toBe(true);
+
+    // After an outage there is more to read.
+    await db.query(
+      `UPDATE ingest_cursor SET advanced_at = now() - interval '1 day' WHERE tenant_id = $1`,
+      [b.tenant.id],
+    );
+    expect(await advance(1_013 + 17_280)).toBe(true);
+  });
+
+  it('remembers when the chain last moved', async () => {
+    const b = await Books.create(db);
+    const sink = ledgerSink(db, b.tenant.id);
+    const poll = async (latestLedger: number, latestClosedAt: Date) => {
+      const { cursor } = await sink.target();
+      const to = endOfLedgerCursor(latestLedger);
+      await sink.commit({
+        from: cursor,
+        to,
+        ledger: latestLedger,
+        latestLedger,
+        latestClosedAt,
+        events: [],
+      });
+      return getCursor(db, b.tenant.id, 'main');
+    };
+    const closed = new Date('2026-11-29T12:00:00Z');
+    const first = await poll(1_010, closed);
+    expect(first).toMatchObject({ latestLedger: 1_010, latestClosedAt: closed });
+    const second = await poll(1_010, closed);
+    expect(second.advancedAt).toEqual(first.advancedAt);
+    expect(second.polledAt!.getTime()).toBeGreaterThanOrEqual(first.polledAt!.getTime());
+    const third = await poll(1_011, new Date('2026-11-29T12:00:05Z'));
+    expect(third.advancedAt!.getTime()).toBeGreaterThan(first.advancedAt!.getTime());
   });
 });
 

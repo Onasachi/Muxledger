@@ -313,6 +313,10 @@ export interface IngestCursor {
   cursor: string;
   ledgerSeq: number;
   latestLedger: number | null;
+  /** When the latest ledger closed, according to the RPC. */
+  latestClosedAt: Date | null;
+  /** When the latest ledger was last seen to move, by our clock. */
+  advancedAt: Date | null;
   polledAt: Date | null;
   error: string | null;
 }
@@ -326,10 +330,12 @@ export async function getCursor(
     cursor: string;
     ledger_seq: string;
     latest_ledger: string | null;
+    latest_closed_at: Date | null;
+    advanced_at: Date | null;
     polled_at: Date | null;
     error: string | null;
   }>(
-    `SELECT cursor, ledger_seq, latest_ledger, polled_at, error
+    `SELECT cursor, ledger_seq, latest_ledger, latest_closed_at, advanced_at, polled_at, error
        FROM ingest_cursor WHERE tenant_id = $1 AND stream = $2`,
     [tenantId, stream],
   );
@@ -339,6 +345,8 @@ export async function getCursor(
     cursor: r.cursor,
     ledgerSeq: Number(r.ledger_seq),
     latestLedger: r.latest_ledger === null ? null : Number(r.latest_ledger),
+    latestClosedAt: r.latest_closed_at,
+    advancedAt: r.advanced_at,
     polledAt: r.polled_at,
     error: r.error,
   };
@@ -357,15 +365,57 @@ export async function advanceCursor(
     to: string;
     ledgerSeq: number;
     latestLedger: number;
+    latestClosedAt?: Date | null;
   },
 ): Promise<boolean> {
   const { rowCount } = await tx.query(
     `UPDATE ingest_cursor
-        SET cursor = $4, ledger_seq = $5, latest_ledger = $6, polled_at = now(), error = NULL
+        SET cursor = $4, ledger_seq = $5, polled_at = now(), error = NULL,
+            advanced_at = CASE WHEN latest_ledger IS DISTINCT FROM $6 THEN now()
+                               ELSE advanced_at END,
+            latest_ledger = $6, latest_closed_at = $7
       WHERE tenant_id = $1 AND stream = $2 AND cursor = $3`,
-    [params.tenantId, params.stream, params.from, params.to, params.ledgerSeq, params.latestLedger],
+    [
+      params.tenantId,
+      params.stream,
+      params.from,
+      params.to,
+      params.ledgerSeq,
+      params.latestLedger,
+      params.latestClosedAt ?? null,
+    ],
   );
   return rowCount === 1;
+}
+
+/** No Stellar network closes ledgers faster than this, by far. */
+const MAX_LEDGERS_PER_SECOND = 3;
+const LEDGER_SLACK = 20;
+
+/**
+ * Refuses progress that cannot be. An RPC that serves another network, or that makes things
+ * up, would otherwise move ingestion past ledgers that have not closed yet, and what
+ * happens in them would never be read.
+ */
+export async function assertPlausible(
+  db: Queryable,
+  tenantId: string,
+  batch: { ledger: number; latestLedger: number },
+): Promise<void> {
+  if (batch.ledger > batch.latestLedger) {
+    throw new Error(`the RPC is at ledger ${batch.latestLedger}, and served ${batch.ledger}`);
+  }
+  const { rows } = await db.query<{ most: string | null }>(
+    `SELECT floor(latest_ledger + $2 * EXTRACT(EPOCH FROM now() - advanced_at) + $3) AS most
+       FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
+    [tenantId, MAX_LEDGERS_PER_SECOND, LEDGER_SLACK],
+  );
+  const most = rows[0]?.most;
+  if (most && batch.latestLedger > Number(most)) {
+    throw new Error(
+      `the RPC claims to be at ledger ${batch.latestLedger}, which cannot have closed yet`,
+    );
+  }
 }
 
 /**

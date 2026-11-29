@@ -1,7 +1,7 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
 import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
 import { cursorScannedThrough, parseEventId } from './event-id.js';
-import type { RawEvent, RpcClient, TopicFilter } from './rpc.js';
+import { closeTime, type RawEvent, type RpcClient, type TopicFilter } from './rpc.js';
 import { spentNonces } from './transaction.js';
 
 /** A contract event, not yet interpreted. */
@@ -32,6 +32,8 @@ export interface EventPage {
   scannedThrough: number;
   /** Latest ledger known to the source. */
   latestLedger: number;
+  /** When that closed, if the source says. */
+  latestClosedAt?: Date | null;
 }
 
 export interface EventSource {
@@ -157,6 +159,7 @@ export class RpcEventSource implements EventSource {
       cursor: page.cursor,
       scannedThrough: cursorScannedThrough(page.cursor),
       latestLedger: page.latestLedger,
+      latestClosedAt: closeTime(page.latestLedgerCloseTime),
     };
   }
 

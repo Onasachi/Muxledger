@@ -47,6 +47,8 @@ export interface IngestBatch {
   /** Ledger that is complete once this batch is stored. */
   ledger: number;
   latestLedger: number;
+  /** When the latest ledger closed, if the source says. */
+  latestClosedAt: Date | null;
   events: TokenEventRecord[];
 }
 
@@ -285,6 +287,7 @@ export class Ingestor {
         to,
         ledger: isLast ? page.scannedThrough : cursorScannedThrough(to),
         latestLedger: page.latestLedger,
+        latestClosedAt: page.latestClosedAt ?? null,
         events,
       });
       // Someone moved the cursor. Start over from wherever it is now.
@@ -296,11 +299,14 @@ export class Ingestor {
   }
 }
 
+/** Nodes behind one address differ by a few ledgers. */
+const NORMAL_LAG = 20;
+
 /** True for conditions that pass by themselves, as opposed to ones that need a human. */
 export function isExpectedInterruption(error: unknown): boolean {
   return (
     isTransient(error) ||
-    error instanceof RpcBehindError ||
+    (error instanceof RpcBehindError && error.requestedLedger - error.latestLedger <= NORMAL_LAG) ||
     error instanceof TransactionUnavailableError
   );
 }

@@ -3,6 +3,7 @@ import { type ApiServer, buildServer } from '@muxledger/api';
 import {
   checkInvariants,
   createApiKey,
+  createAsset,
   type Database,
   recordReconciliation,
   type Scope,
@@ -485,13 +486,54 @@ describe('operations', () => {
     expect((await call('GET', '/v1/reconciliation')).body).toMatchObject({
       status: 'ok',
       withdrawals: { paused: false },
-      data: [{ asset: 'USDC', on_chain: '100', ledger_total: '100', difference: '0' }],
+      data: [
+        {
+          asset: 'USDC',
+          asset_contract: books.asset.contract,
+          on_chain: '100',
+          ledger_total: '100',
+          difference: '0',
+        },
+      ],
     });
+
+    // An asset that nobody has looked at, or a look from long ago, is not "ok".
+    const status = async (server = app) => {
+      const headers = { authorization: `Bearer ${key}` };
+      const r = await server.inject({ method: 'GET', url: '/v1/reconciliation', headers });
+      return r.json().status;
+    };
+    const impatient = await buildServer({
+      db,
+      networkPassphrase: PASSPHRASE,
+      logger: pino({ level: 'silent' }),
+      reconcileStaleMs: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await status(impatient)).toBe('stale');
+    await impatient.close();
+    const other = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: books.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: books.ledger,
+      }),
+    );
+    expect(await status()).toBe('unknown');
+    await recordReconciliation(db, other, { onChain: 0n, ledgerSeq: books.ledger });
+    expect(await status()).toBe('ok');
     await run(90n);
     expect((await call('GET', '/v1/reconciliation')).body).toMatchObject({
       status: 'mismatch',
       withdrawals: { paused: true },
-      data: [{ difference: '-10' }],
+      data: [
+        { asset: 'EURC', difference: '0' },
+        { asset: 'USDC', difference: '-10' },
+      ],
     });
     const history = await call('GET', '/v1/reconciliation/history?only=mismatch');
     expect(history.body.data).toHaveLength(1);

@@ -102,6 +102,7 @@ export interface SuspenseItem {
 
 export interface ReconciliationResult {
   asset: string;
+  asset_contract: string;
   status: 'ok' | 'mismatch';
   ledger: number;
   on_chain: Amount;
@@ -112,7 +113,8 @@ export interface ReconciliationResult {
 }
 
 export interface Reconciliation {
-  status: 'ok' | 'mismatch' | 'unknown';
+  /** `ok` only if every listed asset was found to match lately. */
+  status: 'ok' | 'mismatch' | 'stale' | 'unknown';
   withdrawals: PauseState;
   data: ReconciliationResult[];
 }
@@ -164,6 +166,8 @@ export interface Status {
     ledger: number;
     latest_ledger: number | null;
     lag: number | null;
+    /** If this is long ago, the RPC is stuck, whatever the lag says. */
+    latest_closed_at: string | null;
     polled_at: string | null;
     error: string | null;
   };

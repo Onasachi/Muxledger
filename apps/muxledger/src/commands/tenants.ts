@@ -32,11 +32,13 @@ import { parse, UsageError } from '../args.js';
 import { headers, read, required } from '../config.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 
-export function chain() {
+export function chain(use: 'live' | 'reconcile' = 'live') {
+  const own = use === 'reconcile' && read(process.env, 'RECONCILE_RPC_URL') !== undefined;
+  const prefix = own ? 'RECONCILE' : 'STELLAR';
   return {
     rpc: new RpcClient({
-      url: required(process.env, 'STELLAR_RPC_URL'),
-      headers: headers(process.env, 'STELLAR_RPC_HEADERS'),
+      url: required(process.env, `${prefix}_RPC_URL`),
+      headers: headers(process.env, `${prefix}_RPC_HEADERS`),
     }),
     networkPassphrase: required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
   };

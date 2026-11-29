@@ -42,6 +42,34 @@ export interface Context {
 /** Runs a service until aborted. Rejects if it cannot start. */
 export type Service = (ctx: Context, signal: AbortSignal) => Promise<void>;
 
+/**
+ * Waits until an RPC has said that it serves the right network. One that serves another
+ * has ledgers with the same numbers, and everything in them would look like ours.
+ */
+async function assertNetwork(
+  { config, logger }: Context,
+  uses: readonly ('live' | 'backfill' | 'reconcile')[],
+  signal: AbortSignal,
+): Promise<void> {
+  for (const use of uses) {
+    if (use === 'backfill' && !config.backfillRpcUrl) continue;
+    const rpc = rpcFor(config, use);
+    for (;;) {
+      try {
+        const { passphrase } = await rpc.getNetwork(signal);
+        if (passphrase === config.networkPassphrase) break;
+        throw new ConfigError(
+          `the ${use} RPC is on "${passphrase}", not "${config.networkPassphrase}"`,
+        );
+      } catch (error) {
+        if (error instanceof ConfigError || signal.aborted) throw error;
+        logger.warn({ err: error, use }, 'cannot reach the RPC');
+        await sleep(2_000, signal);
+      }
+    }
+  }
+}
+
 /** Each endpoint gets its own credentials and nobody else's. */
 export function rpcFor(config: Config, use: 'live' | 'backfill' | 'reconcile' = 'live'): RpcClient {
   if (use === 'backfill' && config.backfillRpcUrl) {
@@ -61,6 +89,7 @@ const api: Service = async ({ config, db, logger }, signal) => {
     rateLimitPerMinute: config.rateLimitPerMinute,
     publicPay: config.publicPay,
     trustProxy: config.trustProxy,
+    reconcileStaleMs: Math.max(900_000, 3 * config.reconcileIntervalMs),
   });
   await app.listen({ host: config.host, port: config.port });
   await aborted(signal);
@@ -72,6 +101,7 @@ const api: Service = async ({ config, db, logger }, signal) => {
  * several would be safe, just wasteful.
  */
 const ingestor: Service = async (ctx, signal) => {
+  await assertNetwork(ctx, ['live', 'backfill'], signal);
   while (!signal.aborted) {
     await ctx.db.tryLock('muxledger:ingestor', () => ingestAll(ctx, signal));
     await sleep(5_000, signal).catch(() => {});
@@ -172,6 +202,7 @@ const withdrawals: Service = async (ctx, signal) => {
     logger.warn({}, 'SUBMITTER is none: payouts are queued, not sent');
     return aborted(signal);
   }
+  await assertNetwork(ctx, ['live', 'reconcile'], signal);
   await new WithdrawalWorker({
     db,
     rpc: rpcFor(config),
@@ -196,7 +227,9 @@ const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
   }).run(signal);
 };
 
-const reconciler: Service = async ({ config, db, logger, metrics }, signal) => {
+const reconciler: Service = async (ctx, signal) => {
+  const { config, db, logger, metrics } = ctx;
+  await assertNetwork(ctx, ['reconcile'], signal);
   await new Reconciler({
     db,
     rpc: rpcFor(config, 'reconcile'),
@@ -204,7 +237,7 @@ const reconciler: Service = async ({ config, db, logger, metrics }, signal) => {
     logger,
     intervalMs: config.reconcileIntervalMs,
     onResult: (result, asset) => {
-      if (result.status === 'lagging') return;
+      if (result.status !== 'ok' && result.status !== 'mismatch') return;
       const labels = { tenant: asset.tenantId, asset: asset.contract };
       metrics.difference.set(labels, Number(result.difference));
       metrics.reconciledAt.set(labels, Date.now() / 1_000);
@@ -240,6 +273,8 @@ export async function runServices(
       try {
         await REGISTRY[name]({ ...ctx, logger: ctx.logger.child({ service: name }) }, combined);
       } catch (error) {
+        // Told to stop before it had started.
+        if (signal.aborted) return;
         stop.abort();
         throw error;
       }

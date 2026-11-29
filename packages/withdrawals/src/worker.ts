@@ -211,6 +211,10 @@ export class WithdrawalWorker {
       logger.warn({ tenant: tenant.id, unseen }, 'ingestion is behind; not signing payouts');
       return releaseWithdrawal(db, withdrawal.id, 5);
     }
+    if (unseen < -MAX_UNSEEN_LEDGERS) {
+      logger.warn({ tenant: tenant.id, unseen }, 'the RPC is behind; not signing payouts');
+      return releaseWithdrawal(db, withdrawal.id, 5);
+    }
 
     if (!(await isBacked(db, withdrawal))) {
       await requestReconciliation(db, tenant.id, withdrawal.assetId);

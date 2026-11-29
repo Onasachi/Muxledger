@@ -10,6 +10,8 @@ Metrics are at `/metrics` on `METRICS_PORT`, prefixed `muxledger_`. Alert on:
 | `reconciliation_difference` is not 0                         | Books and chain disagree                                      |
 | `time() - reconciliation_timestamp_seconds` above 15 minutes | Nobody is checking                                            |
 | `ingest_lag_ledgers` above 60 for 5 minutes                  | Deposits are late, and payouts cannot be confirmed            |
+| `chain_tip_age_seconds` above 120                            | The RPC is stuck, and says that it has caught up              |
+| `ingest_poll_age_seconds` above 120                          | Nobody is reading the chain                                   |
 | `withdrawal_oldest_open_seconds` above 1800                  | Payouts are stuck                                             |
 | `outbox_failed` grows                                        | A business stopped hearing from you                           |
 | `outbox_pending` above 1000 for 10 minutes                   | The same, earlier                                             |

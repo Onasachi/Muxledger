@@ -93,6 +93,7 @@ export const suspense = (s: SuspenseItem) => ({
 
 export const reconciliation = (r: Reconciliation) => ({
   asset: r.asset,
+  asset_contract: r.contract,
   status: r.status,
   ledger: r.ledgerSeq,
   on_chain: r.onChain.toString(),

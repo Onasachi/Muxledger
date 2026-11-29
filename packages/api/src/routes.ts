@@ -487,18 +487,19 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     },
     async (request) => {
       const { tenantId } = request.apiKey;
-      const [tenant, results] = await Promise.all([
+      const [tenant, assets, results] = await Promise.all([
         getTenant(db, tenantId),
+        listAssets(db, tenantId),
         latestReconciliations(db, tenantId),
       ]);
-      const status =
-        results.length === 0
-          ? ('unknown' as const)
-          : results.some((r) => r.status === 'mismatch')
-            ? ('mismatch' as const)
-            : ('ok' as const);
+      const oldest = Date.now() - (options.reconcileStaleMs ?? 900_000);
+      const judge = (): 'ok' | 'mismatch' | 'stale' | 'unknown' => {
+        if (results.some((r) => r.status === 'mismatch')) return 'mismatch';
+        if (results.length < Math.max(1, assets.length)) return 'unknown';
+        return results.some((r) => r.createdAt.getTime() < oldest) ? 'stale' : 'ok';
+      };
       return {
-        status,
+        status: judge(),
         withdrawals: present.pauseState(tenant),
         data: results.map(present.reconciliation),
       };
@@ -676,6 +677,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
             cursor.latestLedger === null
               ? null
               : Math.max(0, cursor.latestLedger - cursor.ledgerSeq),
+          latest_closed_at: cursor.latestClosedAt?.toISOString() ?? null,
           polled_at: cursor.polledAt?.toISOString() ?? null,
           error: cursor.error,
         },

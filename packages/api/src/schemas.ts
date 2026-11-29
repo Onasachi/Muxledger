@@ -185,6 +185,7 @@ export const Suspense = Type.Object({
 
 export const ReconciliationResult = Type.Object({
   asset: Type.String(),
+  asset_contract: Type.String(),
   status: Type.Union([Type.Literal('ok'), Type.Literal('mismatch')]),
   ledger: Type.Integer({ description: 'Both sides are as of this ledger.' }),
   on_chain: Type.String(),
@@ -195,7 +196,14 @@ export const ReconciliationResult = Type.Object({
 });
 
 export const Reconciliation = Type.Object({
-  status: Type.Union([Type.Literal('ok'), Type.Literal('mismatch'), Type.Literal('unknown')]),
+  status: Type.Union(
+    [Type.Literal('ok'), Type.Literal('mismatch'), Type.Literal('stale'), Type.Literal('unknown')],
+    {
+      description:
+        '`ok` only if every listed asset was found to match lately. `stale`: not lately. ' +
+        '`unknown`: some asset has never been checked.',
+    },
+  ),
   withdrawals: PauseState,
   data: Type.Array(ReconciliationResult),
 });
@@ -251,6 +259,13 @@ export const Status = Type.Object({
     ledger: Type.Integer(),
     latest_ledger: Type.Union([Type.Integer(), Type.Null()]),
     lag: Type.Union([Type.Integer(), Type.Null()]),
+    latest_closed_at: Nullable(
+      Type.String({
+        description:
+          'When the latest ledger closed, according to the RPC. If that is long ago, the RPC ' +
+          'is stuck, whatever the lag says.',
+      }),
+    ),
     polled_at: Nullable(Type.String()),
     error: Nullable(Type.String()),
   }),

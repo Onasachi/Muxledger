@@ -27,7 +27,11 @@ export default async function Overview() {
     mux.withdrawals.list({ limit: 8 }),
     mux.assets.unlisted(),
   ]);
-  const resultOf = (code: string) => reconciliation.data.find((r) => r.asset === code);
+  // Codes are not unique on Stellar.
+  const resultOf = (contract: string) =>
+    reconciliation.data.find((r) => r.asset_contract === contract);
+  const tip = state.ingestion.latest_closed_at;
+  const stuck = tip !== null && Date.now() - Date.parse(tip) > 120_000;
   const decimalsOf = (contract: string) =>
     list.find((a) => a.asset_contract === contract)?.decimals ?? 0;
 
@@ -35,6 +39,11 @@ export default async function Overview() {
     <Page title="Overview">
       <Refresh seconds={10} />
 
+      {reconciliation.status === 'stale' && (
+        <Banner tone="warn" title="Nobody has compared the books with the chain lately">
+          Payouts wait for it. Is the reconciler running, and is its RPC up to date?
+        </Banner>
+      )}
       {reconciliation.status === 'mismatch' && (
         <Banner tone="bad" title="The books do not match the chain">
           See{' '}
@@ -57,7 +66,9 @@ export default async function Overview() {
           <Status value={reconciliation.status} />
         </Figure>
         <Figure label="Deposits" note={`ledger ${state.ingestion.ledger.toLocaleString('en-US')}`}>
-          {state.ingestion.lag === null || state.ingestion.lag > 20 ? (
+          {stuck ? (
+            <Badge tone="bad">the RPC is stuck since {ago(tip)}</Badge>
+          ) : state.ingestion.lag === null || state.ingestion.lag > 20 ? (
             <Badge tone="warn">{state.ingestion.lag ?? '?'} ledgers behind</Badge>
           ) : (
             <Badge tone="good">live</Badge>
@@ -122,7 +133,7 @@ export default async function Overview() {
                 <>
                   <Amount units={a.totals.pool} decimals={a.decimals} />
                   <br />
-                  <Status value={resultOf(a.asset)?.status ?? 'unknown'} />
+                  <Status value={resultOf(a.asset_contract)?.status ?? 'unknown'} />
                 </>
               ),
             },

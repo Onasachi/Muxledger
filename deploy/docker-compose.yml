@@ -46,6 +46,11 @@ x-payout-env: &payout-env
   AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
   OPERATOR_SECRET_KEY: ${OPERATOR_SECRET_KEY:-}
 
+# Whoever asks whether the books are right, or whether a payout happened.
+x-proof-env: &proof-env
+  RECONCILE_RPC_URL: ${RECONCILE_RPC_URL:-}
+  RECONCILE_RPC_HEADERS: ${RECONCILE_RPC_HEADERS:-}
+
 x-after-migration: &after-migration
   migrate:
     condition: service_completed_successfully
@@ -86,6 +91,7 @@ services:
     environment:
       <<: *env
       PUBLIC_PAY: ${PUBLIC_PAY:-false}
+      RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
       TRUST_PROXY: ${TRUST_PROXY:-false}
     # Loopback only. Put a TLS-terminating proxy in front to expose it.
@@ -111,7 +117,7 @@ services:
     <<: *app
     command: ["serve", "--only", "withdrawals"]
     environment:
-      <<: [*env, *payout-env]
+      <<: [*env, *payout-env, *proof-env]
       WITHDRAWAL_AUTH_TTL_LEDGERS: ${WITHDRAWAL_AUTH_TTL_LEDGERS:-60}
       WITHDRAWAL_MAX_ATTEMPTS: ${WITHDRAWAL_MAX_ATTEMPTS:-3}
     depends_on: *after-migration
@@ -130,9 +136,7 @@ services:
     <<: *app
     command: ["serve", "--only", "reconciler"]
     environment:
-      <<: *env
-      RECONCILE_RPC_URL: ${RECONCILE_RPC_URL:-}
-      RECONCILE_RPC_HEADERS: ${RECONCILE_RPC_HEADERS:-}
+      <<: [*env, *proof-env]
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
     depends_on: *after-migration
     healthcheck: *worker-health
@@ -171,7 +175,7 @@ services:
     profiles: [tools]
     restart: "no"
     environment:
-      <<: [*env, *payout-env]
+      <<: [*env, *payout-env, *proof-env]
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}

@@ -1,5 +1,12 @@
 import { listAssets } from './assets.js';
-import { advanceCursor, bookEvent, countUnlisted, getCursor, type PoolEvent } from './chain.js';
+import {
+  advanceCursor,
+  assertPlausible,
+  bookEvent,
+  countUnlisted,
+  getCursor,
+  type PoolEvent,
+} from './chain.js';
 import type { Database } from './db.js';
 import { getTenant } from './tenants.js';
 
@@ -8,6 +15,7 @@ export interface IngestBatch {
   to: string;
   ledger: number;
   latestLedger: number;
+  latestClosedAt?: Date | null;
   events: PoolEvent[];
 }
 
@@ -33,6 +41,7 @@ export function ledgerSink(
       const counts: Record<string, number> = {};
       const committed = await db.tx(async (tx) => {
         for (const key of Object.keys(counts)) delete counts[key];
+        await assertPlausible(tx, tenantId, batch);
         // First, so that a lost race costs nothing.
         const moved = await advanceCursor(tx, {
           tenantId,
@@ -41,6 +50,7 @@ export function ledgerSink(
           to: batch.to,
           ledgerSeq: batch.ledger,
           latestLedger: batch.latestLedger,
+          latestClosedAt: batch.latestClosedAt ?? null,
         });
         if (!moved) return false;
         if (batch.events.length === 0) return true;

@@ -7,7 +7,7 @@ import {
   parseEventId,
 } from './event-id.js';
 import type { ContractEvent, EventPage, EventSource } from './event-source.js';
-import type { RawLedger, RpcClient, TopicFilter } from './rpc.js';
+import { closeTime, type RawLedger, type RpcClient, type TopicFilter } from './rpc.js';
 import { spentNonces } from './transaction.js';
 
 export interface LedgerMetaSourceOptions {
@@ -73,6 +73,7 @@ export class LedgerMetaSource implements EventSource {
       cursor: last < start ? cursor : endOfLedgerCursor(last),
       scannedThrough: last,
       latestLedger: result.latestLedger,
+      latestClosedAt: closeTime(result.latestLedgerCloseTime),
     };
   }
 

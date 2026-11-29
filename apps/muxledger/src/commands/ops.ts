@@ -57,7 +57,8 @@ export const verify: Command = async (argv) => {
 /** Compares books and chain now. Exits with 1 on a mismatch. */
 export const reconcile: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
-  const { rpc, networkPassphrase } = chain();
+  // The one that the service asks. Another opinion would overrule it.
+  const { rpc, networkPassphrase } = chain('reconcile');
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const reconciler = new Reconciler({

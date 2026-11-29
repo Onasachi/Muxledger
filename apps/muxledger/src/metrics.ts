@@ -53,6 +53,24 @@ export class Metrics {
         },
       });
     };
+    // ALERT when it grows: the RPC is stuck, and says that it is not.
+    query(
+      'chain_tip_age_seconds',
+      'Time since the latest ledger that the RPC knows of closed',
+      `SELECT tenant_id AS tenant,
+              EXTRACT(EPOCH FROM now() - COALESCE(latest_closed_at, advanced_at)) AS value
+         FROM ingest_cursor WHERE stream = 'main'
+          AND COALESCE(latest_closed_at, advanced_at) IS NOT NULL`,
+      ['tenant'],
+    );
+    // ALERT when it grows: nobody is reading the chain.
+    query(
+      'ingest_poll_age_seconds',
+      'Time since the chain was last read',
+      `SELECT tenant_id AS tenant, EXTRACT(EPOCH FROM now() - polled_at) AS value
+         FROM ingest_cursor WHERE stream = 'main' AND polled_at IS NOT NULL`,
+      ['tenant'],
+    );
     query(
       'withdrawals_open',
       'Payouts under way',

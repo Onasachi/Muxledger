@@ -3,13 +3,14 @@ import {
   type Database,
   getCursor,
   getTenant,
+  ledgerTotalAt,
   listAssets,
   listTenants,
   parseReconciliationRequest,
   type Reconciliation,
   recordReconciliation,
 } from '@muxledger/core';
-import { Alarm, type RpcClient, readTokenBalance, sleep } from '@muxledger/stellar';
+import { Alarm, closeTime, type RpcClient, readTokenBalance, sleep } from '@muxledger/stellar';
 
 export interface Logger {
   info(data: object, message: string): void;
@@ -35,7 +36,17 @@ export interface ReconcilerOptions {
   onResult?: (result: ReconcileResult, asset: Asset) => void;
 }
 
-export type ReconcileResult = Reconciliation | { status: 'lagging'; behind: number };
+export type ReconcileResult =
+  | Reconciliation
+  /** Ingestion has not reached the ledger of the balance yet. */
+  | { status: 'lagging'; behind: number }
+  /** The RPC serves an old balance. That it fits the books says nothing about now. */
+  | { status: 'stale'; reason: string };
+
+/** A chain that has not moved for so long is an RPC that is stuck. */
+const MAX_AGE_MS = 120_000;
+/** Ledgers that two healthy RPCs can be apart. */
+const MAX_APART = 60;
 
 /** Requests that arrive this close together are answered by one look. */
 const GATHER_MS = 200;
@@ -146,10 +157,14 @@ export class Reconciler {
 
     // The books can only be judged at a ledger they have reached.
     const behind = await this.#waitFor(tenant.id, reading.ledger, options.signal);
+    const stale = await this.#staleness(tenant.id, reading.ledger, options.signal);
     let result: ReconcileResult;
     if (behind > 0 || reading.ledger < asset.openingLedger) {
       result = { status: 'lagging', behind };
       logger.warn({ tenant: tenant.id, behind }, 'ingestion is behind; not reconciling');
+    } else if (stale && (await this.#fits(asset, reading))) {
+      result = { status: 'stale', reason: stale };
+      logger.error({ tenant: tenant.id, asset: asset.code, stale }, 'cannot reconcile');
     } else {
       result = await recordReconciliation(
         db,
@@ -176,6 +191,25 @@ export class Reconciler {
     }
     this.#o.onResult?.(result, asset);
     return result;
+  }
+
+  /** Why a balance of this ledger is too old to prove anything, if it is. */
+  async #staleness(tenantId: string, ledger: number, signal?: AbortSignal): Promise<string | null> {
+    const { ledgerSeq } = await getCursor(this.#o.db, tenantId, 'main');
+    if (ledger < ledgerSeq - MAX_APART) {
+      return `the RPC is at ledger ${ledger}, ${ledgerSeq - ledger} behind ingestion`;
+    }
+    const tip = closeTime((await this.#o.rpc.getHealth(signal)).latestLedgerCloseTime);
+    const age = tip === null ? 0 : Date.now() - tip.getTime();
+    return age > MAX_AGE_MS
+      ? `the latest ledger of the RPC closed ${Math.round(age / 1_000)} seconds ago`
+      : null;
+  }
+
+  /** Bad news is news, however old. */
+  async #fits(asset: Asset, reading: { ledger: number; amount: bigint }): Promise<boolean> {
+    const total = await ledgerTotalAt(this.#o.db, asset.tenantId, asset.id, reading.ledger);
+    return total === reading.amount;
   }
 
   /** Waits until a ledger is ingested. Returns how many ledgers are still missing. */

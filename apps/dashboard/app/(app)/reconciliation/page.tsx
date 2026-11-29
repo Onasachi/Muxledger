@@ -16,7 +16,8 @@ export default async function Reconciliation() {
     mux.reconciliation.history({ limit: 20, only: 'mismatch' }),
     assets(),
   ]);
-  const decimalsOf = (code: string) => list.find((a) => a.asset === code)?.decimals ?? 0;
+  const decimalsOf = (contract: string) =>
+    list.find((a) => a.asset_contract === contract)?.decimals ?? 0;
   const part = (detail: Record<string, unknown>, name: string) => String(detail[name] ?? '0');
 
   return (
@@ -34,7 +35,7 @@ export default async function Reconciliation() {
     >
       <Refresh seconds={5} />
       {latest.data.map((r) => {
-        const decimals = decimalsOf(r.asset);
+        const decimals = decimalsOf(r.asset_contract);
         const errors = r.detail['errors'] as string[] | undefined;
         const row = (label: string, units: string, strong = false) => (
           <div
@@ -47,7 +48,7 @@ export default async function Reconciliation() {
           </div>
         );
         return (
-          <section key={r.asset} className="rounded-md border border-line bg-sheet">
+          <section key={r.asset_contract} className="rounded-md border border-line bg-sheet">
             <h2 className="flex items-center justify-between border-b border-line px-4 py-3 font-semibold">
               {r.asset}
               <Status value={r.status} />
@@ -101,12 +102,12 @@ function History({
   decimalsOf,
 }: {
   rows: Awaited<ReturnType<Awaited<ReturnType<typeof api>>['reconciliation']['history']>>;
-  decimalsOf: (code: string) => number;
+  decimalsOf: (contract: string) => number;
 }) {
   return (
     <Table
       rows={rows}
-      rowKey={(r) => `${r.asset}:${r.ledger}:${r.checked_at}`}
+      rowKey={(r) => `${r.asset_contract}:${r.ledger}:${r.checked_at}`}
       empty="Nothing here."
       columns={[
         { head: 'Checked', cell: (r) => formatTime(r.checked_at) },
@@ -115,17 +116,17 @@ function History({
         {
           head: 'On-chain',
           align: 'right',
-          cell: (r) => <Amount units={r.on_chain} decimals={decimalsOf(r.asset)} />,
+          cell: (r) => <Amount units={r.on_chain} decimals={decimalsOf(r.asset_contract)} />,
         },
         {
           head: 'Books',
           align: 'right',
-          cell: (r) => <Amount units={r.ledger_total} decimals={decimalsOf(r.asset)} />,
+          cell: (r) => <Amount units={r.ledger_total} decimals={decimalsOf(r.asset_contract)} />,
         },
         {
           head: 'Difference',
           align: 'right',
-          cell: (r) => <Amount units={r.difference} decimals={decimalsOf(r.asset)} />,
+          cell: (r) => <Amount units={r.difference} decimals={decimalsOf(r.asset_contract)} />,
         },
         { head: 'Result', cell: (r) => <Status value={r.status} /> },
       ]}

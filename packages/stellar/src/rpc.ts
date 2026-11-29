@@ -26,6 +26,14 @@ export interface GetEventsResult {
   cursor: string;
   latestLedger: number;
   oldestLedger: number;
+  /** Unix seconds, as a string. */
+  latestLedgerCloseTime?: string;
+}
+
+/** Close time of a ledger, from Unix seconds. Null if the RPC does not say. */
+export function closeTime(seconds: string | number | undefined): Date | null {
+  const n = Number(seconds);
+  return Number.isFinite(n) && n > 0 ? new Date(n * 1_000) : null;
 }
 
 export interface RawLedger {
@@ -39,6 +47,7 @@ export interface GetLedgersResult {
   latestLedger: number;
   oldestLedger: number;
   cursor: string;
+  latestLedgerCloseTime?: number | string;
 }
 
 export interface GetTransactionResult {
@@ -153,13 +162,16 @@ export class RpcClient {
     latestLedger: number;
     oldestLedger: number;
     ledgerRetentionWindow: number;
+    latestLedgerCloseTime?: string;
   }> {
     return this.#read('getHealth', undefined, signal);
   }
 
-  async getNetwork(): Promise<{ passphrase: string; protocolVersion: number }> {
+  async getNetwork(signal?: AbortSignal): Promise<{ passphrase: string; protocolVersion: number }> {
     const r = await this.#read<{ passphrase: string; protocolVersion: number | string }>(
       'getNetwork',
+      undefined,
+      signal,
     );
     return { passphrase: r.passphrase, protocolVersion: Number(r.protocolVersion) };
   }

@@ -159,7 +159,12 @@ ledger      = -world               as of ledger L
 Movements on the chain are stamped with their ledger, so the books can be evaluated at
 exactly the ledger the balance was read at. There is no window in which a healthy system
 reports a difference. A mismatch is stored, announced (`reconciliation.mismatch`) and pauses
-payouts, unless the tenant turned that off.
+payouts, unless the tenant turned that off. It also takes back every proof up to its ledger: until the
+books were found right at a later one, nothing is signed, whoever resumes.
+
+Agreement counts only if it is recent. A balance from a ledger long before the one that was ingested,
+or from a chain that has not moved for two minutes, proves nothing, and an RPC that claims ledgers
+which cannot have closed yet is not followed.
 
 ## Circuit breaker
 
