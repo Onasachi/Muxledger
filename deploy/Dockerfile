@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+#
+#   docker build -f deploy/Dockerfile --target app -t muxledger .
+#   docker build -f deploy/Dockerfile --target dashboard -t muxledger-dashboard .
+
+FROM node:24-alpine AS base
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+WORKDIR /repo
+
+# ---------------------------------------------------------------- dependencies
+FROM base AS dependencies
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/api/package.json packages/api/
+COPY packages/core/package.json packages/core/
+COPY packages/ingestor/package.json packages/ingestor/
+COPY packages/reconciler/package.json packages/reconciler/
+COPY packages/sdk-js/package.json packages/sdk-js/
+COPY packages/stellar/package.json packages/stellar/
+COPY packages/webhooks/package.json packages/webhooks/
+COPY packages/withdrawals/package.json packages/withdrawals/
+COPY apps/muxledger/package.json apps/muxledger/
+COPY apps/dashboard/package.json apps/dashboard/
+COPY test/package.json test/
+# Exactly what the lockfile says. Install scripts of dependencies do not run.
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts
+
+# ---------------------------------------------------------------- build
+FROM dependencies AS build
+COPY tsconfig.json tsconfig.base.json ./
+COPY packages packages
+COPY apps apps
+RUN pnpm build:ts
+RUN pnpm --filter @muxledger/app deploy --prod --legacy /out/app
+
+FROM build AS build-dashboard
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN pnpm --filter @muxledger/dashboard build
+
+# ---------------------------------------------------------------- services and CLI
+FROM node:24-alpine AS app
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build --chown=root:root /out/app ./
+COPY deploy/migrations ./migrations
+COPY contracts/artifacts ./contracts
+ENV MIGRATIONS_DIR=/app/migrations CONTRACT_ARTIFACTS=/app/contracts
+USER node
+EXPOSE 8080 9090
+ENTRYPOINT ["node", "--enable-source-maps", "dist/main.js"]
+CMD ["serve"]
+
+# ---------------------------------------------------------------- dashboard
+FROM node:24-alpine AS dashboard
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+WORKDIR /app
+COPY --from=build-dashboard /repo/apps/dashboard/.next/standalone ./
+COPY --from=build-dashboard /repo/apps/dashboard/.next/static ./apps/dashboard/.next/static
+USER node
+EXPOSE 3000
+CMD ["node", "apps/dashboard/server.js"]
