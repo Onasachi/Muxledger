@@ -49,6 +49,8 @@ export interface IngestBatch {
   latestLedger: number;
   /** When the latest ledger closed, if the source says. */
   latestClosedAt: Date | null;
+  /** The tokens that were looked for. */
+  tokens: string[];
   events: TokenEventRecord[];
 }
 
@@ -59,7 +61,8 @@ export interface IngestSink {
    * Stores events and progress in one transaction, or neither.
    *
    * Must tolerate events it has seen before, and must return false, storing nothing,
-   * if the stored cursor is no longer `batch.from`.
+   * if the stored cursor is no longer `batch.from`, or if there are tokens to follow
+   * which are not among `batch.tokens`.
    */
   commit(batch: IngestBatch): Promise<boolean>;
 }
@@ -135,6 +138,8 @@ export class Ingestor {
   readonly #onError: ((error: unknown, retryInMs: number) => void) | undefined;
   /** Use the backfill source up to this ledger. */
   #backfillUntil = 0;
+  /** What transactions spent. The chain does not change its mind about that. */
+  readonly #nonces = new Map<string, bigint[]>();
 
   constructor(options: IngestorOptions) {
     this.#source = options.source;
@@ -179,19 +184,16 @@ export class Ingestor {
         : incomingEventFilters(target.account);
 
     const { page, backfilling, from } = await this.#read(target.cursor, filters, signal);
-    const source = backfilling ? this.#backfill! : this.#source;
-    const records: TokenEventRecord[] = [];
-    for (const event of page.events) {
-      const record = await this.#decode(event, target, source, signal);
-      if (record) records.push(record);
-    }
-
-    const stored = await this.#store(from, page, records);
+    const { seen, complete, events } = await this.#store(
+      { ...page, from, source: backfilling ? this.#backfill! : this.#source },
+      target,
+      signal,
+    );
     const result: PollResult = {
-      events: stored,
-      ledger: page.scannedThrough,
+      events,
+      ledger: seen,
       latestLedger: page.latestLedger,
-      caughtUp: page.scannedThrough >= page.latestLedger && stored === records.length,
+      caughtUp: complete && page.scannedThrough >= page.latestLedger,
       backfilling,
     };
     this.#onPoll?.(result);
@@ -257,8 +259,7 @@ export class Ingestor {
 
     let spentNonces: bigint[] | null = null;
     if (this.#mode === 'balance' && decoded.event.from === target.account) {
-      spentNonces = await source.spentNonces(event.txHash, event.ledger, target.account, signal);
-      if (spentNonces === null) throw new TransactionUnavailableError(event.txHash);
+      spentNonces = await this.#noncesOf(event, target.account, source, signal);
     }
     return {
       ...decoded.event,
@@ -273,29 +274,64 @@ export class Ingestor {
     };
   }
 
-  /** Stores a page in batches. Returns how many events were stored. */
-  async #store(start: string, page: EventPage, records: TokenEventRecord[]): Promise<number> {
-    let from = start;
-    let stored = 0;
+  async #noncesOf(
+    event: ContractEvent,
+    account: string,
+    source: EventSource,
+    signal?: AbortSignal,
+  ): Promise<bigint[]> {
+    const known = this.#nonces.get(event.txHash);
+    if (known) return known;
+    const nonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
+    if (nonces === null) throw new TransactionUnavailableError(event.txHash);
+    // Asking costs a request, and a page that has to be read again asks again.
+    for (const oldest of this.#nonces.keys()) {
+      if (this.#nonces.size < 1_000) break;
+      this.#nonces.delete(oldest);
+    }
+    this.#nonces.set(event.txHash, nonces);
+    return nonces;
+  }
+
+  /**
+   * Decodes and stores a page in batches, so that what was done before something went
+   * wrong does not have to be done again.
+   */
+  async #store(
+    page: EventPage & { from: string; source: EventSource },
+    target: IngestTarget,
+    signal?: AbortSignal,
+  ): Promise<{ events: number; seen: number; complete: boolean }> {
+    let { from } = page;
+    let [read, stored, seen] = [0, 0, cursorScannedThrough(page.from)];
     do {
-      const events = records.slice(stored, stored + this.#batchSize);
-      const isLast = stored + events.length >= records.length;
+      const batch = page.events.slice(read, read + this.#batchSize);
+      const isLast = read + batch.length >= page.events.length;
+      const events: TokenEventRecord[] = [];
+      for (const event of batch) {
+        const record = await this.#decode(event, target, page.source, signal);
+        if (record) events.push(record);
+      }
       // An event ID is a valid cursor, so a batch can end in the middle of a page.
-      const to = isLast ? page.cursor : events.at(-1)!.id;
+      const to = isLast ? page.cursor : batch.at(-1)!.id;
+      const ledger = isLast ? page.scannedThrough : cursorScannedThrough(to);
       const committed = await this.#sink.commit({
         from,
         to,
-        ledger: isLast ? page.scannedThrough : cursorScannedThrough(to),
+        ledger,
         latestLedger: page.latestLedger,
         latestClosedAt: page.latestClosedAt ?? null,
+        tokens: target.tokens,
         events,
       });
       // Someone moved the cursor. Start over from wherever it is now.
-      if (!committed) break;
+      if (!committed) return { events: stored, seen, complete: false };
+      read += batch.length;
       stored += events.length;
+      seen = ledger;
       from = to;
-    } while (stored < records.length);
-    return stored;
+    } while (read < page.events.length);
+    return { events: stored, seen, complete: true };
   }
 }
 

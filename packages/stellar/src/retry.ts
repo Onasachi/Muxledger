@@ -15,6 +15,10 @@ const RETRYABLE_CODES = new Set([
   -32001, // request exceeded its processing limit
   -32004, // preflight queue full
   -32098, // method queue or response memory full
+  // Not in the standard, but how providers say that there were too many requests.
+  -32005,
+  -32029,
+  429,
 ]);
 
 export function isTransient(error: unknown): boolean {

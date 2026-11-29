@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   balanceEventFilters,
   checkDestination,
@@ -20,6 +20,7 @@ import {
   readNonce,
   readPayment,
   readPayoutStatus,
+  readSequence,
   readTokenBalance,
   SimulationError,
   signAuthEntry,
@@ -32,11 +33,14 @@ import {
 } from '@muxledger/stellar';
 import {
   Account,
+  Address,
   Keypair,
   MuxedAccount,
   Operation,
+  SorobanDataBuilder,
   StrKey,
   TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk';
 import { beforeAll, describe, expect, inject, it } from 'vitest';
 import { Chain, type TestAsset, type TestPool } from '../helpers/chain.js';
@@ -56,9 +60,9 @@ beforeAll(async () => {
 });
 
 /** Reads everything after `from` that moved the pool's balance. */
-async function readAll(source: EventSource, from = startLedger) {
+async function readAll(source: EventSource, from = startLedger, of = pool) {
   const target = await chain.rpc.getLatestLedger();
-  const filters = balanceEventFilters(pool.address, [usd.contract]);
+  const filters = balanceEventFilters(of.address, [usd.contract]);
   const events = [];
   let cursor = endOfLedgerCursor(from);
   for (;;) {
@@ -100,6 +104,121 @@ async function pay(to: string, amount: bigint) {
   });
   return { nonce, entry, outcome: await submitter.submit(hostFunction(call), entry) };
 }
+
+/**
+ * Sends a transaction that nests deeper than the SDK decodes. It fails, costs next to
+ * nothing, and anybody can send it.
+ */
+async function poison(): Promise<number> {
+  const u32 = (v: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32BE(v);
+    return b;
+  };
+  const call = (args: xdr.ScVal[]) =>
+    Buffer.from(
+      xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+        new xdr.InvokeContractArgs({
+          contractAddress: new Address(StrKey.encodeContract(new Uint8Array(32))).toScAddress(),
+          functionName: 'f',
+          args,
+        }),
+      ).toXdr(),
+    );
+  const payer = await chain.fundedAccount();
+  const marker = xdr.ScVal.scvBytes(randomBytes(16));
+  const auth = new xdr.SorobanAuthorizationEntry({
+    credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+      new xdr.SorobanAddressCredentials({
+        address: new Address(usd.contract).toScAddress(),
+        nonce: 1n,
+        signatureExpirationLedger: 0,
+        signature: marker,
+      }),
+    ),
+    rootInvocation: new xdr.SorobanAuthorizedInvocation({
+      function: xdr.SorobanAuthorizedFunction.fromXdr(call([])),
+      subInvocations: [],
+    }),
+  });
+  const sequence = await readSequence(chain.rpc, payer);
+  const tx = new TransactionBuilder(new Account(payer.publicKey(), sequence), {
+    fee: '10000',
+    networkPassphrase: chain.networkPassphrase,
+    sorobanData: new SorobanDataBuilder()
+      .setResources(1_000_000, 0, 0)
+      .setResourceFee('5000000')
+      .build(),
+  })
+    .addOperation(
+      Operation.invokeContractFunction({
+        contract: usd.contract,
+        function: 'decimals',
+        args: [],
+        auth: [auth],
+      }),
+    )
+    .setTimeout(60)
+    .build();
+
+  // Put a deep tree of calls where there was one without children. (The SDK will not.)
+  const raw = Buffer.from(tx.toXdr(), 'base64');
+  const tail = Buffer.concat([Buffer.from(marker.toXdr()), call([]), u32(0)]);
+  const at = raw.indexOf(tail);
+  const tree = Buffer.concat([
+    ...Array.from({ length: 492 }, () => Buffer.concat([call([]), u32(1)])),
+    call([xdr.ScVal.scvVec(null as never)]),
+    u32(0),
+  ]);
+  const signature = u32(1); // void
+  const unsigned = Buffer.concat([
+    raw.subarray(0, at),
+    signature,
+    tree,
+    raw.subarray(at + tail.length),
+  ]);
+  const body = unsigned.subarray(4, unsigned.length - 4);
+  const sha = (...parts: Uint8Array[]) => {
+    const h = createHash('sha256');
+    for (const part of parts) h.update(part);
+    return h.digest();
+  };
+  const hash = sha(sha(Buffer.from(chain.networkPassphrase)), u32(2), body);
+  const signed = Buffer.concat([
+    unsigned.subarray(0, 4),
+    body,
+    u32(1),
+    Buffer.from(payer.rawPublicKey().slice(-4)),
+    u32(64),
+    Buffer.from(payer.sign(hash)),
+  ]);
+  const { status } = await chain.rpc.sendTransaction(signed.toString('base64'));
+  expect(status).toBe('PENDING');
+  for (;;) {
+    const result = await chain.rpc.getTransaction(hash.toString('hex'));
+    if (result.status !== 'NOT_FOUND') return result.ledger!;
+    await sleep(300);
+  }
+}
+
+describe('a ledger that somebody has made hard to read', () => {
+  it('is read all the same, with everything before and after', async () => {
+    const pool = await chain.deployPool([usd.contract]);
+    const from = await chain.rpc.getLatestLedger();
+    await chain.transfer(sender, usd.contract, encodeMuxedContract(pool.address, 1n), 10n);
+    const ledger = await poison();
+    await chain.transfer(sender, usd.contract, encodeMuxedContract(pool.address, 2n), 20n);
+    const { ledgers } = await chain.rpc.getLedgers(ledger, 1);
+    expect(() => xdr.LedgerCloseMeta.fromXdr(ledgers![0]!.metadataXdr, 'base64')).toThrow();
+
+    const read = await readAll(metaSource(), from, pool);
+    const events = await readAll(rpcSource(), from, pool);
+    expect(read.map((e) => e.id)).toEqual(events.map((e) => e.id));
+    expect(read).toHaveLength(2);
+    expect(read[0]!.ledger).toBeLessThanOrEqual(ledger);
+    expect(read[1]!.ledger).toBeGreaterThanOrEqual(ledger);
+  });
+});
 
 describe('deposits to W addresses', () => {
   it('credits the base contract and carries the exact ID, for boundary u64 IDs', async () => {

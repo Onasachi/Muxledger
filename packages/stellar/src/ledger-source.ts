@@ -9,6 +9,7 @@ import {
 import type { ContractEvent, EventPage, EventSource } from './event-source.js';
 import { closeTime, type RawLedger, type RpcClient, type TopicFilter } from './rpc.js';
 import { spentNonces } from './transaction.js';
+import { decodeXdr } from './xdr.js';
 
 export interface LedgerMetaSourceOptions {
   /** An RPC with full history (or with a longer window than the primary one). */
@@ -26,10 +27,15 @@ export interface LedgerMetaSourceOptions {
  */
 export class LedgerMetaSource implements EventSource {
   readonly #rpc: RpcClient;
-  readonly #limit: number;
+  readonly #most: number;
+  /** Ledgers to ask for next. Fewer after a page that was too much to ask. */
+  #limit: number;
+  /** Transactions of the last page that had events of interest. */
+  #metas = new Map<string, xdr.TransactionMeta>();
 
   constructor({ rpc, limit = 20 }: LedgerMetaSourceOptions) {
     this.#rpc = rpc;
+    this.#most = limit;
     this.#limit = limit;
   }
 
@@ -53,9 +59,13 @@ export class LedgerMetaSource implements EventSource {
         }
         if (start > latest) throw new RpcBehindError(start, latest);
       }
+      // Perhaps it was too much to ask: ledgers can be large, and answers have limits.
+      if (!signal?.aborted) this.#limit = Math.max(1, Math.floor(this.#limit / 2));
       throw error;
     }
+    this.#limit = Math.min(this.#most, this.#limit + 1);
 
+    this.#metas = new Map();
     const events: ContractEvent[] = [];
     let last = start - 1;
     for (const ledger of result.ledgers ?? []) {
@@ -64,8 +74,15 @@ export class LedgerMetaSource implements EventSource {
         throw new Error(`ledger gap: expected ${last + 1}, got ${ledger.sequence}`);
       }
       last = ledger.sequence;
-      for (const event of eventsOfLedger(ledger)) {
-        if (isAfter(event, position) && matches(event)) events.push(event);
+      const body = bodyOf(decodeXdr(xdr.LedgerCloseMeta, ledger.metadataXdr));
+      const found = eventsOf(body, ledger.sequence).filter(
+        (event) => isAfter(event, position) && matches(event),
+      );
+      events.push(...found);
+      const wanted = new Set(found.map((e) => e.txHash));
+      for (const tx of body.txProcessing) {
+        const hash = tx.result.transactionHash.toString();
+        if (wanted.has(hash)) this.#metas.set(hash, tx.txApplyProcessing);
       }
     }
     return {
@@ -78,13 +95,13 @@ export class LedgerMetaSource implements EventSource {
   }
 
   async spentNonces(txHash: string, ledger: number, account: string, signal?: AbortSignal) {
+    const known = this.#metas.get(txHash);
+    if (known) return spentNonces(known, account);
     const { ledgers } = await this.#rpc.getLedgers(ledger, 1, signal);
     const raw = ledgers?.[0];
     if (!raw || raw.sequence !== ledger) return null;
-    const meta = xdr.LedgerCloseMeta.fromXdr(raw.metadataXdr, 'base64');
-    const tx = bodyOf(meta).txProcessing.find(
-      ({ result }) => result.transactionHash.toString() === txHash,
-    );
+    const { txProcessing } = bodyOf(decodeXdr(xdr.LedgerCloseMeta, raw.metadataXdr));
+    const tx = txProcessing.find(({ result }) => result.transactionHash.toString() === txHash);
     return tx ? spentNonces(tx.txApplyProcessing, account) : null;
   }
 }
@@ -111,8 +128,10 @@ export function closeTimeOf(header: xdr.LedgerHeader): Date {
 
 /** Every contract event of a ledger, in application order, with RPC-identical IDs. */
 export function eventsOfLedger(ledger: RawLedger): ContractEvent[] {
-  const meta = xdr.LedgerCloseMeta.fromXdr(ledger.metadataXdr, 'base64');
-  const body = bodyOf(meta);
+  return eventsOf(bodyOf(decodeXdr(xdr.LedgerCloseMeta, ledger.metadataXdr)), ledger.sequence);
+}
+
+function eventsOf(body: ReturnType<typeof bodyOf>, sequence: number): ContractEvent[] {
   const closedAt = closeTimeOf(body.ledgerHeader.header);
   const events: ContractEvent[] = [];
 
@@ -127,8 +146,8 @@ export function eventsOfLedger(ledger: RawLedger): ContractEvent[] {
       operation.events.forEach((event, index) => {
         if (event.type.name !== 'contract' || !event.contractId || event.body.type !== 'v0') return;
         events.push({
-          id: formatEventId({ ledger: ledger.sequence, tx: i + 1, op, event: index }),
-          ledger: ledger.sequence,
+          id: formatEventId({ ledger: sequence, tx: i + 1, op, event: index }),
+          ledger: sequence,
           txHash,
           opIndex: op,
           eventIndex: index,

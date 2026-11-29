@@ -1,4 +1,5 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
+import { decodeXdr } from './xdr.js';
 
 /**
  * Nonces that authorizations of `account` spent in a transaction.
@@ -13,7 +14,7 @@ import { Address, xdr } from '@stellar/stellar-sdk';
  * Spending one creates a ledger entry, and only the host can create that.
  */
 export function spentNonces(meta: string | xdr.TransactionMeta, account: string): bigint[] {
-  const parsed = typeof meta === 'string' ? xdr.TransactionMeta.fromXdr(meta, 'base64') : meta;
+  const parsed = typeof meta === 'string' ? decodeXdr(xdr.TransactionMeta, meta) : meta;
   const operations =
     parsed.type === 'v4' ? parsed.v4.operations : parsed.type === 'v3' ? parsed.v3.operations : [];
 

@@ -129,6 +129,34 @@ async function drain(ingestor: Ingestor, polls = 200) {
 }
 
 describe('Ingestor', () => {
+  it('keeps what it has, and what it has asked, when something fails on the way', async () => {
+    const events = Array.from({ length: 500 }, (_, i) => transfer(5, i + 1, { from: POOL }));
+    const source = new FakeSource(events, 9);
+    const asked = new Map<string, number>();
+    let failAt = 450;
+    source.nonces = (hash) => {
+      asked.set(hash, (asked.get(hash) ?? 0) + 1);
+      if (asked.size === failAt) throw new RpcTransportError('getTransaction', 'timeout');
+      return [7n];
+    };
+    const sink = new FakeSink();
+    const ingestor = new Ingestor({ source, sink, batchSize: 200 });
+    await expect(ingestor.pollOnce()).rejects.toThrow('timeout');
+    expect(sink.stored).toHaveLength(400);
+    failAt = 0;
+    await drain(ingestor);
+    expect(sink.ids).toEqual(events.map((e) => e.id));
+    // The one that failed was asked for again, and nothing else was.
+    expect([...asked.values()].filter((n) => n > 1)).toEqual([2]);
+  });
+
+  it('knows what it looked for', async () => {
+    const sink = new FakeSink();
+    sink.tokens = [TOKEN, OTHER];
+    await new Ingestor({ source: new FakeSource([transfer(5)], 9), sink }).pollOnce();
+    expect(sink.batches[0]!.tokens).toEqual([TOKEN, OTHER]);
+  });
+
   it('stores events with their progress', async () => {
     const source = new FakeSource([transfer(5), transfer(7)], 9);
     const sink = new FakeSink();

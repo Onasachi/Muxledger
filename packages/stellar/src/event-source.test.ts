@@ -2,8 +2,15 @@ import { xdr } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import { EventWindowExpiredError, RpcBehindError } from './errors.js';
 import { endOfLedgerCursor, formatEventId } from './event-id.js';
-import { balanceEventFilters, incomingEventFilters, RpcEventSource } from './event-source.js';
+import {
+  balanceEventFilters,
+  incomingEventFilters,
+  parseRawEvent,
+  RpcEventSource,
+} from './event-source.js';
+import { LedgerMetaSource } from './ledger-source.js';
 import { RpcClient } from './rpc.js';
+import { decodeTokenEvent } from './token-event.js';
 
 const POOL = 'CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA';
 const TOKEN = 'CDMLFMKMMD7MWZP3FKUBZPVHTUEDLSX4BYGYKH4GCESXYHS3IHQ4EIG4';
@@ -67,6 +74,73 @@ describe('balanceEventFilters', () => {
   it('refuses an empty list, which the server would read as "any contract"', () => {
     expect(() => balanceEventFilters(POOL, [])).toThrow();
     expect(incomingEventFilters(POOL)[0]).not.toHaveProperty('contractIds');
+  });
+});
+
+describe('what any contract can emit', () => {
+  const raw = (value: string) => ({
+    id: '0025369843507564544-0000000001',
+    type: 'contract',
+    ledger: 5906854,
+    ledgerClosedAt: '2026-11-29T12:00:00Z',
+    contractId: 'CDMLFMKMMD7MWZP3FKUBZPVHTUEDLSX4BYGYKH4GCESXYHS3IHQ4EIG4',
+    txHash: 'ab',
+    topic: [xdr.ScVal.scvSymbol('transfer').toXdr('base64')],
+    value,
+  });
+
+  it('is read, however deep it nests', () => {
+    const encoded = Buffer.concat([
+      // The SDK does not encode it either.
+      ...Array.from({ length: 400 }, () => Buffer.from('000000100000000100000001', 'hex')),
+      Buffer.from(xdr.ScVal.scvU32(7).toXdr()),
+    ]).toString('base64');
+    expect(() => xdr.ScVal.fromXdr(encoded, 'base64')).toThrow();
+    let inner: xdr.ScVal = parseRawEvent(raw(encoded)).data;
+    for (let i = 0; i < 400; i++) {
+      if (inner.type !== 'scvVec') throw new Error('not a vector');
+      inner = inner.vec![0]!;
+    }
+    expect(inner).toMatchObject({ type: 'scvU32', u32: 7 });
+  });
+
+  it('does not stop anyone from reading the rest', () => {
+    const event = parseRawEvent(raw('AAAA'));
+    expect(event).toMatchObject({ id: '0025369843507564544-0000000001', topics: [] });
+    expect(decodeTokenEvent(event.topics, event.data).ok).toBe(false);
+  });
+});
+
+describe('LedgerMetaSource', () => {
+  it('asks for less when an answer was too large, and for more again later', async () => {
+    const asked: number[] = [];
+    let most = 4;
+    const source = new LedgerMetaSource({
+      limit: 20,
+      rpc: new RpcClient({
+        url: 'http://rpc.invalid',
+        retry: { attempts: 1 },
+        fetch: async (_, init) => {
+          const { id, params } = JSON.parse(String(init?.body));
+          asked.push(params.pagination.limit);
+          if (params.pagination.limit > most) return new Response('too large', { status: 502 });
+          const result = { ledgers: [], latestLedger: 100, oldestLedger: 1, cursor: '' };
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, result }));
+        },
+      }),
+    });
+    const read = () =>
+      source.read(endOfLedgerCursor(10), []).then(
+        () => true,
+        () => false,
+      );
+    const results: boolean[] = [];
+    for (let i = 0; i < 5; i++) results.push(await read());
+    expect(results).toEqual([false, false, false, true, true]);
+    expect(asked).toEqual([20, 10, 5, 2, 3]);
+    most = 20;
+    for (let i = 0; i < 30; i++) await read();
+    expect(asked.at(-1)).toBe(20);
   });
 });
 

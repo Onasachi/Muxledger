@@ -1,8 +1,9 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
 import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
-import { cursorScannedThrough, parseEventId } from './event-id.js';
+import { cursorScannedThrough, endOfLedgerCursor, parseEventId } from './event-id.js';
 import { closeTime, type RawEvent, type RpcClient, type TopicFilter } from './rpc.js';
 import { spentNonces } from './transaction.js';
+import { decodeXdr } from './xdr.js';
 
 /** A contract event, not yet interpreted. */
 export interface ContractEvent {
@@ -170,8 +171,37 @@ export class RpcEventSource implements EventSource {
   }
 }
 
+/** An event of an account's balance, by its ID, or null if its ledger does not have it. */
+export async function findEvent(
+  rpc: RpcClient,
+  account: string,
+  event: { id: string; token: string },
+): Promise<ContractEvent | null> {
+  const { ledger } = parseEventId(event.id);
+  const source = new RpcEventSource({ rpc });
+  const filters = balanceEventFilters(account, [event.token]);
+  for (let cursor = endOfLedgerCursor(ledger - 1); ; ) {
+    const page = await source.read(cursor, filters);
+    const found = page.events.find((e) => e.id === event.id);
+    if (found) return found;
+    if (page.scannedThrough >= ledger) return null;
+    if (page.cursor === cursor) throw new RpcBehindError(ledger, page.latestLedger);
+    cursor = page.cursor;
+  }
+}
+
 export function parseRawEvent(raw: RawEvent): ContractEvent {
   const { op, event, ledger } = parseEventId(raw.id);
+  // What one contract emits must not stop us from reading what others do. An event that
+  // cannot be decoded has no topics, and whoever needs it finds out.
+  let topics: xdr.ScVal[] = [];
+  let data: xdr.ScVal = xdr.ScVal.scvVoid();
+  try {
+    topics = (raw.topic ?? []).map((t) => decodeXdr(xdr.ScVal, t));
+    data = decodeXdr(xdr.ScVal, raw.value);
+  } catch {
+    topics = [];
+  }
   return {
     id: raw.id,
     ledger,
@@ -180,8 +210,8 @@ export function parseRawEvent(raw: RawEvent): ContractEvent {
     eventIndex: event,
     closedAt: new Date(raw.ledgerClosedAt),
     contractId: raw.contractId,
-    topics: (raw.topic ?? []).map((t) => xdr.ScVal.fromXdr(t, 'base64')),
-    data: xdr.ScVal.fromXdr(raw.value, 'base64'),
+    topics,
+    data,
   };
 }
 
