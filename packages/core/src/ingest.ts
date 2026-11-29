@@ -95,10 +95,13 @@ export function ledgerSink(
 }
 
 /**
- * Events lie between the cursors of their batch. One from the future would be in balances
- * already, and in no comparison with the chain.
+ * Events lie between the cursors of their batch, and cursors go forward. An event from the
+ * future would be in balances already, and in no comparison with the chain.
  */
 function assertWithin(batch: IngestBatch): void {
+  if (isAfter(batch.from, batch.to)) {
+    throw new Error(`the RPC went back from ${batch.from} to ${batch.to}`);
+  }
   const stray = batch.events.find((e) => !isAfter(e.id, batch.from) || isAfter(e.id, batch.to));
   if (stray) {
     throw new Error(`the RPC served event ${stray.id} between ${batch.from} and ${batch.to}`);

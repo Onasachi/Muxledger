@@ -24,6 +24,7 @@ import {
   type EventSource,
   EventWindowExpiredError,
   endOfLedgerCursor,
+  isAfter,
   RpcBehindError,
   type RpcClient,
   RpcEventSource,
@@ -68,6 +69,9 @@ export type ReconcileResult =
 const MAX_AGE_MS = 120_000;
 /** Ledgers that two healthy RPCs can be apart. */
 const MAX_APART = 60;
+
+/** More than a ledger can have. */
+const MANY_EVENTS = 50_000;
 
 /** Requests that arrive this close together are answered by one look. */
 const GATHER_MS = 200;
@@ -257,7 +261,8 @@ export class Reconciler {
         const unknown = `events after ledger ${from} cannot be compared: the RPC has them from ${page.oldestLedger}`;
         return { differences: [], unknown };
       }
-      const progress = !(page instanceof RpcBehindError) && page.cursor !== cursor;
+      // (A cursor that goes back, or stays, could go on for ever.)
+      const progress = !(page instanceof RpcBehindError) && isAfter(page.cursor, cursor);
       if (!progress) {
         // Another node behind the same address, a little later than the one with the balance.
         if (Date.now() >= deadline) {
@@ -272,7 +277,11 @@ export class Reconciler {
       seen.push(...fresh.flatMap((event) => understand(account, asset, event)));
       cursor = page.cursor;
       const upTo = Math.min(page.scannedThrough, through);
-      if (upTo <= from) continue;
+      if (upTo <= from) {
+        if (seen.length <= MANY_EVENTS) continue;
+        const unknown = `the RPC has more events after ledger ${from} than fit into a ledger`;
+        return { differences: [], unknown };
+      }
       const result = await compareEvents(db, asset, {
         from,
         through: upTo,

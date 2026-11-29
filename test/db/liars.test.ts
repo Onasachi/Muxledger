@@ -196,6 +196,25 @@ describe('an RPC that serves events', () => {
     expect(await balanceOf(b, thief)).toBe(0n);
   });
 
+  it('cannot have ingestion go back', async () => {
+    const s = await scene();
+    const { b, liar, ingest } = s;
+    const before = b.ledger;
+    b.ledger += 3;
+    passes(s, b.ledger);
+    liar.page = () => ({
+      events: [],
+      cursor: endOfLedgerCursor(5),
+      latestLedger: b.ledger,
+    });
+    await expect(ingest.pollOnce()).rejects.toThrow('the RPC went back');
+    const { rows } = await db.query<{ ledger_seq: string }>(
+      `SELECT ledger_seq FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id],
+    );
+    expect(Number(rows[0]!.ledger_seq)).toBe(before);
+  });
+
   it('cannot invent one while old ledgers are read again', async () => {
     const s = await scene();
     const { b, liar, honest, ingest, thief } = s;
@@ -245,29 +264,40 @@ describe('an RPC that serves events', () => {
     ];
     await expectStopped(s, sides);
     expect((await latestReconciliations(db, b.tenant.id))[0]!.difference).toBe(0n);
-    // Who says it again does not raise the alarm again.
+    // Another one is news, although the total is still right.
     const alerts = async () =>
       (await b.outbox()).filter((e) => e.type === 'reconciliation.mismatch').length;
-    const before = await alerts();
+    expect(await alerts()).toBe(1);
+    const second = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+    happens(s, second);
+    liar.events = liar.events.map((e) =>
+      e.id === second.id ? { ...second, toMuxedId: thief.muxedId } : e,
+    );
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'mismatch', difference: 0n });
+    expect(await alerts()).toBe(2);
+    // Who says it again does not raise the alarm again.
     await verdict(s);
-    expect(await alerts()).toBe(before);
+    expect(await alerts()).toBe(2);
 
     // The way out: undo it, use another RPC, read again.
     expect(await b.fail(w, 'cancelled')).toBe('failed');
-    await db.tx((tx) =>
-      voidEvent(tx, b.tenant.id, {
-        eventId: real.id,
-        direction: 'in',
-        reason: 'it was for somebody else',
-        actor: 'cli:ops',
-      }),
-    );
+    for (const { id } of [real, second]) {
+      await db.tx((tx) =>
+        voidEvent(tx, b.tenant.id, {
+          eventId: id,
+          direction: 'in',
+          reason: 'it was for somebody else',
+          actor: 'cli:ops',
+        }),
+      );
+    }
     expect(await balanceOf(b, thief)).toBe(0n);
     liar.events = [...honest.events];
     await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1));
     passes(s, b.ledger);
     await ingest.pollOnce();
-    expect(await balanceOf(b, victim)).toBe(1_700n);
+    expect(await balanceOf(b, victim)).toBe(1_705n);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'))).toBe(true);
     const paid = await b.withdraw(victim, 1_700n);
@@ -548,6 +578,49 @@ describe('the reconciler', () => {
     });
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
+
+  it.each<[string, (tip: number) => string[]]>([
+    ['in circles', (tip) => [endOfLedgerCursor(tip - 2), endOfLedgerCursor(tip - 1)]],
+    ['back', (tip) => [endOfLedgerCursor(tip - 3)]],
+  ])('does not follow an RPC that goes %s', async (_, cursors) => {
+    const s = await scene();
+    const { b, victim, honest, ingest } = s;
+    const event = b.event({ amount: 50n, toMuxedId: victim.muxedId });
+    happens(s, event);
+    await ingest.pollOnce();
+    const list = cursors(b.ledger);
+    let asked = 0;
+    honest.page = () => ({
+      events: [event],
+      cursor: list[asked++ % list.length]!,
+      latestLedger: b.ledger,
+    });
+    expect(await verdict(s)).toMatchObject({
+      status: 'stale',
+      reason: expect.stringContaining('events only through'),
+    });
+    expect(asked).toBeLessThan(5);
+  });
+
+  it('does not read a ledger that has no end', async () => {
+    const s = await scene();
+    const { b, victim, honest, ingest } = s;
+    const event = b.event({ amount: 50n, toMuxedId: victim.muxedId });
+    happens(s, event);
+    await ingest.pollOnce();
+    let next = event;
+    honest.page = () => {
+      const events = Array.from({ length: 10_000 }, () => {
+        next = another(next);
+        return next;
+      });
+      return { events, cursor: next.id, latestLedger: b.ledger };
+    };
+    expect(await verdict(s)).toMatchObject({
+      status: 'stale',
+      reason: expect.stringContaining('than fit into a ledger'),
+    });
+  }, 60_000);
 
   it('does not vouch for events that its RPC has not got to yet', async () => {
     const s = await scene();

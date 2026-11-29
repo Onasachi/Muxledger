@@ -178,7 +178,10 @@ describe('an event that never happened', () => {
     b.ledger = attempt.expirationLedger - 1;
     await b.ingest([], b.ledger);
     await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
-    b.ledger = lie.ledger + 60;
+    b.ledger = lie.ledger + 59;
+    await b.ingest([], b.ledger);
+    await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
+    b.ledger += 1;
     await b.ingest([], b.ledger);
     // The payout was booked. The money turns up in suspense, for whoever makes it good.
     expect(await undo(b, lie.id, 'out')).toMatchObject({ fromCustomer: 0n, suspense: 40n });
@@ -295,6 +298,23 @@ describe('an event that never happened', () => {
     expect(await b.ingest([right])).toEqual(['settled']);
     expect((await b.reload(w)).status).toBe('confirmed');
     expect(await mismatch(b, 60n)).toBe('ok');
+  });
+
+  it('can be an outflow that the RPC got the type of wrong', async () => {
+    const b = await Books.create(db);
+    await b.deposit(await b.customer(), 100n);
+    const right = b.event({
+      type: 'clawback',
+      from: b.tenant.account,
+      to: null,
+      amount: 5n,
+      spentNonces: [],
+    });
+    expect(await b.ingest([{ ...right, type: 'burn' }])).toEqual(['unexpected']);
+    await undo(b, right.id, 'out');
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, right.ledger - 1));
+    expect(await b.ingest([right])).toEqual(['unexpected']);
+    expect(await mismatch(b, 95n)).toBe('ok');
   });
 
   it('has its ledger compared with the chain again, and so does one that happened after all', async () => {

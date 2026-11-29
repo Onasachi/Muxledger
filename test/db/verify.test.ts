@@ -295,6 +295,25 @@ describe('verify finds', () => {
     }
   });
 
+  it('a signature that is said to have landed, of a payout that was not made', async () => {
+    const { b, victim } = await scene();
+    const w = await b.withdraw(victim, 10n);
+    const { id } = await b.attempt(w);
+    const violations = await owner
+      .tx(async (tx) => {
+        for (const table of ['withdrawals', 'withdrawal_attempts']) {
+          await tx.query(`ALTER TABLE ${table} DISABLE TRIGGER USER`);
+        }
+        await tx.query(`UPDATE withdrawal_attempts SET state = 'landed' WHERE id = $1`, [id]);
+        await tx.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [w.id]);
+        throw new Found(await checkInvariants(tx, b.tenant.id));
+      })
+      .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+    expect(violations).toEqual([
+      'every confirmed withdrawal has exactly one settling event and one landed attempt',
+    ]);
+  });
+
   it('the order of entries that were written since there is one', async () => {
     const { b, victim } = await scene();
     const { rows } = await owner.query<{ first: string }>('SELECT first_ordered_entry() AS first');

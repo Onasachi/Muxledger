@@ -23,6 +23,7 @@ import {
   declareUnpaid,
   extendLease,
   FEES,
+  failWithdrawal,
   fittingOutflow,
   getCursor,
   idempotent,
@@ -1701,6 +1702,24 @@ describe('withdrawals', () => {
     const w = await b.withdraw(c, 40n);
     await b.attempt(w);
     expect(await b.fail(w)).toBe('not_pending');
+    expect((await b.reload(w)).status).toBe('submitted');
+    // Nor before ingestion has got to the ledger at which the chain was asked.
+    const queued = await b.withdraw(c, 1n);
+    const ask = (unspentAt: number) =>
+      db.tx((tx) =>
+        failWithdrawal(
+          tx,
+          queued.id,
+          { code: 'x', message: 'x' },
+          {
+            unspentAt,
+            signatureLedgers: 0,
+          },
+        ),
+      );
+    expect(await ask(b.ledger + 1)).toBe('behind');
+    expect((await b.reload(queued)).status).toBe('pending');
+    expect(await ask(b.ledger)).toBe('failed');
     expect(await balanceOf(b, c.id)).toMatchObject({ held: 40n, available: 60n });
   });
 
@@ -2164,6 +2183,14 @@ describe('reconciliation', () => {
     await expect(
       db.query('UPDATE books_proofs SET refuted_ledger = 0 WHERE tenant_id = $1', [b.tenant.id]),
     ).rejects.toThrow('only move forward');
+    // Not even by whoever writes them, after ingestion was moved back.
+    await db.query(`UPDATE ingest_cursor SET ledger_seq = 1000 WHERE tenant_id = $1`, [
+      b.tenant.id,
+    ]);
+    const back = `UPDATE books_proofs SET ledger_seq = 1000, refuted_ledger = 1000
+                   WHERE tenant_id = $1`;
+    await expect(as('reconciler').query(back, [b.tenant.id])).rejects.toThrow('only move forward');
+    await db.query(back, [b.tenant.id]);
   });
 
   it('keeps a mismatch from before anything was proven', async () => {
