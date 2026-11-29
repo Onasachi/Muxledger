@@ -1,0 +1,221 @@
+import { randomBytes } from 'node:crypto';
+import { endOfLedgerCursor, isContract } from '@muxledger/stellar';
+import type { Actor } from './audit.js';
+import { audit } from './audit.js';
+import type { SecretBox } from './crypto.js';
+import type { Queryable, Tx } from './db.js';
+import { LedgerError } from './errors.js';
+import { uuid } from './ids.js';
+import { enqueue } from './outbox.js';
+
+export interface Tenant {
+  id: string;
+  name: string;
+  /** Pooled smart account. */
+  account: string;
+  operatorKeyRef: string | null;
+  webhookUrl: string | null;
+  pauseOnAlert: boolean;
+  withdrawalsPausedAt: Date | null;
+  withdrawalsPausedReason: string | null;
+  createdAt: Date;
+}
+
+const COLUMNS = `id, name, account_c, operator_key_ref, webhook_url, pause_on_alert,
+  withdrawals_paused_at, withdrawals_paused_reason, created_at`;
+
+interface TenantRow {
+  id: string;
+  name: string;
+  account_c: string;
+  operator_key_ref: string | null;
+  webhook_url: string | null;
+  pause_on_alert: boolean;
+  withdrawals_paused_at: Date | null;
+  withdrawals_paused_reason: string | null;
+  created_at: Date;
+}
+
+const fromRow = (r: TenantRow): Tenant => ({
+  id: r.id,
+  name: r.name,
+  account: r.account_c,
+  operatorKeyRef: r.operator_key_ref,
+  webhookUrl: r.webhook_url,
+  pauseOnAlert: r.pause_on_alert,
+  withdrawalsPausedAt: r.withdrawals_paused_at,
+  withdrawalsPausedReason: r.withdrawals_paused_reason,
+  createdAt: r.created_at,
+});
+
+export async function createTenant(
+  tx: Tx,
+  params: { name: string; account: string; operatorKeyRef?: string; startLedger: number },
+): Promise<Tenant> {
+  if (!isContract(params.account)) {
+    throw new LedgerError('invalid_request', 'account must be a C... contract address');
+  }
+  const id = uuid();
+  const { rows } = await tx.query<TenantRow>(
+    `INSERT INTO tenants (id, name, account_c, operator_key_ref) VALUES ($1, $2, $3, $4)
+     RETURNING ${COLUMNS}`,
+    [id, params.name, params.account, params.operatorKeyRef ?? null],
+  );
+  for (const stream of ['main', 'unlisted']) {
+    await tx.query(
+      'INSERT INTO ingest_cursor (tenant_id, stream, cursor, ledger_seq) VALUES ($1, $2, $3, $4)',
+      [id, stream, endOfLedgerCursor(params.startLedger), params.startLedger],
+    );
+  }
+  return fromRow(rows[0]!);
+}
+
+export async function getTenant(db: Queryable, id: string): Promise<Tenant> {
+  const { rows } = await db.query<TenantRow>(`SELECT ${COLUMNS} FROM tenants WHERE id = $1`, [id]);
+  if (!rows[0]) throw new LedgerError('not_found', 'no such tenant');
+  return fromRow(rows[0]);
+}
+
+export async function listTenants(db: Queryable): Promise<Tenant[]> {
+  const { rows } = await db.query<TenantRow>(`SELECT ${COLUMNS} FROM tenants ORDER BY created_at`);
+  return rows.map(fromRow);
+}
+
+export async function updateTenant(
+  db: Queryable,
+  id: string,
+  patch: { name?: string; operatorKeyRef?: string | null; pauseOnAlert?: boolean },
+): Promise<void> {
+  await db.query(
+    `UPDATE tenants SET
+       name = COALESCE($2, name),
+       operator_key_ref = CASE WHEN $3 THEN $4 ELSE operator_key_ref END,
+       pause_on_alert = COALESCE($5, pause_on_alert)
+     WHERE id = $1`,
+    [
+      id,
+      patch.name ?? null,
+      patch.operatorKeyRef !== undefined,
+      patch.operatorKeyRef ?? null,
+      patch.pauseOnAlert ?? null,
+    ],
+  );
+}
+
+// ---------------------------------------------------------------- webhook secrets
+
+const secretContext = (tenantId: string) => `webhook-secret:${tenantId}`;
+
+/**
+ * Sets the webhook URL and issues a new signing secret. The previous secret keeps
+ * signing for `overlapHours`, so receivers can switch without dropping events.
+ *
+ * @returns the new secret, which is not shown again
+ */
+export async function setWebhook(
+  db: Queryable,
+  box: SecretBox,
+  tenantId: string,
+  params: { url?: string | null; overlapHours?: number },
+): Promise<string> {
+  const secret = randomBytes(32);
+  await db.query(
+    `UPDATE tenants SET
+       webhook_url = CASE WHEN $2 THEN $3 ELSE webhook_url END,
+       webhook_secret_prev = webhook_secret,
+       webhook_secret_prev_until = CASE WHEN webhook_secret IS NULL THEN NULL
+                                        ELSE now() + make_interval(hours => $4) END,
+       webhook_secret = $5
+     WHERE id = $1`,
+    [
+      tenantId,
+      params.url !== undefined,
+      params.url ?? null,
+      params.overlapHours ?? 24,
+      box.seal(secret, secretContext(tenantId)),
+    ],
+  );
+  return `whsec_${secret.toString('base64url')}`;
+}
+
+/** Secrets to sign with: the current one first, then one being rotated out. */
+export async function webhookSecrets(
+  db: Queryable,
+  box: SecretBox,
+  tenantId: string,
+): Promise<{ url: string | null; secrets: Buffer[] }> {
+  const { rows } = await db.query<{
+    webhook_url: string | null;
+    webhook_secret: Buffer | null;
+    prev: Buffer | null;
+  }>(
+    `SELECT webhook_url, webhook_secret,
+            CASE WHEN webhook_secret_prev_until > now() THEN webhook_secret_prev END AS prev
+       FROM tenants WHERE id = $1`,
+    [tenantId],
+  );
+  const row = rows[0];
+  if (!row) throw new LedgerError('not_found', 'no such tenant');
+  return {
+    url: row.webhook_url,
+    secrets: [row.webhook_secret, row.prev]
+      .filter((s): s is Buffer => s !== null)
+      .map((s) => box.open(s, secretContext(tenantId))),
+  };
+}
+
+// ---------------------------------------------------------------- circuit breaker
+
+/** Stops payouts. Does nothing if they are already stopped. */
+export async function pauseWithdrawals(
+  tx: Queryable,
+  tenantId: string,
+  reason: string,
+  actor: Actor,
+): Promise<boolean> {
+  const { rowCount } = await tx.query(
+    `UPDATE tenants SET withdrawals_paused_at = now(), withdrawals_paused_reason = $2
+     WHERE id = $1 AND withdrawals_paused_at IS NULL`,
+    [tenantId, reason],
+  );
+  if (!rowCount) return false;
+  await audit(tx, tenantId, { actor, action: 'withdrawals.paused', detail: { reason } });
+  return true;
+}
+
+export async function resumeWithdrawals(
+  tx: Queryable,
+  tenantId: string,
+  actor: Actor,
+): Promise<boolean> {
+  const { rowCount } = await tx.query(
+    `UPDATE tenants SET withdrawals_paused_at = NULL, withdrawals_paused_reason = NULL
+     WHERE id = $1 AND withdrawals_paused_at IS NOT NULL`,
+    [tenantId],
+  );
+  if (!rowCount) return false;
+  await audit(tx, tenantId, { actor, action: 'withdrawals.resumed' });
+  return true;
+}
+
+/**
+ * Raises an alert: notifies the business and, unless the tenant opted out, trips the
+ * circuit breaker.
+ */
+export async function raiseAlert(
+  tx: Tx,
+  tenantId: string,
+  alert: {
+    type: 'reconciliation.mismatch' | 'outflow.unexpected';
+    data: Record<string, unknown>;
+    reason: string;
+  },
+): Promise<void> {
+  const tenant = await getTenant(tx, tenantId);
+  let paused = tenant.withdrawalsPausedAt !== null;
+  if (tenant.pauseOnAlert) {
+    await pauseWithdrawals(tx, tenantId, alert.reason, 'system');
+    paused = true;
+  }
+  await enqueue(tx, tenantId, alert.type, { ...alert.data, withdrawals_paused: paused });
+}

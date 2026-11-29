@@ -1,0 +1,82 @@
+import { createHash } from 'node:crypto';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { Database } from './db.js';
+
+export interface MigrationResult {
+  applied: string[];
+  total: number;
+}
+
+/**
+ * Applies `NNNN_name.sql` files in order, each in its own transaction.
+ *
+ * Refuses to run if a file that was already applied has since been edited: what is
+ * in the database would no longer be what is in the repository.
+ */
+export async function migrate(db: Database, directory: string): Promise<MigrationResult> {
+  const files = (await readdir(directory)).filter((f) => /^\d{4}_\w+\.sql$/.test(f)).sort();
+  if (files.length === 0) throw new Error(`no migrations in ${directory}`);
+
+  const result = await db.tryLock('muxledger:migrate', async () => {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        name TEXT PRIMARY KEY,
+        checksum TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
+    const { rows } = await db.query<{ name: string; checksum: string }>(
+      'SELECT name, checksum FROM schema_migrations',
+    );
+    const known = new Map(rows.map((r) => [r.name, r.checksum]));
+
+    const applied: string[] = [];
+    for (const name of files) {
+      const sql = await readFile(path.join(directory, name), 'utf8');
+      const checksum = createHash('sha256').update(sql).digest('hex');
+      const previous = known.get(name);
+      if (previous === checksum) continue;
+      if (previous) throw new Error(`migration ${name} was modified after it was applied`);
+      await db.tx(async (tx) => {
+        await tx.query(sql);
+        await tx.query('INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [
+          name,
+          checksum,
+        ]);
+      });
+      applied.push(name);
+    }
+    return { applied, total: files.length };
+  });
+  if (!result) throw new Error('another process is migrating');
+  return result;
+}
+
+/** Throws unless every migration in `directory` has been applied. */
+export async function assertMigrated(db: Database, directory: string): Promise<void> {
+  const files = (await readdir(directory)).filter((f) => /^\d{4}_\w+\.sql$/.test(f));
+  const { rows } = await db
+    .query<{ name: string }>('SELECT name FROM schema_migrations')
+    .catch(() => ({ rows: [] as { name: string }[] }));
+  const known = new Set(rows.map((r) => r.name));
+  const missing = files.filter((f) => !known.has(f));
+  if (missing.length > 0) {
+    throw new Error(
+      `database is not migrated (missing ${missing.join(', ')}); run "muxledger migrate"`,
+    );
+  }
+}
+
+/** Records the network on first use, and refuses any other one afterwards. */
+export async function pinNetwork(db: Database, networkPassphrase: string): Promise<void> {
+  await db.query('INSERT INTO deployment (network_passphrase) VALUES ($1) ON CONFLICT DO NOTHING', [
+    networkPassphrase,
+  ]);
+  const { rows } = await db.query<{ network_passphrase: string }>(
+    'SELECT network_passphrase FROM deployment',
+  );
+  const pinned = rows[0]!.network_passphrase;
+  if (pinned !== networkPassphrase) {
+    throw new Error(`this database belongs to "${pinned}", not "${networkPassphrase}"`);
+  }
+}

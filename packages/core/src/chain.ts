@@ -1,0 +1,449 @@
+import { endOfLedgerCursor, type TokenEvent } from '@muxledger/stellar';
+import type { Asset } from './assets.js';
+import { type Customer, findByMuxedId } from './customers.js';
+import type { Queryable, Tx } from './db.js';
+import { accountId, post } from './ledger.js';
+import { enqueue } from './outbox.js';
+import { raiseAlert, type Tenant } from './tenants.js';
+import { settleWithdrawal } from './withdrawals.js';
+
+/** A token event that touched a pool, ready to be booked. */
+export interface PoolEvent extends TokenEvent {
+  id: string;
+  ledger: number;
+  txHash: string;
+  opIndex: number;
+  eventIndex: number;
+  closedAt: Date;
+  token: string;
+  /**
+   * Nonces of the authorizations the pool contributed to the transaction. Required
+   * for events that take money out of the pool.
+   */
+  authNonces: bigint[] | null;
+}
+
+export type Booking = 'duplicate' | 'credited' | 'suspense' | 'ignored' | 'settled' | 'unexpected';
+
+/**
+ * Books one chain event. Runs in the transaction that also advances the cursor, and is
+ * idempotent: an event that was booked before changes nothing.
+ *
+ * A transfer from the pool to itself (a payout to another customer's deposit address)
+ * is both an outflow and an inflow, hence the list.
+ */
+export async function bookEvent(
+  tx: Tx,
+  tenant: Tenant,
+  asset: Asset,
+  event: PoolEvent,
+): Promise<Booking[]> {
+  const bookings: Booking[] = [];
+  if (event.from === tenant.account) bookings.push(await bookOutflow(tx, tenant, asset, event));
+  if (event.to === tenant.account) bookings.push(await bookInflow(tx, tenant, asset, event));
+  return bookings;
+}
+
+// ---------------------------------------------------------------- in
+
+type Attribution =
+  | { customer: Customer; status: 'credited'; detail: null }
+  | { customer: null; status: 'suspense' | 'ignored'; detail: string };
+
+async function attribute(
+  tx: Tx,
+  tenant: Tenant,
+  asset: Asset,
+  event: PoolEvent,
+): Promise<Attribution> {
+  const none = (status: 'suspense' | 'ignored', detail: string): Attribution => ({
+    customer: null,
+    status,
+    detail,
+  });
+  if (event.ledger <= asset.openingLedger) return none('ignored', 'before_opening');
+  if (event.amount <= 0n) return none('ignored', 'zero_amount');
+  // The money is in the pool either way, so it must be somewhere in the ledger too.
+  if (!asset.enabled) return none('suspense', 'asset_disabled');
+  if (event.hasUnusableMuxedId) return none('suspense', 'unusable_id');
+  if (event.toMuxedId === null) return none('suspense', 'no_id');
+  const customer = await findByMuxedId(tx, tenant.id, event.toMuxedId);
+  if (!customer) return none('suspense', 'unknown_id');
+  if (customer.status !== 'active') return none('suspense', 'customer_disabled');
+  return { customer, status: 'credited', detail: null };
+}
+
+async function bookInflow(
+  tx: Tx,
+  tenant: Tenant,
+  asset: Asset,
+  event: PoolEvent,
+): Promise<Booking> {
+  const { customer, status, detail } = await attribute(tx, tenant, asset, event);
+  const rowId = await record(tx, tenant, asset, event, 'in', {
+    status,
+    detail,
+    customerId: customer?.id ?? null,
+  });
+  if (!rowId) return 'duplicate';
+  if (status === 'ignored') return 'ignored';
+
+  const scope = { tenantId: tenant.id, assetId: asset.id };
+  await post(tx, {
+    tenantId: tenant.id,
+    reason: 'deposit',
+    refType: 'chain_event',
+    refId: rowId,
+    ledgerSeq: event.ledger,
+    legs: [
+      { account: await accountId(tx, { ...scope, kind: 'world' }), amount: -event.amount },
+      {
+        account: await accountId(
+          tx,
+          customer
+            ? { ...scope, kind: 'customer', customerId: customer.id }
+            : { ...scope, kind: 'suspense' },
+        ),
+        amount: event.amount,
+      },
+    ],
+  });
+
+  const data = depositData(asset, event);
+  if (customer) {
+    await enqueue(tx, tenant.id, 'deposit.credited', {
+      customer_id: customer.id,
+      external_ref: customer.externalRef,
+      ...data,
+    });
+  } else {
+    await enqueue(tx, tenant.id, 'deposit.suspense', {
+      suspense_id: rowId,
+      reason: detail,
+      ...data,
+    });
+  }
+  return status;
+}
+
+export function depositData(
+  asset: Pick<Asset, 'code' | 'contract'>,
+  event: Pick<PoolEvent, 'amount' | 'txHash' | 'ledger' | 'from' | 'toMuxedId' | 'id'>,
+): Record<string, unknown> {
+  return {
+    asset: asset.code,
+    asset_contract: asset.contract,
+    amount: event.amount.toString(),
+    muxed_id: event.toMuxedId?.toString() ?? null,
+    from: event.from,
+    tx_hash: event.txHash,
+    ledger: event.ledger,
+    event_id: event.id,
+  };
+}
+
+// ---------------------------------------------------------------- out
+
+async function bookOutflow(
+  tx: Tx,
+  tenant: Tenant,
+  asset: Asset,
+  event: PoolEvent,
+): Promise<Booking> {
+  if (event.ledger <= asset.openingLedger || event.amount <= 0n) {
+    const id = await record(tx, tenant, asset, event, 'out', {
+      status: 'ignored',
+      detail: event.amount <= 0n ? 'zero_amount' : 'before_opening',
+    });
+    return id ? 'ignored' : 'duplicate';
+  }
+
+  const match = await matchWithdrawal(tx, tenant, asset, event);
+  const rowId = await record(tx, tenant, asset, event, 'out', {
+    status: match ? 'settled' : 'unexpected',
+    detail: match ? null : event.type,
+    withdrawalId: match?.id ?? null,
+    customerId: match?.customer_id ?? null,
+  });
+  if (!rowId) return 'duplicate';
+
+  if (match) {
+    await settleWithdrawal(tx, {
+      id: match.id,
+      attemptId: match.attempt_id,
+      txHash: event.txHash,
+      ledgerSeq: event.ledger,
+    });
+    return 'settled';
+  }
+
+  // Money left the pool that MuxLedger did not send: a clawback, a burn, an admin
+  // moving funds, or a stolen key. The ledger follows the chain either way; the
+  // shortfall sits in suspense until a human decides who bears it.
+  const scope = { tenantId: tenant.id, assetId: asset.id };
+  await post(tx, {
+    tenantId: tenant.id,
+    reason: 'outflow',
+    refType: 'chain_event',
+    refId: rowId,
+    ledgerSeq: event.ledger,
+    note: event.type,
+    legs: [
+      { account: await accountId(tx, { ...scope, kind: 'suspense' }), amount: -event.amount },
+      { account: await accountId(tx, { ...scope, kind: 'world' }), amount: event.amount },
+    ],
+  });
+  await raiseAlert(tx, tenant.id, {
+    type: 'outflow.unexpected',
+    reason: `unexpected ${event.type} of ${event.amount} ${asset.code} in ${event.txHash}`,
+    data: {
+      kind: event.type,
+      asset: asset.code,
+      asset_contract: asset.contract,
+      amount: event.amount.toString(),
+      to: event.to,
+      tx_hash: event.txHash,
+      ledger: event.ledger,
+      event_id: event.id,
+    },
+  });
+  return 'unexpected';
+}
+
+/**
+ * Finds the withdrawal an outflow belongs to, by the nonce its transaction spent.
+ *
+ * Not by transaction hash: a signed authorization can be landed by anyone, in a
+ * transaction whose hash we have never seen.
+ */
+async function matchWithdrawal(tx: Tx, tenant: Tenant, asset: Asset, event: PoolEvent) {
+  if (event.authNonces === null) {
+    throw new Error(`missing authorization nonces for outflow ${event.id}`);
+  }
+  if (event.type === 'clawback' || event.authNonces.length === 0) return null;
+  // Paying the issuer burns, and a burn event does not name the recipient.
+  const base = event.type === 'burn' ? asset.issuer : event.to;
+  const { rows } = await tx.query<{ id: string; customer_id: string; attempt_id: string }>(
+    `SELECT w.id, w.customer_id, a.id AS attempt_id
+       FROM withdrawal_attempts a JOIN withdrawals w ON w.id = a.withdrawal_id
+      WHERE a.tenant_id = $1 AND a.nonce = ANY($2::bigint[]) AND a.state = 'live'
+        AND w.asset_id = $3 AND w.amount = $4 AND w.destination_base = $5
+        AND w.status = 'submitted'
+      ORDER BY a.id LIMIT 1
+      FOR UPDATE OF w, a`,
+    [tenant.id, event.authNonces.map(String), asset.id, event.amount.toString(), base],
+  );
+  return rows[0] ?? null;
+}
+
+// ---------------------------------------------------------------- shared
+
+async function record(
+  tx: Tx,
+  tenant: Tenant,
+  asset: Asset,
+  event: PoolEvent,
+  direction: 'in' | 'out',
+  result: {
+    status: string;
+    detail: string | null;
+    customerId?: string | null;
+    withdrawalId?: string | null;
+  },
+): Promise<string | null> {
+  const { rows } = await tx.query<{ id: string }>(
+    `INSERT INTO chain_events
+       (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
+        token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail,
+        customer_id, withdrawal_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+     ON CONFLICT (tenant_id, tx_hash, op_index, event_index, direction) DO NOTHING
+     RETURNING id`,
+    [
+      tenant.id,
+      event.id,
+      direction,
+      event.type,
+      event.ledger,
+      event.txHash,
+      event.opIndex,
+      event.eventIndex,
+      event.token,
+      asset.id,
+      event.from,
+      event.to,
+      event.amount.toString(),
+      event.toMuxedId?.toString() ?? null,
+      event.closedAt,
+      result.status,
+      result.detail,
+      result.customerId ?? null,
+      result.withdrawalId ?? null,
+    ],
+  );
+  return rows[0]?.id ?? null;
+}
+
+// ---------------------------------------------------------------- cursor
+
+export interface IngestCursor {
+  cursor: string;
+  ledgerSeq: number;
+  latestLedger: number | null;
+  polledAt: Date | null;
+  error: string | null;
+}
+
+export async function getCursor(
+  db: Queryable,
+  tenantId: string,
+  stream: 'main' | 'unlisted',
+): Promise<IngestCursor> {
+  const { rows } = await db.query<{
+    cursor: string;
+    ledger_seq: string;
+    latest_ledger: string | null;
+    polled_at: Date | null;
+    error: string | null;
+  }>(
+    `SELECT cursor, ledger_seq, latest_ledger, polled_at, error
+       FROM ingest_cursor WHERE tenant_id = $1 AND stream = $2`,
+    [tenantId, stream],
+  );
+  const r = rows[0];
+  if (!r) throw new Error(`no ${stream} cursor for tenant ${tenantId}`);
+  return {
+    cursor: r.cursor,
+    ledgerSeq: Number(r.ledger_seq),
+    latestLedger: r.latest_ledger === null ? null : Number(r.latest_ledger),
+    polledAt: r.polled_at,
+    error: r.error,
+  };
+}
+
+/**
+ * Advances the cursor if nobody else moved it meanwhile. Moving it backwards (to pick
+ * up a newly listed asset) must win over a page that was read before.
+ */
+export async function advanceCursor(
+  tx: Tx,
+  params: {
+    tenantId: string;
+    stream: 'main' | 'unlisted';
+    from: string;
+    to: string;
+    ledgerSeq: number;
+    latestLedger: number;
+  },
+): Promise<boolean> {
+  const { rowCount } = await tx.query(
+    `UPDATE ingest_cursor
+        SET cursor = $4, ledger_seq = $5, latest_ledger = $6, polled_at = now(), error = NULL
+      WHERE tenant_id = $1 AND stream = $2 AND cursor = $3`,
+    [params.tenantId, params.stream, params.from, params.to, params.ledgerSeq, params.latestLedger],
+  );
+  return rowCount === 1;
+}
+
+/**
+ * Moves ingestion back, so that it reads ledgers again. Events that were booked before are
+ * recognised as duplicates; events that were missed are booked.
+ */
+export async function rewindCursor(tx: Tx, tenantId: string, toLedger: number): Promise<boolean> {
+  const { rowCount } = await tx.query(
+    `UPDATE ingest_cursor SET cursor = $2, ledger_seq = $3
+      WHERE tenant_id = $1 AND stream = 'main' AND ledger_seq > $3`,
+    [tenantId, endOfLedgerCursor(toLedger), toLedger],
+  );
+  return rowCount === 1;
+}
+
+export async function recordIngestError(
+  db: Queryable,
+  tenantId: string,
+  stream: 'main' | 'unlisted',
+  error: string,
+): Promise<void> {
+  await db.query('UPDATE ingest_cursor SET error = $3 WHERE tenant_id = $1 AND stream = $2', [
+    tenantId,
+    stream,
+    error.slice(0, 500),
+  ]);
+}
+
+// ---------------------------------------------------------------- unlisted tokens
+
+/** Counts an incoming event of a token that is not allow-listed. */
+export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent): Promise<void> {
+  // i128 fits NUMERIC(39,0), but nothing about an unlisted token's event is trusted.
+  const amount = event.amount >= 0n ? event.amount.toString() : null;
+  await tx.query(
+    `INSERT INTO unlisted_tokens
+       (tenant_id, token_c, asset, events, first_ledger, last_ledger, last_event_id, last_tx_hash,
+        last_from, last_amount, last_muxed_id)
+     VALUES ($1, $2, $3, 1, $4, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (tenant_id, token_c) DO UPDATE SET
+       events = unlisted_tokens.events + 1, last_ledger = EXCLUDED.last_ledger,
+       last_event_id = EXCLUDED.last_event_id, last_tx_hash = EXCLUDED.last_tx_hash,
+       last_from = EXCLUDED.last_from, last_amount = EXCLUDED.last_amount,
+       last_muxed_id = EXCLUDED.last_muxed_id, seen_at = now()
+     WHERE unlisted_tokens.last_event_id < EXCLUDED.last_event_id`,
+    [
+      tenantId,
+      event.token,
+      event.asset?.slice(0, 80) ?? null,
+      event.ledger,
+      event.id,
+      event.txHash,
+      event.from,
+      amount,
+      event.toMuxedId?.toString() ?? null,
+    ],
+  );
+}
+
+export interface UnlistedToken {
+  token: string;
+  asset: string | null;
+  events: number;
+  firstLedger: number;
+  lastLedger: number;
+  lastTxHash: string;
+  lastFrom: string | null;
+  lastAmount: bigint | null;
+  seenAt: Date;
+}
+
+export async function listUnlisted(
+  db: Queryable,
+  tenantId: string,
+  limit: number,
+): Promise<UnlistedToken[]> {
+  const { rows } = await db.query<{
+    token_c: string;
+    asset: string | null;
+    events: string;
+    first_ledger: string;
+    last_ledger: string;
+    last_tx_hash: string;
+    last_from: string | null;
+    last_amount: string | null;
+    seen_at: Date;
+  }>(
+    `SELECT token_c, asset, events, first_ledger, last_ledger, last_tx_hash, last_from,
+            last_amount, seen_at
+       FROM unlisted_tokens WHERE tenant_id = $1 ORDER BY seen_at DESC LIMIT $2`,
+    [tenantId, limit],
+  );
+  return rows.map((r) => ({
+    token: r.token_c,
+    asset: r.asset,
+    events: Number(r.events),
+    firstLedger: Number(r.first_ledger),
+    lastLedger: Number(r.last_ledger),
+    lastTxHash: r.last_tx_hash,
+    lastFrom: r.last_from,
+    lastAmount: r.last_amount === null ? null : BigInt(r.last_amount),
+    seenAt: r.seen_at,
+  }));
+}

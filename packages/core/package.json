@@ -1,0 +1,24 @@
+{
+  "name": "@muxledger/core",
+  "version": "0.1.0",
+  "description": "MuxLedger double-entry ledger: posting rules, holds, withdrawals, suspense, outbox.",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@muxledger/stellar": "workspace:*",
+    "pg": "catalog:"
+  }
+}
