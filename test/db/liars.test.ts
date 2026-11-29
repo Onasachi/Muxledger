@@ -4,6 +4,7 @@
  */
 import {
   acceptEvents,
+  accountId,
   bookEvent,
   type Customer,
   checkInvariants,
@@ -724,6 +725,9 @@ describe('whoever took over the ingestor', () => {
     await b.deposit(thief, 1n);
     const { world, suspense, customer } = await accountsOf(b, victim);
     const theirs = (await accountsOf(b, thief)).customer;
+    const fees = await db.tx((tx) =>
+      accountId(tx, { tenantId: b.tenant.id, assetId: b.asset.id, kind: 'fees' }),
+    );
     const event = b.event({ amount: 5n, toMuxedId: victim.muxedId });
     const outgoing = b.event({
       from: b.tenant.account,
@@ -819,7 +823,7 @@ describe('whoever took over the ingestor', () => {
         (tx) =>
           insertEntries(tx, b, 'fee', { type: 'withdrawal', id: w.id }, [
             { account: customer, amount: -2n },
-            { account: theirs, amount: 2n },
+            { account: fees, amount: 2n },
           ]),
       ],
       ...(['transfer', 'assignment', 'adjust'] as const).map(
@@ -844,9 +848,7 @@ describe('whoever took over the ingestor', () => {
       ),
     ];
     for (const [how, work] of bad) {
-      await expect(attempt('ingestor', work), how).rejects.toThrow(
-        /nothing happened that|violates check|unbalanced/,
-      );
+      await expect(attempt('ingestor', work), how).rejects.toThrow('nothing happened that');
     }
     await expect(attempt('ingestor', (tx) => deposit(tx, good))).rejects.toThrow('it went through');
   });
@@ -1081,6 +1083,17 @@ describe('whoever took over the API', () => {
       'nothing happened that',
     );
     await expect(assign(legs, 1, '')).rejects.toThrow('stays so');
+    // Nor what was credited on arrival.
+    const direct = await b.deposit(victim, 5n);
+    const { rows: credited } = await db.query<{ id: string }>(
+      'SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2',
+      [b.tenant.id, direct.id],
+    );
+    await expect(
+      attempt('api', (tx) =>
+        insertEntries(tx, b, 'assignment', { type: 'chain_event', id: credited[0]!.id }, legs),
+      ),
+    ).rejects.toThrow('nothing happened that');
     // Not before it was assigned.
     await expect(
       attempt('api', (tx) =>

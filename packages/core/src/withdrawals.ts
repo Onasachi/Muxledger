@@ -717,9 +717,11 @@ async function mayHaveBeenMade(
     longest: number;
   }>(
     `SELECT c.ledger_seq, c.behind_ledger, lineage_is_known() AS known,
-            (SELECT COALESCE(max(expiration_ledger - signed_ledger), 0)::int FROM (
-               SELECT expiration_ledger, signed_ledger FROM withdrawal_attempts
-                WHERE tenant_id = $1 AND signed_ledger > 0 ORDER BY id DESC LIMIT 1000) a
+            -- Of the latest, so that it does not become slower with time.
+            (SELECT COALESCE(max(a.expiration_ledger - a.signed_ledger), 0)::int
+               FROM (SELECT id FROM withdrawals WHERE tenant_id = $1
+                      ORDER BY created_at DESC LIMIT 500) w
+               JOIN withdrawal_attempts a ON a.withdrawal_id = w.id AND a.signed_ledger > 0
             ) AS longest
        FROM ingest_cursor c WHERE c.tenant_id = $1 AND c.stream = 'main'`,
     [tenantId],

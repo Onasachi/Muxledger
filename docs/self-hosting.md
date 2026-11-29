@@ -171,9 +171,9 @@ stellar contract invoke --network testnet --source alice --id <token contract> -
 ## Running more than one
 
 Every service can run twice. One ingestor works and the others stand by; workers share the queue.
-The API is stateless. Postgres is the one thing that must not fail: use replication, and
-synchronous commit. A promoted replica that lost transactions has forgotten something; see
-[operations.md](operations.md#the-database-was-restored).
+The API is stateless, apart from its rate limits, which each process counts for itself. Postgres is the
+one thing that must not fail: use replication, and synchronous commit. A promoted replica that lost
+transactions has forgotten something; see [operations.md](operations.md#the-database-was-restored).
 
 Connect to Postgres directly, not through a pooler that shares sessions between transactions: locks
 and notifications belong to a session. Each process needs up to `DATABASE_POOL_SIZE` connections, and a
