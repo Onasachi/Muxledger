@@ -136,13 +136,18 @@ primary and a replica that missed its last seconds, derive the same nonce from t
 was taken. Nothing is signed while ingestion is behind, and when it catches up, those payouts are
 recognised by their nonces and settle. Payouts that the backup has never heard of trip the breaker,
 and when the business repeats them with their keys it is told that they were made, and where
-(`test/integration/restore.test.ts`).
+(`test/integration/restore.test.ts`). If the backup is older than what the chain remembers, a nonce protects
+nothing any more. One RPC that leaves out a payout would have it made again: a review did that on a local
+network, against an earlier version (Run). So nothing is signed before the events up to the last hundred
+ledgers were compared with another RPC, and the last hundred the chain remembers
+(`test/integration/old-backup.test.ts`).
 
 **Refunding what was paid.** Not in the plan. A replica that takes over may list a payout as not signed
 although it was. Signing it again is harmless, because of the nonce. Giving up on it is not, and the reason to
 give up can be the payout itself: the recipient closed the trustline as soon as they were paid, or the limit
-was used up by it. A payout fails only if the chain says that its nonce was not spent, ingestion has got to
-that ledger, and no signature that was forgotten can be valid any more. A promotion starts a new timeline of
+was used up by it. A payout fails only if the chain says that its nonce was not spent, the events were
+compared with another RPC lately, and no signature that was forgotten can be valid any more, counted from
+the furthest that anybody had seen the chain, and then some. A promotion starts a new timeline of
 Postgres, so it is noticed (Run, with a standby of Postgres 17).
 
 **Sequential deposit IDs (6.1).** Kept, with a random tail: customer 1482 gets 1482 followed by nine
@@ -168,6 +173,7 @@ and both sides are compared as of the same ledger. There is no in-flight term at
 | `balance` is a cache                              | Still, but only triggers can change it                                                         | A cache that the application updates drifts sooner or later.                                                              |
 | not in the plan                                   | a hash per entry, and a head per account                                                       | Append-only by trigger does not stop whoever can switch triggers off.                                                     |
 | Append-only by convention                         | By trigger                                                                                     | `UPDATE`, `DELETE` and `TRUNCATE` on entries fail.                                                                        |
+| Transactions balance                              | And are about one thing, all of it                                                             | Two halves that were left out can cancel out: a payout without a debit, and a deposit without a credit.                   |
 | One user for everything                           | A role per service                                                                             | Whoever takes over the service that reads the chain must not be able to write the proof that payouts wait for.            |
 | `ledger_entries`                                  | plus `ledger_seq`, `balance_after`                                                             | Needed to evaluate the books at a ledger.                                                                                 |
 | `withdrawals.tx_hash`                             | plus `withdrawal_attempts`                                                                     | See above.                                                                                                                |
