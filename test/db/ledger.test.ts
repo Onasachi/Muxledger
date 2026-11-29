@@ -100,7 +100,7 @@ afterEach(async () => {
 });
 
 const balanceOf = async (b: Books, customerId: string) =>
-  (await customerBalances(db, b.tenant.id, customerId))[0]!;
+  (await customerBalances(db, b.tenant.id, customerId)).find((x) => x.assetId === b.asset.id)!;
 const totals = (b: Books) => assetTotals(db, b.tenant.id, b.asset.id);
 const move = (b: Books, from: string, to: string, amount: bigint) =>
   db.tx((tx) => transfer(tx, b.tenant.id, { from, to, asset: b.asset.id, amount }));
@@ -1213,6 +1213,30 @@ describe('withdrawals', () => {
     const w = await b.withdraw(c, 40n);
     const { nonce } = await b.attempt(w);
     expect(await b.ingest([b.payoutEvent(w, nonce, overrides)])).toEqual(['unexpected']);
+    expect((await b.reload(w)).status).toBe('submitted');
+    expect((await balanceOf(b, c.id)).held).toBe(40n);
+  });
+
+  it('are not settled by an outflow of another asset', async () => {
+    const b = await Books.create(db);
+    const other = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 100n,
+        openingLedger: b.ledger,
+      }),
+    );
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const { nonce } = await b.attempt(w);
+    const event = b.payoutEvent(w, nonce, { token: other.contract });
+    const asset = await resolveAsset(db, b.tenant.id, other.id);
+    expect(await db.tx((tx) => bookEvent(tx, b.tenant, asset, event))).toEqual(['unexpected']);
     expect((await b.reload(w)).status).toBe('submitted');
     expect((await balanceOf(b, c.id)).held).toBe(40n);
   });
