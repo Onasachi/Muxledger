@@ -1,0 +1,60 @@
+import 'server-only';
+import { MuxLedger, MuxLedgerError } from '@muxledger/sdk';
+import { redirect } from 'next/navigation';
+import { cache } from 'react';
+import { sessionKey } from './session';
+
+export function apiUrl(): string {
+  const url = process.env['MUXLEDGER_API_URL'];
+  if (!url) throw new Error('MUXLEDGER_API_URL must be set');
+  return url;
+}
+
+export function client(apiKey: string): MuxLedger {
+  return new MuxLedger({ baseUrl: apiUrl(), apiKey, maxRetries: 1, timeoutMs: 10_000 });
+}
+
+/** The API as the signed-in user. Redirects to the sign-in page if there is none. */
+export const api = cache(async (): Promise<MuxLedger> => {
+  const key = await sessionKey();
+  if (!key) redirect('/login');
+  return client(key);
+});
+
+/** Tenant status; also the check that the session's key still works. */
+export const status = cache(async () => {
+  const mux = await api();
+  try {
+    return await mux.status();
+  } catch (error) {
+    if (error instanceof MuxLedgerError && error.status === 401) redirect('/login');
+    throw error;
+  }
+});
+
+export const assets = cache(async () => (await api()).assets.list());
+
+/** Decimals per asset code and contract, for formatting. */
+export async function decimals(): Promise<(contract: string) => number> {
+  const list = await assets();
+  return (contract) => list.find((a) => a.asset_contract === contract)?.decimals ?? 0;
+}
+
+export interface ActionState {
+  ok?: string;
+  error?: string;
+}
+
+/** Turns a mutation into something a form can show. */
+export async function attempt(run: (mux: MuxLedger) => Promise<string>): Promise<ActionState> {
+  const mux = await api();
+  try {
+    return { ok: await run(mux) };
+  } catch (error) {
+    if (error instanceof MuxLedgerError) {
+      if (error.status === 401) redirect('/login');
+      return { error: error.message };
+    }
+    return { error: 'MuxLedger did not answer. It is safe to try again.' };
+  }
+}

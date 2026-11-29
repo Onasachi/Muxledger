@@ -1,0 +1,30 @@
+{
+  "name": "@muxledger/dashboard",
+  "version": "0.1.0",
+  "description": "MuxLedger admin dashboard and hosted pay page.",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@muxledger/sdk": "workspace:*",
+    "@muxledger/stellar": "workspace:*",
+    "@stellar/freighter-api": "^6.0.1",
+    "@stellar/stellar-sdk": "catalog:",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "7.0.2"
+  }
+}

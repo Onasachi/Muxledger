@@ -1,0 +1,60 @@
+import { signOut } from '@/app/login/actions';
+import { Nav } from '@/components/nav';
+import { Banner, Mono } from '@/components/ui';
+import { status } from '@/lib/api';
+import { networkName } from '@/lib/format';
+
+export const dynamic = 'force-dynamic';
+
+export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  const { tenant, network_passphrase, withdrawals, open, ingestion } = await status();
+  const behind = ingestion.lag ?? 0;
+  return (
+    <div className="mx-auto max-w-7xl md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
+      <aside className="border-line p-4 max-md:border-b md:min-h-dvh md:border-r md:p-6">
+        <div className="mb-4 flex items-start justify-between gap-4">
+          <div>
+            <p className="font-semibold">{tenant.name}</p>
+            <p className="text-sm text-soft">{networkName(network_passphrase)}</p>
+          </div>
+          <form action={signOut} className="md:hidden">
+            <button type="submit" className="link cursor-pointer text-sm">
+              Sign out
+            </button>
+          </form>
+        </div>
+        <Nav
+          counts={{
+            '/withdrawals': open.withdrawals,
+            '/suspense': open.suspense,
+            '/webhooks': open.failed_webhooks,
+          }}
+        />
+        <div className="mt-6 hidden text-sm text-soft md:block">
+          <p className="mb-1">Pooled account</p>
+          <Mono text={tenant.account} />
+          <form action={signOut} className="mt-6">
+            <button type="submit" className="link cursor-pointer">
+              Sign out
+            </button>
+          </form>
+        </div>
+      </aside>
+      <main className="min-w-0 p-4 md:p-8">
+        <div className="mb-6 grid gap-3 empty:hidden">
+          {withdrawals.paused && (
+            <Banner tone="bad" title="Payouts are paused">
+              {withdrawals.reason}
+            </Banner>
+          )}
+          {(ingestion.error || behind > 20) && (
+            <Banner tone="warn" title={`Deposits are ${behind} ledgers behind`}>
+              {ingestion.error}
+            </Banner>
+          )}
+        </div>
+        {children}
+      </main>
+    </div>
+  );
+}
