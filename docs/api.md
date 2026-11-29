@@ -1,0 +1,241 @@
+# API
+
+JSON over HTTP. The machine-readable description is at `GET /openapi.json`. A typed client is
+in [`packages/sdk-js`](../packages/sdk-js/README.md).
+
+## Conventions
+
+**Authentication.** `Authorization: Bearer mxl_...`. A key belongs to one tenant and has one
+or more scopes:
+
+| Scope      | Allows                                   |
+| ---------- | ---------------------------------------- |
+| `read`     | Reading everything of the tenant         |
+| `write`    | Customers, transfers, suspense, webhooks |
+| `withdraw` | Payouts, pausing and resuming them       |
+
+Scopes do not include each other. A backend that does everything has all three; a support
+tool needs `read` and perhaps `write`.
+
+**Amounts** are strings of digits, in the asset's smallest unit. Stellar assets have 7
+decimals, so `"250000000"` is 25. JSON numbers are refused, because they cannot hold every
+amount exactly. So are decimals, signs, exponents and leading zeros.
+
+**IDs.** `muxed_id` is an unsigned 64-bit integer, as a string. Do not turn it into a
+JavaScript number.
+
+**Assets** are named by code (`USDC`), by `CODE:ISSUER`, by contract address, or `native`.
+Codes are not unique on Stellar: if two listed assets share one, the code alone is refused
+with `asset_ambiguous`.
+
+**Idempotency.** Every call that changes something needs an `Idempotency-Key` header of 1 to
+255 characters. Repeating a request with the same key returns the first answer, with
+`Idempotent-Replayed: true`, and does nothing else. Using a key for a different request is
+refused. A request that was _refused_ leaves no trace and can be repeated with the same key.
+Derive keys from your own data (an order ID), so that they survive a crash of your process.
+Keys do not expire.
+
+**Paging.** Lists take `limit` (1 to 200, default 50) and `cursor`, and return `next_cursor`,
+which is null on the last page.
+
+**Errors.**
+
+```json
+{
+  "error": {
+    "code": "insufficient_funds",
+    "message": "not enough available balance",
+    "details": { "available": "1200" }
+  },
+  "request_id": "req-4f"
+}
+```
+
+| Status | Codes                                                                                                                                                                               |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                 |
+| 401    | `unauthorized`                                                                                                                                                                      |
+| 403    | `forbidden`                                                                                                                                                                         |
+| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                 |
+| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `withdrawals_paused` `use_internal_transfer` `muxed_ids_exhausted` |
+| 422    | `idempotency_key_reused`                                                                                                                                                            |
+| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                  |
+| 500    | `internal`                                                                                                                                                                          |
+
+Codes are stable. Messages are for humans and can change.
+
+## Endpoints
+
+| Method | Path                                    | Scope    |                                                                                       |
+| ------ | --------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
+| POST   | `/v1/customers`                         | write    | Create a customer and their `W...` address                                            |
+| GET    | `/v1/customers`                         | read     | List; filter with `external_ref`, or `search` by reference, address or ID             |
+| GET    | `/v1/customers/:id`                     | read     | Customer and address                                                                  |
+| PATCH  | `/v1/customers/:id`                     | write    | `{"status": "active" \| "disabled"}`. Deposits to a disabled customer go to suspense. |
+| GET    | `/v1/customers/:id/balances`            | read     | Balance, held and available, per asset                                                |
+| GET    | `/v1/customers/:id/entries`             | read     | Ledger history; filter with `asset`                                                   |
+| POST   | `/v1/transfers`                         | write    | Move money between two customers                                                      |
+| GET    | `/v1/transfers/:id`                     | read     |                                                                                       |
+| POST   | `/v1/withdrawals`                       | withdraw | Pay out                                                                               |
+| GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                             |
+| GET    | `/v1/withdrawals/:id`                   | read     |                                                                                       |
+| POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                               |
+| POST   | `/v1/withdrawals/resume`                | withdraw |                                                                                       |
+| GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                  |
+| POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                           |
+| GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                               |
+| GET    | `/v1/reconciliation/history`            | read     | `only=mismatch` for mismatches                                                        |
+| POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                       |
+| GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                         |
+| GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                |
+| GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                  |
+| POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                       |
+| GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                 |
+
+Without authentication: `GET /healthz` (the process runs), `GET /readyz` (it reaches the
+database), `GET /openapi.json`, and, if `PUBLIC_PAY=true`, `GET /v1/public/pay/:address`, which
+tells a payer who knows a deposit address the business's name and the assets it takes.
+
+### Create a customer
+
+```http
+POST /v1/customers
+Idempotency-Key: signup-8841
+
+{ "external_ref": "user_8841" }
+```
+
+```json
+{
+  "customer_id": "01a22486-e85e-78ea-bf5f-3e22ded88d28",
+  "external_ref": "user_8841",
+  "address_w": "WDOROGOUTWNWG4KHCSXJEWA7XFMAQIZ6N4QCSVTXP6LPZRHSJ22KAAAAAAAAAAAAAEZJG",
+  "muxed_id": "1",
+  "status": "active",
+  "created_at": "2026-11-28T23:40:21.114Z"
+}
+```
+
+The address never changes and works for every listed asset. IDs count up from 1 per tenant;
+0 is reserved and means nobody.
+
+### Transfer
+
+```http
+POST /v1/transfers
+Idempotency-Key: order-551
+
+{
+  "from_customer_id": "01a22486-...",
+  "to_customer_id": "01a22487-...",
+  "asset": "USDC",
+  "amount": "5000000",
+  "memo": "order 551"
+}
+```
+
+Instant, free, no chain transaction. `"from_customer_id": "fees"` moves fees you collected.
+
+### Pay out
+
+```http
+POST /v1/withdrawals
+Idempotency-Key: payout-9920
+
+{
+  "customer_id": "01a22486-...",
+  "asset": "USDC",
+  "amount": "250000000",
+  "destination": "GBYQCKXH...",
+  "fee": "100000"
+}
+```
+
+`destination` is a `G`, `M`, `C` or `W` address. `fee` is optional, kept by you, and charged
+on top of `amount`, only if the payout succeeds. The answer comes at once with status
+`pending`; follow it with webhooks or by polling.
+
+| Status      | Meaning                                                    |
+| ----------- | ---------------------------------------------------------- |
+| `pending`   | Queued. The amount is held.                                |
+| `submitted` | Signed. It can happen from now on and cannot be cancelled. |
+| `confirmed` | Seen on-chain. Final.                                      |
+| `failed`    | Will not happen. The hold is released. Final.              |
+
+`submitted` usually lasts a few seconds. If something goes wrong on the way, it lasts until
+the signature has expired and the outcome is certain: some minutes, or longer while payouts
+are paused or the books do not match the chain. Do not pay a customer some other way in the
+meantime.
+
+| `error.code` of a failed payout |                                                                              |
+| ------------------------------- | ---------------------------------------------------------------------------- |
+| `destination_not_found`         | The account does not exist                                                   |
+| `destination_no_trustline`      | The destination does not hold this asset                                     |
+| `destination_limit`             | It cannot hold this amount                                                   |
+| `not_authorized`                | The issuer has not authorized one side                                       |
+| `transfer_limit_exceeded`       | Above the on-chain limit per transfer                                        |
+| `window_limit_exceeded`         | Above what is left of the on-chain rolling limit                             |
+| `destination_not_allowed`       | Not on the on-chain allow-list                                               |
+| `simulation_failed`             | Refused before it was signed; see the message                                |
+| `rejected`, `failed_on_chain`   | Signed several times, refused or failed on-chain every time; see the message |
+| `not_landed`                    | Signed several times, never landed                                           |
+| `cancelled`                     | By an operator, before it was signed                                         |
+
+Paying another customer of the same pool is refused with `use_internal_transfer`.
+
+## Webhooks
+
+| Type                      | When                                                              |
+| ------------------------- | ----------------------------------------------------------------- |
+| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense |
+| `deposit.suspense`        | A deposit arrived that belongs to nobody                          |
+| `withdrawal.confirmed`    | A payout was seen on-chain                                        |
+| `withdrawal.failed`       | A payout will not happen                                          |
+| `reconciliation.mismatch` | Books and chain disagree                                          |
+| `outflow.unexpected`      | Money left the pool that MuxLedger did not send                   |
+
+```json
+{
+  "id": "evt_01KE4ZJ0X5R4T2Q7N9V8B3M6YC",
+  "type": "deposit.credited",
+  "created_at": "2026-11-27T12:20:00.123Z",
+  "data": {
+    "customer_id": "01a22486-e85e-78ea-bf5f-3e22ded88d28",
+    "external_ref": "user_8841",
+    "asset": "USDC",
+    "asset_contract": "CCW67TSZ...",
+    "amount": "250000000",
+    "muxed_id": "1",
+    "from": "GA5ZSEJY...",
+    "tx_hash": "ab12...",
+    "ledger": 5912345,
+    "event_id": "0025393328...-0000000001"
+  }
+}
+```
+
+**Answer** with any 2xx within 10 seconds. Anything else is retried with exponential backoff,
+from seconds up to an hour apart, for 24 hours. After that the event is marked failed and can
+be sent again from the dashboard or the API.
+
+**Deduplicate** on `id`. Delivery is at least once.
+
+**Do not rely on order.** Use `ledger` and the API if order matters.
+
+**Verify** every request. `X-MuxLedger-Signature` is `t=<unix seconds>,v1=<hex>`, where `v1`
+is HMAC-SHA256 over `<t>.<raw body>`. The key is the part of the webhook secret after `whsec_`,
+base64url-decoded to 32 bytes. Reject a timestamp more than five minutes off. While a secret
+is being rotated there are two `v1` values, and either is good. With the client:
+
+```ts
+import { verifyWebhook } from '@muxledger/sdk';
+
+const event = await verifyWebhook({
+  body: rawBody, // the bytes that were sent, not a re-serialised object
+  signature: request.headers['x-muxledger-signature'],
+  secret: process.env.MUXLEDGER_WEBHOOK_SECRET,
+});
+```
+
+Webhooks are only sent over https unless `WEBHOOK_ALLOW_HTTP=true`, never follow redirects,
+and never reach link-local addresses.

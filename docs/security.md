@@ -1,0 +1,98 @@
+# Security
+
+MuxLedger has not been audited. An external audit of the contracts and their configuration
+before Mainnet is planned and still ahead. Report vulnerabilities in
+private to whoever runs the deployment.
+
+## Who holds what
+
+| Secret             | Where                                                                  | Can do                                                              |
+| ------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Admin keys, m of n | With the owners of the business, offline. Never on a MuxLedger server. | Everything: limits, signers, upgrades, moving any amount            |
+| Operator key       | KMS, or Vault transit. Used by the withdrawals service only.           | `transfer` of listed tokens out of the pool, within on-chain limits |
+| Fee account keys   | Environment of the withdrawals service, or inside the Relayer          | Spend their own XLM on fees. Hold little.                           |
+| API keys           | Hashed (SHA-256 of 256 random bits)                                    | What their scopes say, for one tenant                               |
+| Webhook secrets    | Encrypted (AES-256-GCM, `MUXLEDGER_ENCRYPTION_KEY`)                    | Sign webhooks to one tenant                                         |
+| `DASHBOARD_SECRET` | Environment of the dashboard                                           | Decrypt session cookies, which contain an API key                   |
+
+The software is self-hosted. Its vendor holds no key and no funds, and cannot reach either.
+
+## What an attacker gets
+
+| Compromised                     | Worst case                                                                                                                            | What stops it                                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| A MuxLedger server, completely  | One rolling window of payouts, per token                                                                                              | On-chain limits. An unexpected outflow also alerts, unless the attacker controls that too: alert on chain events from somewhere else. |
+| The operator key                | The same                                                                                                                              | The breaker trips at the first transfer MuxLedger did not send. Admins remove the signer.                                             |
+| The database, writing           | False balances, which a following payout can turn into one window of real money                                                       | The same limits, and reconciliation. `verify` re-derives every balance.                                                               |
+| The database, reading           | Customer references, addresses, balances. Signed authorizations that are still valid, which pay only who was going to be paid anyway. | Keys and webhook secrets are not in there in usable form                                                                              |
+| An API key with `withdraw`      | Payouts from customers' balances, up to the limits. It can also resume after the breaker tripped.                                     | Scopes, limits, and giving that scope to one backend only                                                                             |
+| An API key with `write`         | Moving balances between customers                                                                                                     | It cannot pay out                                                                                                                     |
+| An API key with `read`          | What that tenant's customers own                                                                                                      |                                                                                                                                       |
+| The RPC                         | Withholding or inventing deposits. An invented one is caught by reconciliation, provided balances are read elsewhere.                 | `RECONCILE_RPC_URL` at another provider                                                                                               |
+| The RPC, dropping events        | Payouts freeze                                                                                                                        | A second signature needs proof that the books match the chain                                                                         |
+| The Relayer                     | Delays                                                                                                                                | It sees signed authorizations, which can only do what they say                                                                        |
+| A webhook endpoint              | Reading that tenant's events                                                                                                          | Signatures stop forgeries                                                                                                             |
+| Fewer admins than the threshold | Nothing                                                                                                                               | m of n                                                                                                                                |
+
+Pick limits with the first row in mind: **the rolling limit is what you are prepared to lose.**
+Below it, keep what a day of payouts needs. Above it, keep nothing that has to move quickly.
+
+## On-chain rules
+
+| Rule | Applies to         | Signed by | Enforces                                                                                                         |
+| ---- | ------------------ | --------- | ---------------------------------------------------------------------------------------------------------------- |
+| 0    | Anything           | Admins    | m of n. Cannot be removed and cannot expire.                                                                     |
+| 1..n | Calls to one token | Operator  | `transfer` only, from the pool only, per transfer and per rolling window, optionally to listed destinations only |
+
+Every other call fails for the operator key: `approve`, `burn`, `transfer_from`, changing rules,
+upgrading, other tokens. Rules are read from the chain, never from configuration.
+
+## Payouts
+
+Described in [architecture.md](architecture.md). What matters for security:
+
+- A signature is created at most once per withdrawal and nonce, stored before it is used, and
+  matched to what happened by that nonce, whoever submitted it.
+- Money that a signature can still move is never promised twice.
+- Nothing resumes by itself after the breaker trips. It takes somebody with the `withdraw` scope, or the
+  command line.
+
+## Limits of this software
+
+- **Tenants share a database.** They are separated by every query and by composite foreign
+  keys, not by database roles. Run separate deployments for businesses that must not trust
+  each other's operators.
+- **Whoever can write to the database is trusted** up to the on-chain limits. Give the services
+  their own role and nobody else a writing one.
+- **Reconciliation sees totals.** It proves that the pool holds what all customers together
+  should own. It cannot tell that two customers were confused with each other; the unique
+  keys and the model test are there for that.
+- **Issuers have power** over their assets: they can freeze a trustline or claw back. Holdings of a
+  contract are no exception. A clawback is booked and alerted, and then somebody has to
+  decide who bears it.
+- **Anyone can spend our time.** Sending dust to deposit addresses costs the sender a network
+  fee and costs us a row and a webhook. There is no minimum deposit.
+- **Personal data.** `external_ref` is yours to choose. Use an opaque ID. Nothing about customers
+  is written to the chain except the number in their address.
+
+## Before Mainnet
+
+1. External audit of `contracts/` and of the deployed configuration (`account show`).
+2. Operator key in a KMS or Vault, with `sign` as its only permission, for the withdrawals
+   service only. A key in an environment variable is refused on Mainnet.
+3. Admin keys on hardware, held by different people, in different places. Practise an admin
+   operation (`admin build`, `sign`, `submit`) before you need one.
+4. Limits set, read back from the chain with `account show`, and written down.
+5. `RECONCILE_RPC_URL` and `BACKFILL_RPC_URL` at providers other than `STELLAR_RPC_URL`.
+6. TLS in front of the API and the dashboard. Neither is reachable from the internet unless it
+   must be; the dashboard is behind a VPN or an access proxy. Only `/pay` is for strangers.
+7. Alerts from [operations.md](operations.md), delivered to somebody who is awake.
+8. Backups, and one restore that was actually tried.
+9. A soak on Testnet (`pnpm soak`), then a pilot with limits that would not hurt.
+
+## How this was tested
+
+See [testing.md](testing.md). In particular: a thief lands a customer's signed payout first; a
+worker dies between signing and sending; answers get lost; the RPC drops, repeats or hides
+events; the issuer claws back; the operator key is used behind MuxLedger's back. After each,
+the books must equal the chain.

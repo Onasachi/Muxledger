@@ -1,0 +1,204 @@
+# Self-hosting
+
+## What you need
+
+- Docker with Compose, on one machine to begin with.
+- A Stellar RPC on Protocol 30. For Mainnet, accounts at two providers.
+- A key in AWS KMS (spec `ECC_NIST_EDWARDS25519`) or in Vault/OpenBao transit (type `ed25519`).
+- The public keys of your admins (`G...`), at least two, better three. The secret keys stay with
+  them.
+- Something that pays network fees: a funded account, or an OpenZeppelin Relayer.
+
+Try everything on Testnet first. Nothing below differs on Mainnet except the values.
+
+## 1. Configure
+
+```sh
+cp deploy/.env.example deploy/.env
+```
+
+Fill in the required section. Back up `MUXLEDGER_ENCRYPTION_KEY` separately from the database:
+without it, webhook secrets cannot be read and have to be set again.
+
+Every variable can be given as `NAME_FILE=/path` instead, for Docker or Kubernetes secrets.
+
+## 2. Start
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+alias muxledger='docker compose -f deploy/docker-compose.yml run --rm cli'
+muxledger doctor
+```
+
+`migrate` runs first; the rest starts when it is done. The database remembers which network it
+belongs to and refuses any other.
+
+## 3. Create the operator key
+
+In Vault or OpenBao:
+
+```sh
+vault secrets enable transit
+vault write transit/keys/muxledger-operator type=ed25519
+```
+
+or in AWS KMS:
+
+```sh
+aws kms create-key --key-spec ECC_NIST_EDWARDS25519 --key-usage SIGN_VERIFY
+```
+
+Put the credentials into `deploy/.env` and ask for its address:
+
+```sh
+muxledger operator show vault:transit/muxledger-operator     # or aws-kms:<key id>
+```
+
+| Reference                 |                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `vault:<mount>/<key>`     | Needs `VAULT_ADDR`, `VAULT_TOKEN`. Policy: `update` on `<mount>/sign/<key>`, `read` on `<mount>/keys/<key>`. |
+| `aws-kms:<key id or ARN>` | Default AWS credential chain. Permissions: `kms:GetPublicKey`, `kms:Sign`.                                   |
+| `local:<ENV_VAR>`         | A seed in the environment. Development only; refused on Mainnet.                                             |
+
+## 4. Deploy the pooled account
+
+```sh
+muxledger account deploy \
+  --admin GADMIN1... --admin GADMIN2... --admin GADMIN3... --threshold 2 \
+  --operator GOPERATOR... \
+  --payout USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN=10000000000/100000000000
+```
+
+`--payout ASSET=maxPerTransfer/maxPerWindow[/windowSeconds]`, in the smallest unit (here 1,000
+and 10,000 USDC per 24 hours). Repeat it per asset. `DEPLOYER_SECRET_KEY` is any funded account; it
+pays and has no power afterwards. Running the command again is safe.
+
+**Read the result back from the chain** and compare it with what you meant:
+
+```sh
+muxledger account show CACCOUNT...
+```
+
+## 5. Create the tenant
+
+```sh
+muxledger tenant create --name "Acme" --account CACCOUNT... --operator-key vault:transit/muxledger-operator
+muxledger asset add Acme USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN
+muxledger key create Acme --name backend --scopes read,write,withdraw
+muxledger webhook set Acme --url https://acme.example/hooks/muxledger
+muxledger doctor
+```
+
+The API key and the webhook secret are shown once. If the account already holds some of an asset
+when it is added, that amount is booked to suspense as an opening balance; attribute it with
+`muxledger adjust`.
+
+**Who submits**
+
+| `SUBMITTER` |                                                                                                                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `direct`    | Fee accounts from `SUBMITTER_SECRET_KEYS`. One payout at a time per account, so add accounts for throughput.                                                                                   |
+| `relayer`   | OpenZeppelin Relayer 1.10+ with Channels 0.21+. `RELAYER_URL`, `RELAYER_API_KEY`, and `RELAYER_PLUGIN_ID` if you run it yourself. Set `RELAYER_CONCURRENCY` to the number of channel accounts. |
+| `none`      | No payouts                                                                                                                                                                                     |
+
+After changing `deploy/.env`, apply it with `docker compose -f deploy/docker-compose.yml up -d`.
+
+## 6. Put something in front
+
+API and dashboard listen on loopback. Terminate TLS in a reverse proxy:
+
+```
+api.muxledger.internal {
+    reverse_proxy 127.0.0.1:8080
+}
+muxledger.internal {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+The proxy must pass the original `Host` header, as Caddy does (nginx: `proxy_set_header Host
+$host`); the dashboard refuses forms whose `Origin` is another host. Set `TRUST_PROXY=true`, so that
+rate limits see the caller's address. The session cookie requires https;
+`DASHBOARD_INSECURE_COOKIE=true` is for trying things out on your own machine. People sign in to the
+dashboard with an API key, and can do what its scopes allow.
+
+Expose nothing to the internet that does not have to be. For the pay page, publish the path
+`/pay/` only, along with `/_next/static/`, and limit its rate in the proxy: every payment costs a few calls
+to your RPC.
+
+## 7. Try it
+
+```sh
+curl -s http://127.0.0.1:8080/v1/customers \
+  -H "authorization: Bearer $KEY" -H 'idempotency-key: first' \
+  -H 'content-type: application/json' -d '{"external_ref":"user_1"}'
+```
+
+Pay the `address_w` in the answer. On Testnet, with the Stellar CLI:
+
+```sh
+stellar contract invoke --network testnet --source alice --id <token contract> -- \
+  transfer --from alice --to W... --amount 10000000
+```
+
+## Running more than one
+
+Every service can run twice. One ingestor works and the others stand by; workers share the queue.
+The API is stateless. Postgres is the one thing that must not fail: use replication, and
+synchronous commit. A promoted replica that lost transactions has forgotten payouts that were
+signed; see [operations.md](operations.md#the-database-was-restored).
+
+## Without Docker
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build:ts
+node apps/muxledger/dist/main.js serve
+```
+
+Node 22.12 or later, Postgres 15 or later.
+
+## Upgrading
+
+Back up, pull, `docker compose up -d --build`. Migrations only ever add. Services tolerate being
+replaced one at a time.
+
+Contracts are not upgraded by this. `admin build upgrade` is an m-of-n operation and deserves its
+own review.
+
+## Configuration
+
+| Variable                                              | Default           |                                                                               |
+| ----------------------------------------------------- | ----------------- | ----------------------------------------------------------------------------- |
+| `DATABASE_URL`                                        | required          | Postgres 15+                                                                  |
+| `DATABASE_POOL_SIZE`                                  | 20                | Per process                                                                   |
+| `STELLAR_RPC_URL`                                     | required          |                                                                               |
+| `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                            |
+| `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`            |                   | RPC with full history, for outages longer than the event window               |
+| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances are read                                                       |
+| `STELLAR_NETWORK_PASSPHRASE`                          | required          |                                                                               |
+| `MUXLEDGER_ENCRYPTION_KEY`                            | required          | 32 bytes, hex or base64                                                       |
+| `SUBMITTER`                                           | `none`            | `direct`, `relayer`, `none`                                                   |
+| `SUBMITTER_SECRET_KEYS`                               |                   | Comma separated                                                               |
+| `SUBMITTER_INCLUSION_FEE`                             | 10000             | Stroops                                                                       |
+| `RELAYER_URL`, `RELAYER_API_KEY`, `RELAYER_PLUGIN_ID` |                   |                                                                               |
+| `RELAYER_CONCURRENCY`                                 | 8                 |                                                                               |
+| `WITHDRAWAL_AUTH_TTL_LEDGERS`                         | 60                | How long a signature is valid, and so how long a lost payout takes to resolve |
+| `WITHDRAWAL_MAX_ATTEMPTS`                             | 3                 | Signatures before giving up                                                   |
+| `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`        |                   |                                                                               |
+| `INGEST_POLL_MS`                                      | 1000              |                                                                               |
+| `WATCH_UNLISTED_TOKENS`                               | true              | Count tokens that are not listed                                              |
+| `RECONCILE_INTERVAL_SECONDS`                          | 300               |                                                                               |
+| `WEBHOOK_ALLOW_HTTP`                                  | false             | For receivers on a private network                                            |
+| `PUBLIC_PAY`                                          | false             | Serve the hosted pay page's data                                              |
+| `RATE_LIMIT_PER_MINUTE`                               | 600               | Per API key, or per address without one                                       |
+| `TRUST_PROXY`                                         | false             |                                                                               |
+| `HOST`, `PORT`                                        | 0.0.0.0, 8080     | API                                                                           |
+| `METRICS_PORT`                                        |                   | Prometheus metrics at `/metrics`                                              |
+| `LOG_LEVEL`                                           | info              | JSON logs                                                                     |
+| `DEPLOYER_SECRET_KEY`                                 |                   | CLI only: `account deploy`, `admin submit`                                    |
+| `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                | set in the image  | Where migrations and contract code are                                        |
+| `ALLOW_LOCAL_OPERATOR_KEY`                            | false             | Accept a `local:` operator key on Mainnet. Do not.                            |
+
+Dashboard: `MUXLEDGER_API_URL`, `DASHBOARD_SECRET` (32 characters or more), `DASHBOARD_INSECURE_COOKIE`,
+and for the pay page `STELLAR_RPC_URL`, `STELLAR_RPC_HEADERS`.
