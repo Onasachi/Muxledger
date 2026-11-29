@@ -8,7 +8,7 @@ RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /repo
 
 # ---------------------------------------------------------------- dependencies
-FROM base AS dependencies
+FROM base AS manifests
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/api/package.json packages/api/
 COPY packages/core/package.json packages/core/
@@ -21,9 +21,17 @@ COPY packages/withdrawals/package.json packages/withdrawals/
 COPY apps/muxledger/package.json apps/muxledger/
 COPY apps/dashboard/package.json apps/dashboard/
 COPY test/package.json test/
+
 # Exactly what the lockfile says. Install scripts of dependencies do not run.
+FROM manifests AS dependencies
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --ignore-scripts
+
+# The same for what runs in production. (`pnpm deploy` would resolve versions afresh.)
+FROM manifests AS production
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/app..."
+RUN rm -rf apps/dashboard test
 
 # ---------------------------------------------------------------- build
 FROM dependencies AS build
@@ -31,7 +39,7 @@ COPY tsconfig.json tsconfig.base.json ./
 COPY packages packages
 COPY apps apps
 RUN pnpm build:ts
-RUN pnpm --filter @muxledger/app deploy --prod --legacy /out/app
+RUN mkdir /out && tar -c packages/*/dist apps/muxledger/dist | tar -x -C /out
 
 FROM build AS build-dashboard
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -41,13 +49,14 @@ RUN pnpm --filter @muxledger/dashboard build
 FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS app
 ENV NODE_ENV=production
 WORKDIR /app
-COPY --from=build --chown=root:root /out/app ./
+COPY --from=production --chown=root:root /repo ./
+COPY --from=build --chown=root:root /out ./
 COPY deploy/migrations ./migrations
 COPY contracts/artifacts ./contracts
 ENV MIGRATIONS_DIR=/app/migrations CONTRACT_ARTIFACTS=/app/contracts
 USER node
 EXPOSE 8080 9090
-ENTRYPOINT ["node", "--enable-source-maps", "dist/main.js"]
+ENTRYPOINT ["node", "--enable-source-maps", "apps/muxledger/dist/main.js"]
 CMD ["serve"]
 
 # ---------------------------------------------------------------- dashboard
