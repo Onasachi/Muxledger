@@ -1,0 +1,197 @@
+import { Address, xdr } from '@stellar/stellar-sdk';
+import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
+import { cursorScannedThrough, parseEventId } from './event-id.js';
+import type { RawEvent, RpcClient, TopicFilter } from './rpc.js';
+import { extractAuthNonces } from './transaction.js';
+
+/** A contract event, not yet interpreted. */
+export interface ContractEvent {
+  /** Deterministic, see `event-id.ts`. */
+  id: string;
+  ledger: number;
+  txHash: string;
+  opIndex: number;
+  /** Index within the operation. */
+  eventIndex: number;
+  /**
+   * Ledger close time. Whole seconds when read through `getEvents`, milliseconds
+   * (CAP-88) when read from ledger metadata. Order events by `id`, never by time:
+   * consecutive ledgers can close within the same second.
+   */
+  closedAt: Date;
+  contractId: string;
+  topics: xdr.ScVal[];
+  data: xdr.ScVal;
+}
+
+export interface EventPage {
+  events: ContractEvent[];
+  /** Resume from here. */
+  cursor: string;
+  /** Every event up to and including this ledger has been delivered. */
+  scannedThrough: number;
+  /** Latest ledger known to the source. */
+  latestLedger: number;
+}
+
+export interface EventSource {
+  /** Reads the next page after `cursor`. */
+  read(cursor: string, filters: TopicFilter[], signal?: AbortSignal): Promise<EventPage>;
+  /**
+   * Nonces of the authorization entries that `account` contributed to a
+   * transaction, or null if the source does not know the transaction (yet).
+   */
+  authNonces(
+    txHash: string,
+    ledger: number,
+    account: string,
+    signal?: AbortSignal,
+  ): Promise<bigint[] | null>;
+}
+
+// Server-side limits of getEvents.
+const MAX_FILTERS = 5;
+const MAX_CONTRACTS_PER_FILTER = 5;
+
+const symbol = (name: string) => xdr.ScVal.scvSymbol(name).toXdr('base64');
+
+/**
+ * Filters for every event that moves `account`'s balance of `contractIds`.
+ *
+ * Mint matters as much as transfer: a Stellar Asset Contract emits `mint` instead
+ * of `transfer` when the issuer is the sender, and `burn` when the issuer is the
+ * recipient. Clawback is the issuer taking funds back.
+ */
+export function balanceEventFilters(account: string, contractIds: string[]): TopicFilter[] {
+  const holder = new Address(account).toScVal().toXdr('base64');
+  const topics = [
+    [symbol('transfer'), '*', holder, '**'],
+    [symbol('mint'), holder, '**'],
+    [symbol('transfer'), holder, '**'],
+    [symbol('burn'), holder, '**'],
+    [symbol('clawback'), holder, '**'],
+  ];
+  // An empty contract list would match *every* contract, the opposite of what a
+  // caller with no assets means.
+  if (contractIds.length === 0) throw new Error('at least one contract ID is required');
+
+  if (contractIds.length > MAX_FILTERS * MAX_CONTRACTS_PER_FILTER) {
+    // Too many to list: match on topics and let the caller drop the rest.
+    return [{ type: 'contract', topics }];
+  }
+  const filters: TopicFilter[] = [];
+  for (let i = 0; i < contractIds.length; i += MAX_CONTRACTS_PER_FILTER) {
+    filters.push({
+      type: 'contract',
+      contractIds: contractIds.slice(i, i + MAX_CONTRACTS_PER_FILTER),
+      topics,
+    });
+  }
+  return filters;
+}
+
+/** Filters for incoming token events from any contract. */
+export function incomingEventFilters(account: string): TopicFilter[] {
+  const holder = new Address(account).toScVal().toXdr('base64');
+  return [
+    {
+      type: 'contract',
+      topics: [
+        [symbol('transfer'), '*', holder, '**'],
+        [symbol('mint'), holder, '**'],
+      ],
+    },
+  ];
+}
+
+export interface RpcEventSourceOptions {
+  rpc: RpcClient;
+  /** Events per page, up to 10000. */
+  limit?: number;
+}
+
+/** Reads events with `getEvents`. */
+export class RpcEventSource implements EventSource {
+  readonly #rpc: RpcClient;
+  readonly #limit: number;
+
+  constructor({ rpc, limit = 1_000 }: RpcEventSourceOptions) {
+    this.#rpc = rpc;
+    this.#limit = limit;
+  }
+
+  async read(cursor: string, filters: TopicFilter[], signal?: AbortSignal): Promise<EventPage> {
+    try {
+      return await this.#fetch({ cursor }, filters, signal);
+    } catch (error) {
+      const explained = explainRangeError(error, parseEventId(cursor).ledger);
+      // A cursor that ends right before the window is refused as too old, although
+      // nothing is missing: the next ledger is the oldest one there is.
+      if (
+        explained instanceof EventWindowExpiredError &&
+        cursorScannedThrough(cursor) + 1 >= explained.oldestLedger
+      ) {
+        return this.#fetch({ startLedger: explained.oldestLedger }, filters, signal);
+      }
+      throw explained;
+    }
+  }
+
+  async #fetch(
+    position: { cursor: string } | { startLedger: number },
+    filters: TopicFilter[],
+    signal?: AbortSignal,
+  ): Promise<EventPage> {
+    const page = await this.#rpc.getEvents(
+      'cursor' in position
+        ? { filters, pagination: { cursor: position.cursor, limit: this.#limit } }
+        : { filters, startLedger: position.startLedger, pagination: { limit: this.#limit } },
+      signal,
+    );
+    return {
+      // `type: contract` excludes diagnostic events, and only events of successful
+      // invocations are contract events. There is deliberately no check of
+      // `inSuccessfulContractCall`: RPC 30 removed the field, so requiring it would
+      // silently ignore every deposit.
+      events: (page.events ?? []).map(parseRawEvent),
+      cursor: page.cursor,
+      scannedThrough: cursorScannedThrough(page.cursor),
+      latestLedger: page.latestLedger,
+    };
+  }
+
+  async authNonces(txHash: string, _ledger: number, account: string, signal?: AbortSignal) {
+    const tx = await this.#rpc.getTransaction(txHash, signal);
+    if (!tx.envelopeXdr) return null;
+    return extractAuthNonces(tx.envelopeXdr, account);
+  }
+}
+
+export function parseRawEvent(raw: RawEvent): ContractEvent {
+  const { op, event, ledger } = parseEventId(raw.id);
+  return {
+    id: raw.id,
+    ledger,
+    txHash: raw.txHash,
+    opIndex: op,
+    eventIndex: event,
+    closedAt: new Date(raw.ledgerClosedAt),
+    contractId: raw.contractId,
+    topics: (raw.topic ?? []).map((t) => xdr.ScVal.fromXdr(t, 'base64')),
+    data: xdr.ScVal.fromXdr(raw.value, 'base64'),
+  };
+}
+
+/**
+ * `getEvents` reports "too old" and "not there yet" with the same error, and the
+ * difference matters: the first needs a backfill, the second just patience.
+ */
+function explainRangeError(error: unknown, requested: number): unknown {
+  if (!(error instanceof RpcError)) return error;
+  const range = /ledger range: (\d+) - (\d+)/.exec(error.message);
+  if (!range) return error;
+  const [oldest, latest] = [Number(range[1]), Number(range[2])];
+  if (requested < oldest) return new EventWindowExpiredError(requested, oldest);
+  if (requested > latest) return new RpcBehindError(requested, latest);
+  return error;
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@muxledger/stellar",
+  "version": "0.1.0",
+  "description": "Muxed contract (W...) addresses, token event decoding, RPC event sources and smart account payouts for Stellar.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "dependencies": {
+    "@stellar/stellar-sdk": "catalog:"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-kms": "^3.1000.0"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-kms": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@aws-sdk/client-kms": "^3.1179.0"
+  }
+}
