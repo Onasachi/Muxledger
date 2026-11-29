@@ -1,8 +1,8 @@
 import { endOfLedgerCursor, parseAddress, type TokenEvent } from '@muxledger/stellar';
 import type { Asset } from './assets.js';
-import { type Customer, findByMuxedId } from './customers.js';
+import { type Customer, findByMuxedIds } from './customers.js';
 import type { Queryable, Tx } from './db.js';
-import { accountId, post } from './ledger.js';
+import { accountId, customerAccounts, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { raiseAlert, type Tenant } from './tenants.js';
 import { settleWithdrawal } from './withdrawals.js';
@@ -37,52 +37,70 @@ export async function bookEvent(
   tenant: Tenant,
   asset: Asset,
   event: PoolEvent,
+  prepared?: Prepared,
 ): Promise<Booking[]> {
+  const all =
+    prepared ?? (await prepareBooking(tx, tenant, new Map([[event.token, asset]]), [event]));
   const bookings: Booking[] = [];
-  if (event.from === tenant.account) bookings.push(await bookOutflow(tx, tenant, asset, event));
-  if (event.to === tenant.account) bookings.push(await bookInflow(tx, tenant, asset, event));
+  if (event.from === tenant.account) {
+    bookings.push(await bookOutflow(tx, tenant, asset, event, all));
+  }
+  if (event.to === tenant.account) bookings.push(await bookInflow(tx, tenant, asset, event, all));
   return bookings;
 }
 
+/** What booking a batch needs to know, looked up at once and locked. */
+export interface Prepared {
+  /** By deposit ID. */
+  customers: ReadonlyMap<string, Customer>;
+  /** By asset and `world`, `suspense`, or the ID of a customer. */
+  accounts: ReadonlyMap<string, string>;
+}
+
+const accountKey = (assetId: string, owner: string) => `${assetId}/${owner}`;
+
 /**
- * Takes the locks that booking these events will need, in the order in which everybody
- * takes them: withdrawals, then ledger accounts, each in order of their IDs. Transfers and
- * payouts touch the same accounts, and whoever took them in the order of events would
- * sooner or later wait for somebody who waits for them.
+ * Looks up what booking these events will need, and takes the locks, in the order in which
+ * everybody takes them: withdrawals, then ledger accounts, each in order of their IDs.
+ * Transfers and payouts touch the same accounts, and whoever took them in the order of
+ * events would sooner or later wait for somebody who waits for them.
  */
-export async function lockForBooking(
+export async function prepareBooking(
   tx: Tx,
   tenant: Tenant,
   assets: ReadonlyMap<string, Asset>,
   events: PoolEvent[],
-): Promise<void> {
+): Promise<Prepared> {
   const nonces = events.flatMap((e) => (e.from === tenant.account ? (e.spentNonces ?? []) : []));
-  const { rows: withdrawals } = await tx.query<{ account_id: string; asset_id: string }>(
-    `SELECT account_id, asset_id FROM withdrawals
+  const { rows: withdrawals } = await tx.query<{ account_id: string }>(
+    `SELECT account_id FROM withdrawals
       WHERE tenant_id = $1 AND nonce = ANY($2::bigint[]) AND status IN ('pending','submitted')
       ORDER BY id FOR NO KEY UPDATE`,
     [tenant.id, nonces.map(String)],
   );
-  const accounts = new Set(withdrawals.map((w) => w.account_id));
-  const scopeOf = (assetId: string) => ({ tenantId: tenant.id, assetId });
+  const inflows = events.filter((e) => e.to === tenant.account && e.toMuxedId !== null);
+  const customers = await findByMuxedIds(
+    tx,
+    tenant.id,
+    inflows.map((e) => e.toMuxedId!),
+  );
+
+  const accounts = new Map<string, string>();
   for (const assetId of new Set(events.map((e) => assets.get(e.token)!.id))) {
-    for (const kind of ['world', 'suspense', 'fees'] as const) {
-      accounts.add(await accountId(tx, { ...scopeOf(assetId), kind }));
+    const scope = { tenantId: tenant.id, assetId };
+    for (const kind of ['world', 'suspense'] as const) {
+      accounts.set(accountKey(assetId, kind), await accountId(tx, { ...scope, kind }));
     }
-  }
-  const owners = new Map<string, Customer | null>();
-  for (const { to, token, toMuxedId } of events) {
-    if (to !== tenant.account || toMuxedId === null) continue;
-    const key = toMuxedId.toString();
-    if (!owners.has(key)) owners.set(key, await findByMuxedId(tx, tenant.id, toMuxedId));
-    const customerId = owners.get(key)?.id;
-    if (!customerId) continue;
-    const scope = scopeOf(assets.get(token)!.id);
-    accounts.add(await accountId(tx, { ...scope, kind: 'customer', customerId }));
+    const owners = inflows
+      .filter((e) => assets.get(e.token)!.id === assetId)
+      .flatMap((e) => customers.get(e.toMuxedId!.toString())?.id ?? []);
+    const found = await customerAccounts(tx, tenant.id, assetId, [...new Set(owners)]);
+    for (const [customer, account] of found) accounts.set(accountKey(assetId, customer), account);
   }
   await tx.query('SELECT 1 FROM ledger_accounts WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE', [
-    [...accounts],
+    [...new Set([...withdrawals.map((w) => w.account_id), ...accounts.values()])],
   ]);
+  return { customers, accounts };
 }
 
 // ---------------------------------------------------------------- in
@@ -91,12 +109,7 @@ type Attribution =
   | { customer: Customer; status: 'credited'; detail: null }
   | { customer: null; status: 'suspense' | 'ignored'; detail: string };
 
-async function attribute(
-  tx: Tx,
-  tenant: Tenant,
-  asset: Asset,
-  event: PoolEvent,
-): Promise<Attribution> {
+function attribute(asset: Asset, event: PoolEvent, prepared: Prepared): Attribution {
   const none = (status: 'suspense' | 'ignored', detail: string): Attribution => ({
     customer: null,
     status,
@@ -108,7 +121,7 @@ async function attribute(
   if (!asset.enabled) return none('suspense', 'asset_disabled');
   if (event.hasUnusableMuxedId) return none('suspense', 'unusable_id');
   if (event.toMuxedId === null) return none('suspense', 'no_id');
-  const customer = await findByMuxedId(tx, tenant.id, event.toMuxedId);
+  const customer = prepared.customers.get(event.toMuxedId.toString());
   if (!customer) return none('suspense', 'unknown_id');
   if (customer.status !== 'active') return none('suspense', 'customer_disabled');
   return { customer, status: 'credited', detail: null };
@@ -119,8 +132,9 @@ async function bookInflow(
   tenant: Tenant,
   asset: Asset,
   event: PoolEvent,
+  prepared: Prepared,
 ): Promise<Booking> {
-  const { customer, status, detail } = await attribute(tx, tenant, asset, event);
+  const { customer, status, detail } = attribute(asset, event, prepared);
   const rowId = await record(tx, tenant, asset, event, 'in', {
     status,
     detail,
@@ -129,7 +143,7 @@ async function bookInflow(
   if (!rowId) return 'duplicate';
   if (status === 'ignored') return 'ignored';
 
-  const scope = { tenantId: tenant.id, assetId: asset.id };
+  const account = (owner: string) => prepared.accounts.get(accountKey(asset.id, owner))!;
   await post(tx, {
     tenantId: tenant.id,
     reason: 'deposit',
@@ -137,16 +151,8 @@ async function bookInflow(
     refId: rowId,
     ledgerSeq: event.ledger,
     legs: [
-      { account: await accountId(tx, { ...scope, kind: 'world' }), amount: -event.amount },
-      {
-        account: await accountId(
-          tx,
-          customer
-            ? { ...scope, kind: 'customer', customerId: customer.id }
-            : { ...scope, kind: 'suspense' },
-        ),
-        amount: event.amount,
-      },
+      { account: account('world'), amount: -event.amount },
+      { account: account(customer?.id ?? 'suspense'), amount: event.amount },
     ],
   });
 
@@ -194,6 +200,7 @@ async function bookOutflow(
   tenant: Tenant,
   asset: Asset,
   event: PoolEvent,
+  prepared: Prepared,
 ): Promise<Booking> {
   if (event.ledger <= asset.openingLedger || event.amount <= 0n) {
     const id = await record(tx, tenant, asset, event, 'out', {
@@ -224,7 +231,7 @@ async function bookOutflow(
   // Money left the pool that MuxLedger did not send: a clawback, a burn, an admin
   // moving funds, or a stolen key. The ledger follows the chain either way; the
   // shortfall sits in suspense until a human decides who bears it.
-  const scope = { tenantId: tenant.id, assetId: asset.id };
+  const account = (owner: string) => prepared.accounts.get(accountKey(asset.id, owner))!;
   await post(tx, {
     tenantId: tenant.id,
     reason: 'outflow',
@@ -233,8 +240,8 @@ async function bookOutflow(
     ledgerSeq: event.ledger,
     note: event.type,
     legs: [
-      { account: await accountId(tx, { ...scope, kind: 'suspense' }), amount: -event.amount },
-      { account: await accountId(tx, { ...scope, kind: 'world' }), amount: event.amount },
+      { account: account('suspense'), amount: -event.amount },
+      { account: account('world'), amount: event.amount },
     ],
   });
   const former = await formerWithdrawal(tx, tenant, event);

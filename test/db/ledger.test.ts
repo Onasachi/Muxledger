@@ -104,6 +104,57 @@ const totals = (b: Books) => assetTotals(db, b.tenant.id, b.asset.id);
 const move = (b: Books, from: string, to: string, amount: bigint) =>
   db.tx((tx) => transfer(tx, b.tenant.id, { from, to, asset: b.asset.id, amount }));
 
+describe('with many customers', () => {
+  it('booking does not read the accounts of all of them', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    // Enough that the planner prefers an index, and that reading all of them shows.
+    await owner.query(
+      `WITH many AS (
+         INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
+         SELECT gen_random_uuid(), $1, 'many_' || g, 10 + g, 'W' || g
+           FROM generate_series(1, 20000) g RETURNING id
+       )
+       INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind, customer_id)
+       SELECT gen_random_uuid(), $1, $2, 'customer', id FROM many`,
+      [b.tenant.id, b.asset.id],
+    );
+    await owner.query('ANALYZE ledger_accounts, customers');
+    const other = await b.customer();
+    const rowsRead = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_100)); // statistics are not immediate
+      const { rows } = await owner.query<{ n: string }>(
+        `SELECT sum(seq_tup_read + idx_tup_fetch + idx_tup_read) AS n FROM pg_stat_user_tables t
+           JOIN LATERAL (SELECT sum(idx_tup_read) AS idx_tup_read FROM pg_stat_user_indexes i
+                          WHERE i.relid = t.relid) x ON true
+          WHERE relname IN ('ledger_accounts', 'customers')`,
+      );
+      return Number(rows[0]!.n);
+    };
+    const before = await rowsRead();
+    for (let i = 0; i < 10; i++) {
+      await b.deposit(c, 1n);
+      await b.deposit(other, 1n);
+      await move(b, c.id, other.id, 1n);
+      const w = await b.withdraw(c, 1n);
+      await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }));
+    }
+    // A handful per operation, and not twenty thousand.
+    expect((await rowsRead()) - before).toBeLessThan(20_000);
+    // Their addresses are made up, so they cannot stay.
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE ledger_accounts DISABLE TRIGGER USER');
+      await tx.query('ALTER TABLE customers DISABLE TRIGGER USER');
+      const many = `SELECT id FROM customers WHERE tenant_id = $1 AND external_ref LIKE 'many_%'`;
+      await tx.query(`DELETE FROM ledger_accounts WHERE customer_id IN (${many})`, [b.tenant.id]);
+      await tx.query(`DELETE FROM customers WHERE id IN (${many})`, [b.tenant.id]);
+      await tx.query('ALTER TABLE ledger_accounts ENABLE TRIGGER USER');
+      await tx.query('ALTER TABLE customers ENABLE TRIGGER USER');
+    });
+  });
+});
+
 describe('migrations', () => {
   it('are idempotent and refuse edited files', async () => {
     expect((await migrate(owner, MIGRATIONS)).applied).toEqual([]);

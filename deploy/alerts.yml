@@ -1,0 +1,66 @@
+# Prometheus alerting rules. What to do about each: docs/operations.md
+groups:
+  - name: muxledger
+    rules:
+      - alert: MuxLedgerBooksWrong
+        expr: muxledger_reconciliation_difference != 0
+        labels: { severity: page }
+        annotations:
+          summary: "Books and chain disagree by {{ $value }} ({{ $labels.asset }})"
+      - alert: MuxLedgerNobodyChecks
+        # Also when the reconciler has never reported anything.
+        expr: time() - muxledger_reconciliation_timestamp_seconds > 900 or absent(muxledger_reconciliation_timestamp_seconds)
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "The books have not been compared with the chain for 15 minutes"
+      - alert: MuxLedgerPaused
+        expr: muxledger_withdrawals_paused == 1
+        labels: { severity: page }
+        annotations:
+          summary: "Payouts are paused ({{ $labels.tenant }})"
+      - alert: MuxLedgerRpcStuck
+        expr: muxledger_chain_tip_age_seconds > 120
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "The RPC says that the chain has not moved for {{ $value }} seconds"
+      - alert: MuxLedgerNobodyReads
+        expr: muxledger_ingest_poll_age_seconds > 120 or absent(muxledger_ingest_poll_age_seconds)
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "The chain is not being read"
+      - alert: MuxLedgerBehind
+        expr: muxledger_ingest_lag_ledgers > 60
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "Ingestion is {{ $value }} ledgers behind"
+      - alert: MuxLedgerPayoutsStuck
+        expr: muxledger_withdrawal_oldest_open_seconds > 1800
+        labels: { severity: page }
+        annotations:
+          summary: "A payout has been under way for {{ $value }} seconds"
+      - alert: MuxLedgerUnexpectedOutflow
+        expr: increase(muxledger_bookings_total{booking="unexpected"}[10m]) > 0
+        labels: { severity: page }
+        annotations:
+          summary: "Money left a pool that MuxLedger did not send ({{ $labels.tenant }})"
+      - alert: MuxLedgerWebhooksGivenUp
+        expr: increase(muxledger_outbox_failed[1h]) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "A business stopped hearing from MuxLedger"
+      - alert: MuxLedgerWebhooksLate
+        expr: muxledger_outbox_pending > 1000
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} webhooks are waiting"
+      - alert: MuxLedgerSuspense
+        expr: muxledger_suspense_open > 0
+        for: 1d
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} deposits have been waiting for somebody to assign them for a day"

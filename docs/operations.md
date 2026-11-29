@@ -2,7 +2,8 @@
 
 ## Watch
 
-Metrics are at `/metrics` on `METRICS_PORT`, prefixed `muxledger_`. Alert on:
+Metrics are at `/metrics` on `METRICS_PORT`, prefixed `muxledger_`. Rules for Prometheus are in
+`deploy/alerts.yml`. They say:
 
 | When                                                         | It means                                                      |
 | ------------------------------------------------------------ | ------------------------------------------------------------- |

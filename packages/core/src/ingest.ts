@@ -4,8 +4,8 @@ import {
   assertPlausible,
   bookEvent,
   getCursor,
-  lockForBooking,
   type PoolEvent,
+  prepareBooking,
   recordIgnored,
 } from './chain.js';
 import type { Database } from './db.js';
@@ -68,9 +68,15 @@ export function ledgerSink(
 
           const tenant = await getTenant(tx, tenantId);
           const events = batch.events.filter((e) => assets.has(e.token));
-          await lockForBooking(tx, tenant, assets, events);
+          const prepared = await prepareBooking(tx, tenant, assets, events);
           for (const event of events) {
-            for (const booking of await bookEvent(tx, tenant, assets.get(event.token)!, event)) {
+            for (const booking of await bookEvent(
+              tx,
+              tenant,
+              assets.get(event.token)!,
+              event,
+              prepared,
+            )) {
               counts[booking] = (counts[booking] ?? 0) + 1;
             }
           }

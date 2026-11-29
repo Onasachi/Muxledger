@@ -24,12 +24,14 @@ export interface AccountRef {
 /** Finds an account, creating it on first use. */
 export async function accountId(tx: Tx, ref: AccountRef): Promise<string> {
   const key = [ref.tenantId, ref.assetId, ref.kind, ref.customerId ?? null];
+  // Not IS NOT DISTINCT FROM, which no index answers: it would read the accounts of all
+  // customers to find one.
+  const owner = ref.customerId ? 'customer_id = $4' : 'customer_id IS NULL AND $4::uuid IS NULL';
   const find = async () =>
     (
       await tx.query<{ id: string }>(
         `SELECT id FROM ledger_accounts
-          WHERE tenant_id = $1 AND asset_id = $2 AND kind = $3
-            AND customer_id IS NOT DISTINCT FROM $4`,
+          WHERE tenant_id = $1 AND asset_id = $2 AND kind = $3 AND ${owner}`,
         key,
       )
     ).rows[0]?.id;
@@ -42,6 +44,36 @@ export async function accountId(tx: Tx, ref: AccountRef): Promise<string> {
     [...key, uuid()],
   );
   return (await find())!;
+}
+
+/** Accounts of several customers at once, creating those that are missing. */
+export async function customerAccounts(
+  tx: Tx,
+  tenantId: string,
+  assetId: string,
+  customerIds: string[],
+): Promise<Map<string, string>> {
+  const read = async () => {
+    const { rows } = await tx.query<{ id: string; customer_id: string }>(
+      `SELECT id, customer_id FROM ledger_accounts
+        WHERE tenant_id = $1 AND asset_id = $2 AND kind = 'customer' AND customer_id = ANY($3)`,
+      [tenantId, assetId, customerIds],
+    );
+    return new Map(rows.map((r) => [r.customer_id, r.id]));
+  };
+  const known = await read();
+  // In order, so that two who create the same ones do not wait for each other.
+  const missing = customerIds.filter((id) => !known.has(id)).sort();
+  if (missing.length === 0) return known;
+  await tx.query(
+    `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind, customer_id)
+     SELECT a.id, $1, $2, 'customer', a.customer
+       FROM unnest($3::uuid[], $4::uuid[]) WITH ORDINALITY AS a (id, customer, place)
+      ORDER BY a.place
+     ON CONFLICT DO NOTHING`,
+    [tenantId, assetId, missing.map(() => uuid()), missing],
+  );
+  return read();
 }
 
 export interface Leg {
@@ -74,25 +106,25 @@ export async function post(tx: Tx, posting: Posting): Promise<string> {
   // Inserting in account order means concurrent postings lock accounts in the same
   // order, which is what keeps them from deadlocking.
   const legs = [...posting.legs].sort((a, b) => (a.account < b.account ? -1 : 1));
-  for (const leg of legs) {
-    await tx.query(
-      `INSERT INTO ledger_entries
-         (tenant_id, txn_id, account_id, amount, balance_after, reason, ref_type, ref_id,
-          ledger_seq, note)
-       VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9)`,
-      [
-        posting.tenantId,
-        txnId,
-        leg.account,
-        leg.amount.toString(),
-        posting.reason,
-        posting.refType ?? null,
-        posting.refId ?? null,
-        posting.ledgerSeq ?? null,
-        posting.note ?? null,
-      ],
-    );
-  }
+  await tx.query(
+    `INSERT INTO ledger_entries
+       (tenant_id, txn_id, account_id, amount, balance_after, reason, ref_type, ref_id,
+        ledger_seq, note)
+     SELECT $1, $2, leg.account, leg.amount, 0, $5, $6, $7, $8, $9
+       FROM unnest($3::uuid[], $4::numeric[]) WITH ORDINALITY AS leg (account, amount, place)
+      ORDER BY leg.place`,
+    [
+      posting.tenantId,
+      txnId,
+      legs.map((leg) => leg.account),
+      legs.map((leg) => leg.amount.toString()),
+      posting.reason,
+      posting.refType ?? null,
+      posting.refId ?? null,
+      posting.ledgerSeq ?? null,
+      posting.note ?? null,
+    ],
+  );
   return txnId;
 }
 

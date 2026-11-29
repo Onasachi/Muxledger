@@ -95,11 +95,12 @@ export async function checkInvariants(
     `SELECT c.tenant_id, c.id AS subject,
             c.direction || ' ' || c.amount || ', booked ' || COALESCE(b.amount, 0) AS detail
        FROM chain_events c
-       LEFT JOIN LATERAL (
-         SELECT sum(-e.amount) AS amount
+       LEFT JOIN (
+         SELECT e.ref_id, sum(-e.amount) AS amount
            FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
-          WHERE a.kind = 'world' AND e.ref_type = 'chain_event' AND e.ref_id = c.id::text
-       ) b ON true
+          WHERE a.kind = 'world' AND e.ref_type = 'chain_event'
+          GROUP BY e.ref_id
+       ) b ON b.ref_id = c.id::text
       WHERE (c.status IN ('credited','suspense') AND COALESCE(b.amount, 0) <> c.amount)
          OR (c.status = 'unexpected' AND COALESCE(b.amount, 0) <> -c.amount)
          OR (c.status IN ('ignored','settled') AND b.amount IS NOT NULL)
@@ -136,13 +137,13 @@ export async function checkInvariants(
             c.amount || ' to ' || c.customer_id || ', credited ' || COALESCE(b.amount, 0) AS detail
        FROM chain_events c
        JOIN customers u ON u.id = c.customer_id
-       LEFT JOIN LATERAL (
-         SELECT sum(e.amount) AS amount
+       LEFT JOIN (
+         SELECT e.ref_id, a.customer_id, a.asset_id, sum(e.amount) AS amount
            FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id
-          WHERE e.ref_type = 'chain_event' AND e.ref_id = c.id::text
-            AND e.reason IN ('deposit','assignment')
-            AND a.customer_id = c.customer_id AND a.asset_id = c.asset_id
-       ) b ON true
+          WHERE e.ref_type = 'chain_event' AND e.reason IN ('deposit','assignment')
+            AND a.kind = 'customer'
+          GROUP BY e.ref_id, a.customer_id, a.asset_id
+       ) b ON b.ref_id = c.id::text AND b.customer_id = c.customer_id AND b.asset_id = c.asset_id
       WHERE c.direction = 'in' AND c.status = 'credited'
         AND (COALESCE(b.amount, 0) <> c.amount
              OR (c.resolved_at IS NULL AND u.muxed_id IS DISTINCT FROM c.to_muxed_id))`,

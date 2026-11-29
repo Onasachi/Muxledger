@@ -32,11 +32,13 @@ export async function enqueue(
 ): Promise<string> {
   const id = subject === undefined ? eventId() : derivedEventId(tenantId, type, subject);
   await tx.query(
-    `INSERT INTO outbox (event_id, tenant_id, event_type, payload) VALUES ($1, $2, $3, $4)
-     ON CONFLICT (event_id) DO NOTHING`,
+    `WITH queued AS (
+       INSERT INTO outbox (event_id, tenant_id, event_type, payload) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (event_id) DO NOTHING RETURNING 1
+     )
+     SELECT pg_notify('muxledger_outbox', '') FROM queued`,
     [id, tenantId, type, JSON.stringify(data)],
   );
-  await tx.query(`SELECT pg_notify('muxledger_outbox', '')`);
   return id;
 }
 

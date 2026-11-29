@@ -191,6 +191,19 @@ export async function findByMuxedId(
   return rows[0] ? fromRow(rows[0]) : null;
 }
 
+/** The customers that deposit IDs belong to, by ID. */
+export async function findByMuxedIds(
+  db: Queryable,
+  tenantId: string,
+  muxedIds: bigint[],
+): Promise<Map<string, Customer>> {
+  const { rows } = await db.query<CustomerRow>(
+    `SELECT ${COLUMNS} FROM customers WHERE tenant_id = $1 AND muxed_id = ANY($2::numeric[])`,
+    [tenantId, muxedIds.map(String)],
+  );
+  return new Map(rows.map((r) => [r.muxed_id, fromRow(r)]));
+}
+
 export async function listCustomers(
   db: Queryable,
   tenantId: string,
