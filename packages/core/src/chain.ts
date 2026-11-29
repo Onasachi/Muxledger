@@ -170,7 +170,6 @@ async function bookOutflow(
   if (match) {
     await settleWithdrawal(tx, {
       id: match.id,
-      attemptId: match.attempt_id,
       txHash: event.txHash,
       ledgerSeq: event.ledger,
     });
@@ -193,10 +192,12 @@ async function bookOutflow(
       { account: await accountId(tx, { ...scope, kind: 'world' }), amount: event.amount },
     ],
   });
+  const former = await formerWithdrawal(tx, tenant, event);
   await raiseAlert(tx, tenant.id, {
     type: 'outflow.unexpected',
     reason: `unexpected ${event.type} of ${event.amount} ${asset.code} in ${event.txHash}`,
     data: {
+      withdrawal_id: former?.id ?? null,
       kind: event.type,
       asset: asset.code,
       asset_contract: asset.contract,
@@ -227,19 +228,25 @@ async function matchWithdrawal(tx: Tx, tenant: Tenant, asset: Asset, event: Pool
   const { rows } = await tx.query<{
     id: string;
     customer_id: string;
-    attempt_id: string;
     destination: string;
   }>(
-    `SELECT w.id, w.customer_id, w.destination, a.id AS attempt_id
-       FROM withdrawal_attempts a JOIN withdrawals w ON w.id = a.withdrawal_id
-      WHERE a.tenant_id = $1 AND a.nonce = ANY($2::bigint[]) AND a.state = 'live'
-        AND w.asset_id = $3 AND w.amount = $4 AND w.destination_base = $5
-        AND w.status = 'submitted'
-      ORDER BY a.id
-      FOR UPDATE OF w, a`,
+    `SELECT id, customer_id, destination FROM withdrawals
+      WHERE tenant_id = $1 AND nonce = ANY($2::bigint[])
+        AND asset_id = $3 AND amount = $4 AND destination_base = $5
+        AND status IN ('pending','submitted')
+      ORDER BY id FOR UPDATE`,
     [tenant.id, event.spentNonces.map(String), asset.id, event.amount.toString(), base],
   );
   return rows.find((w) => pays(event, w.destination)) ?? null;
+}
+
+/** A withdrawal that is over, but whose nonce this transaction spent. Worth telling a human. */
+async function formerWithdrawal(tx: Tx, tenant: Tenant, event: PoolEvent) {
+  const { rows } = await tx.query<{ id: string; status: string }>(
+    'SELECT id, status FROM withdrawals WHERE tenant_id = $1 AND nonce = ANY($2::bigint[]) LIMIT 1',
+    [tenant.id, (event.spentNonces ?? []).map(String)],
+  );
+  return rows[0];
 }
 
 /** Whether the event's ID is the one in the address that was to be paid. */
@@ -270,8 +277,8 @@ async function record(
     `INSERT INTO chain_events
        (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
         token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail,
-        customer_id, withdrawal_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        customer_id, withdrawal_id, spent_nonces)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
      ON CONFLICT (tenant_id, tx_hash, op_index, event_index, direction) DO NOTHING
      RETURNING id`,
     [
@@ -294,6 +301,7 @@ async function record(
       result.detail,
       result.customerId ?? null,
       result.withdrawalId ?? null,
+      direction === 'out' ? (event.spentNonces ?? []).map(String) : null,
     ],
   );
   return rows[0]?.id ?? null;

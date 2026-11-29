@@ -175,6 +175,7 @@ const withdrawals: Service = async (ctx, signal) => {
   await new WithdrawalWorker({
     db,
     rpc: rpcFor(config),
+    proofRpc: rpcFor(config, 'reconcile'),
     networkPassphrase: config.networkPassphrase,
     submitter: buildSubmitter(ctx),
     signerFor: ctx.signerFor,

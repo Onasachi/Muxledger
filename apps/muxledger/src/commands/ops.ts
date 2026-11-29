@@ -2,6 +2,7 @@ import {
   adjust,
   audit,
   checkInvariants,
+  declareUnpaid,
   failWithdrawal,
   getCursor,
   getWithdrawal,
@@ -146,6 +147,43 @@ export const withdrawalFail: Command = async (argv) => {
       );
     }
     print('cancelled');
+  });
+};
+
+/**
+ * A human's word that a payout whose signature expired was never made. For when the chain
+ * cannot be asked any more, because MuxLedger was down for longer than it remembers.
+ */
+export const withdrawalUnpaid: Command = async (argv) => {
+  const { options, args } = parse(argv, { reason: {}, despite: { multiple: true } }, [
+    'tenant',
+    'withdrawal-id',
+  ]);
+  const { reason, despite } = options;
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
+    const result = await db.tx((tx) =>
+      declareUnpaid(tx, withdrawal, { actor: operator(), reason, despite }),
+    );
+    if (result === 'done') {
+      return print(
+        'its signature is written off; it will be paid, or cancel it with withdrawal fail',
+      );
+    }
+    if (typeof result === 'object') {
+      throw new UsageError(
+        `event ${result.fits} took the same amount to the same place and is not explained; ` +
+          `find out what it was, then add --despite ${result.fits}`,
+      );
+    }
+    throw new UsageError(
+      {
+        no_attempt: `this payout is ${withdrawal.status} and has no signature out`,
+        open: 'its signature has not expired, or ingestion has not got there yet',
+        unproven: 'the books have not been found to match the chain since its signature expired',
+      }[result],
+    );
   });
 };
 

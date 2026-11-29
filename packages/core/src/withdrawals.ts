@@ -1,12 +1,13 @@
-import { InvalidAddressError, parseAddress } from '@muxledger/stellar';
+import { InvalidAddressError, parseAddress, payoutNonce } from '@muxledger/stellar';
 import { resolveAsset } from './assets.js';
+import { type Actor, audit } from './audit.js';
 import { getCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
 import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
-import { getTenant } from './tenants.js';
+import { getTenant, type Tenant } from './tenants.js';
 import { insufficient } from './transfers.js';
 
 export type WithdrawalStatus = 'pending' | 'submitted' | 'confirmed' | 'failed';
@@ -30,6 +31,8 @@ export interface Withdrawal {
   settledLedger: number | null;
   /** Where ingestion was when the payout was requested. */
   requestedLedger: number;
+  /** Of every signature that is ever made for this payout. */
+  nonce: bigint;
   errorCode: string | null;
   error: string | null;
   createdAt: Date;
@@ -54,6 +57,7 @@ interface WithdrawalRow {
   tx_hash: string | null;
   settled_ledger: string | null;
   requested_ledger: string;
+  nonce: string;
   error_code: string | null;
   error: string | null;
   created_at: Date;
@@ -66,7 +70,7 @@ const SELECT = `
          -- Until it is settled: of the transaction that was sent, if known.
          COALESCE(w.tx_hash, (SELECT a.tx_hash FROM withdrawal_attempts a
                                WHERE a.withdrawal_id = w.id AND a.state = 'live')) AS tx_hash,
-         w.settled_ledger, w.requested_ledger, w.error_code, w.error, w.created_at, w.updated_at
+         w.settled_ledger, w.requested_ledger, w.nonce, w.error_code, w.error, w.created_at, w.updated_at
     FROM withdrawals w
     JOIN customers c ON c.id = w.customer_id
     JOIN assets s ON s.id = w.asset_id`;
@@ -89,6 +93,7 @@ const fromRow = (r: WithdrawalRow): Withdrawal => ({
   txHash: r.tx_hash,
   settledLedger: r.settled_ledger === null ? null : Number(r.settled_ledger),
   requestedLedger: Number(r.requested_ledger),
+  nonce: BigInt(r.nonce),
   errorCode: r.error_code,
   error: r.error,
   createdAt: r.created_at,
@@ -134,12 +139,19 @@ export async function requestWithdrawal(
   const available = await lockAvailable(tx, account);
   if (available < params.amount + fee) throw insufficient(available);
 
+  const nonce = await freeNonce(tx, tenant, params.idempotencyKey);
+  const paid = await spentBy(tx, tenantId, nonce);
+  if (paid) {
+    // Only possible when this database has lost a payout: after a restore or a failover.
+    throw new LedgerError('already_paid', 'a payout with this key has already been made', paid);
+  }
+
   const id = uuid();
   await tx.query(
     // The trigger on this table places the hold.
     `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
-                              destination_base, amount, fee, idem_key, status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')`,
+                              destination_base, amount, fee, idem_key, nonce, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')`,
     [
       id,
       tenantId,
@@ -151,10 +163,50 @@ export async function requestWithdrawal(
       params.amount.toString(),
       fee.toString(),
       params.idempotencyKey,
+      nonce.toString(),
     ],
   );
   await tx.query(`SELECT pg_notify('muxledger_withdrawals', '')`);
   return getWithdrawal(tx, tenantId, id);
+}
+
+/**
+ * The nonce for a payout. It depends on the account and the idempotency key only, so that a
+ * payout which is requested again after a database lost it gets the one it had. (Two keys
+ * of one tenant share their first choice about once in the lifetime of the universe.)
+ */
+async function freeNonce(tx: Tx, tenant: Tenant, idempotencyKey: string): Promise<bigint> {
+  const { rows } = await tx.query<{ nonce_key: Buffer }>(
+    'SELECT nonce_key FROM tenants WHERE id = $1',
+    [tenant.id],
+  );
+  for (let salt = 0; ; salt++) {
+    const nonce = payoutNonce(rows[0]!.nonce_key, tenant.account, idempotencyKey, salt);
+    const { rowCount } = await tx.query(
+      'SELECT 1 FROM withdrawals WHERE tenant_id = $1 AND nonce = $2',
+      [tenant.id, nonce.toString()],
+    );
+    if (!rowCount) return nonce;
+  }
+}
+
+/**
+ * The outflow that spent a nonce without being booked as the payout it belongs to. Either
+ * this database does not know that payout (any more), or knows it under other terms.
+ */
+export async function spentBy(
+  db: Queryable,
+  tenantId: string,
+  nonce: bigint,
+): Promise<{ tx_hash: string; ledger: number; event_id: string } | null> {
+  const { rows } = await db.query<{ tx_hash: string; ledger_seq: string; event_id: string }>(
+    `SELECT tx_hash, ledger_seq, event_id FROM chain_events
+      WHERE tenant_id = $1 AND status = 'unexpected' AND $2::bigint = ANY(spent_nonces)
+      ORDER BY id LIMIT 1`,
+    [tenantId, nonce.toString()],
+  );
+  const r = rows[0];
+  return r ? { tx_hash: r.tx_hash, ledger: Number(r.ledger_seq), event_id: r.event_id } : null;
 }
 
 function checkDestination(destination: string, pool: string, token: string): string {
@@ -290,6 +342,8 @@ export interface Attempt {
   id: string;
   withdrawalId: string;
   nonce: bigint;
+  /** It cannot have landed before. */
+  signedLedger: number;
   expirationLedger: number;
   func: string;
   auth: string;
@@ -305,6 +359,7 @@ interface AttemptRow {
   id: string;
   withdrawal_id: string;
   nonce: string;
+  signed_ledger: string;
   expiration_ledger: string;
   func_xdr: string;
   auth_xdr: string;
@@ -320,6 +375,7 @@ const attemptFromRow = (r: AttemptRow): Attempt => ({
   id: r.id,
   withdrawalId: r.withdrawal_id,
   nonce: BigInt(r.nonce),
+  signedLedger: Number(r.signed_ledger),
   expirationLedger: Number(r.expiration_ledger),
   func: r.func_xdr,
   auth: r.auth_xdr,
@@ -343,7 +399,7 @@ export async function beginAttempt(
   tx: Tx,
   params: {
     withdrawal: Withdrawal;
-    nonce: bigint;
+    signedLedger: number;
     expirationLedger: number;
     func: string;
     auth: string;
@@ -358,16 +414,19 @@ export async function beginAttempt(
   // The breaker may have tripped since the withdrawal was leased.
   if (current[0]?.status !== 'pending' || current[0].paused) return null;
   if (!(await isBacked(tx, params.withdrawal))) return null;
+  if (await spentBy(tx, params.withdrawal.tenantId, params.withdrawal.nonce)) return null;
 
   const { rows } = await tx.query<AttemptRow>(
     `INSERT INTO withdrawal_attempts
-       (id, tenant_id, withdrawal_id, nonce, expiration_ledger, func_xdr, auth_xdr, state)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'live') RETURNING *`,
+       (id, tenant_id, withdrawal_id, nonce, signed_ledger, expiration_ledger, func_xdr, auth_xdr,
+        state)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'live') RETURNING *`,
     [
       uuid(),
       params.withdrawal.tenantId,
       params.withdrawal.id,
-      params.nonce.toString(),
+      params.withdrawal.nonce.toString(),
+      params.signedLedger,
       params.expirationLedger,
       params.func,
       params.auth,
@@ -478,6 +537,13 @@ export async function attemptFate(
   return rows[0].proven ? 'dead' : 'unproven';
 }
 
+/** How it is known that the nonce of an expired signature was not spent. */
+export type Unspent =
+  /** The chain was asked, at a ledger at which it would still have known. */
+  | { ledger: number }
+  /** A human says so, having looked into the events that might be the payout. */
+  | { declaredBy: Actor; despite: string[] };
+
 /**
  * Closes a dead attempt and re-queues its withdrawal.
  *
@@ -488,17 +554,21 @@ export async function closeDeadAttempt(
   tx: Tx,
   withdrawal: Withdrawal,
   attempt: Attempt,
+  unspent: Unspent,
 ): Promise<boolean> {
   if ((await attemptFate(tx, withdrawal, attempt)) !== 'dead') return false;
+  const human = 'declaredBy' in unspent ? unspent : null;
+  if (await fittingOutflow(tx, withdrawal, attempt, human?.despite)) return false;
   const { rows } = await tx.query<{ status: WithdrawalStatus }>(
     'SELECT status FROM withdrawals WHERE id = $1 FOR UPDATE',
     [withdrawal.id],
   );
   if (rows[0]?.status !== 'submitted') return false;
   const { rowCount } = await tx.query(
-    `UPDATE withdrawal_attempts SET state = 'dead', closed_at = now()
+    `UPDATE withdrawal_attempts
+        SET state = 'dead', closed_at = now(), unspent_ledger = $2, declared_by = $3
       WHERE id = $1 AND state = 'live'`,
-    [attempt.id],
+    [attempt.id, 'ledger' in unspent ? unspent.ledger : null, human?.declaredBy ?? null],
   );
   if (!rowCount) return false;
   await tx.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [withdrawal.id]);
@@ -535,10 +605,73 @@ export async function failWithdrawal(
   return true;
 }
 
-/** Books a payout that was seen on-chain: releases the hold and debits the customer. */
+/**
+ * A human's word that an expired signature was never used, for when the chain cannot be
+ * asked any more. Everything that can still be checked is.
+ */
+export async function declareUnpaid(
+  tx: Tx,
+  withdrawal: Withdrawal,
+  params: { actor: Actor; reason: string; despite?: string[] },
+): Promise<'done' | 'no_attempt' | 'open' | 'unproven' | { fits: string }> {
+  const { actor, reason, despite = [] } = params;
+  const attempt = await liveAttempt(tx, withdrawal.id);
+  if (!attempt) return 'no_attempt';
+  const fate = await attemptFate(tx, withdrawal, attempt);
+  if (fate !== 'dead') return fate;
+  const fits = await fittingOutflow(tx, withdrawal, attempt, despite);
+  if (fits) return { fits };
+  const closed = await closeDeadAttempt(tx, withdrawal, attempt, { declaredBy: actor, despite });
+  if (!closed) return 'no_attempt';
+  await audit(tx, withdrawal.tenantId, {
+    actor,
+    action: 'withdrawal.declared_unpaid',
+    target: withdrawal.id,
+    detail: { attempt: attempt.id, nonce: attempt.nonce.toString(), reason, despite },
+  });
+  return 'done';
+}
+
+/**
+ * An unexplained outflow on the terms of a payout whose signature was out: for all that is
+ * known, it was the payout. The money is not promised again before a human has looked.
+ *
+ * @param despite event IDs that a human has looked into
+ * @returns its event ID
+ */
+export async function fittingOutflow(
+  db: Queryable,
+  withdrawal: Withdrawal,
+  attempt: Attempt,
+  despite: string[] = [],
+): Promise<string | null> {
+  const { rows } = await db.query<{ event_id: string }>(
+    `SELECT event_id FROM chain_events
+      WHERE tenant_id = $1 AND asset_id = $2 AND direction = 'out' AND status = 'unexpected'
+        AND amount = $3 AND ledger_seq >= $4 AND event_type <> 'clawback'
+        AND (to_addr = $5 OR event_type = 'burn') AND event_id <> ALL($6)
+      ORDER BY id LIMIT 1`,
+    [
+      withdrawal.tenantId,
+      withdrawal.assetId,
+      withdrawal.amount.toString(),
+      attempt.signedLedger,
+      withdrawal.destinationBase,
+      despite,
+    ],
+  );
+  return rows[0]?.event_id ?? null;
+}
+
+/**
+ * Books a payout that was seen on-chain: releases the hold and debits the customer.
+ *
+ * Usually one of its attempts is live. After a restore there may be none: the nonce says
+ * that this payout was made, whatever this database remembers.
+ */
 export async function settleWithdrawal(
   tx: Tx,
-  params: { id: string; attemptId: string; txHash: string; ledgerSeq: number },
+  params: { id: string; txHash: string; ledgerSeq: number },
 ): Promise<void> {
   // Releases the hold first (trigger): the available balance must never dip below zero.
   const { rows } = await tx.query<{ tenant_id: string }>(
@@ -547,11 +680,21 @@ export async function settleWithdrawal(
       WHERE id = $1 RETURNING tenant_id`,
     [params.id, params.txHash, params.ledgerSeq],
   );
-  await tx.query(
-    `UPDATE withdrawal_attempts SET state = 'landed', tx_hash = $2, closed_at = now() WHERE id = $1`,
-    [params.attemptId, params.txHash],
-  );
   const w = await getWithdrawal(tx, rows[0]!.tenant_id, params.id);
+  const { rowCount: signedHere } = await tx.query(
+    `UPDATE withdrawal_attempts SET state = 'landed', tx_hash = $2, closed_at = now()
+      WHERE withdrawal_id = $1 AND state = 'live'`,
+    [w.id, params.txHash],
+  );
+  if (!signedHere) {
+    await tx.query(
+      `INSERT INTO withdrawal_attempts
+         (id, tenant_id, withdrawal_id, nonce, signed_ledger, expiration_ledger, func_xdr,
+          auth_xdr, state, outcome, tx_hash, closed_at)
+       VALUES ($1, $2, $3, $4, $5, $5, '', '', 'landed', 'found', $6, now())`,
+      [uuid(), w.tenantId, w.id, w.nonce.toString(), params.ledgerSeq, params.txHash],
+    );
+  }
   const scope = { tenantId: w.tenantId, assetId: w.assetId };
 
   await post(tx, {

@@ -1,4 +1,4 @@
-import { adjust, checkInvariants, Database, failWithdrawal } from '@muxledger/core';
+import { checkInvariants, Database } from '@muxledger/core';
 import { simulateRead, sleep } from '@muxledger/stellar';
 import { Address, scValToNative } from '@stellar/stellar-sdk';
 import pg from 'pg';
@@ -82,6 +82,19 @@ it('a database restored from an old backup does not pay again', async () => {
   original.start();
   expect((await acme.mux.withdrawals.waitFor(id, { pollMs: 200 })).status).toBe('confirmed');
   expect(await received()).toBe(60n);
+  // And another one, of which the backup knows nothing.
+  const lost = {
+    customer_id: c.customer_id,
+    asset: 'USDX',
+    amount: 15n,
+    destination: recipient.publicKey(),
+  };
+  const { withdrawal_id: lostId } = await acme.mux.withdrawals.create(lost, {
+    idempotencyKey: 'lost-1',
+  });
+  const { status, tx_hash: lostHash } = await acme.mux.withdrawals.waitFor(lostId, { pollMs: 200 });
+  expect(status).toBe('confirmed');
+  expect(await received()).toBe(75n);
   await original.destroy();
   const paidBefore = await chain.rpc.getLatestLedger();
   await eventually(
@@ -91,7 +104,7 @@ it('a database restored from an old backup does not pay again', async () => {
 
   // The backup is restored. The payout is pending again, and the worker is up first.
   const restored = await on(first, copy.href);
-  restored.start(['api', 'withdrawals']);
+  restored.start(['api', 'withdrawals', 'reconciler']);
   expect((await acme.mux.withdrawals.get(id)).status).toBe('pending');
   for (let i = 0; i < 10; i++) {
     await restored.db.query('UPDATE withdrawals SET next_attempt_at = now()');
@@ -100,40 +113,25 @@ it('a database restored from an old backup does not pay again', async () => {
   expect((await acme.mux.withdrawals.get(id)).status).toBe('pending');
   await restored.stop();
 
-  // Ingestion finds an outflow that this database knows nothing about.
+  // Ingestion finds the payout that was made since, and knows it by its nonce.
   restored.start();
-  await eventually(async () => (await acme.mux.status()).withdrawals.paused, 'the breaker');
-  for (let i = 0; i < 6; i++) {
-    await restored.db.query('UPDATE withdrawals SET next_attempt_at = now()');
-    await sleep(500);
-  }
-  expect(await received()).toBe(60n);
-  expect((await acme.mux.withdrawals.get(id)).status).toBe('pending');
-  expect((await acme.mux.customers.balances(c.customer_id))[0]).toMatchObject({
-    balance: '100',
-    held: '60',
-  });
+  expect((await acme.mux.withdrawals.waitFor(id, { pollMs: 200 })).status).toBe('confirmed');
+  expect(await received()).toBe(75n);
 
-  // As in the runbook: cancel what was paid already, and charge the customer for it.
-  await restored.db.tx((tx) => failWithdrawal(tx, id, { code: 'cancelled', message: 'paid' }));
-  await restored.db.tx((tx) =>
-    adjust(tx, acme.tenant.id, {
-      asset: 'USDX',
-      from: c.customer_id,
-      to: 'suspense',
-      amount: 60n,
-      reason: 'paid before the restore',
-      actor: 'test',
-    }),
-  );
-  await acme.mux.withdrawals.resume();
+  // The other one it cannot know. The breaker trips, and somebody looks.
+  await eventually(async () => (await acme.mux.status()).withdrawals.paused, 'the breaker');
   expect((await acme.mux.customers.balances(c.customer_id))[0]).toMatchObject({
     balance: '40',
     held: '0',
   });
-  const [asset] = await acme.mux.assets.list();
-  expect(asset!.totals).toMatchObject({ customers: '540', suspense: '0', pool: '540' });
-  expect(await first.onChain(acme, usd)).toBe(540n);
+  await acme.mux.withdrawals.resume();
+
+  // The business asks again, with the key it used. The database has never heard of it, but
+  // the chain has.
+  await expect(
+    acme.mux.withdrawals.create(lost, { idempotencyKey: 'lost-1' }),
+  ).rejects.toMatchObject({ code: 'already_paid', details: { tx_hash: lostHash } });
+  expect(await received()).toBe(75n);
   expect(await checkInvariants(restored.db)).toEqual([]);
 
   await restored.destroy();

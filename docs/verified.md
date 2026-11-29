@@ -117,15 +117,27 @@ way that the database does not know about. The signed authorization is committed
 anyone sees it, and at most one can be live per withdrawal (a unique index).
 
 **"Look up the hash first" before a retry (6.4, step 6; section 8).** Not enough, for the
-reason above. A second signature needs all three of: the first has expired; every ledger in
-which it was valid has been ingested; and the books equalled the on-chain balance at or
-after that ledger. The last condition means that an RPC that silently drops an event cannot
-cause a double payment. It freezes the payout instead, and raises a mismatch.
+reason above. A second signature needs all of: the first has expired; every ledger in
+which it was valid has been ingested; the books equalled the on-chain balance at or
+after that ledger; no unexplained outflow fits; and its nonce has not been spent. The chain can be
+asked that: the host keeps a ledger entry per spent nonce, until the signature has expired and for at
+least `minTemporaryTTL` ledgers, about a day (Run, and read in `soroban-env-host` 30). So an RPC that
+silently drops an event cannot cause a double payment. It freezes the payout instead.
+
+**One nonce per payout, not per signature.** Not in the plan. A second signature that should not
+exist is refused by the chain (Run). Two databases that do not know of each other, such as a failed
+primary and a replica that missed its last seconds, derive the same nonce from the same request.
 
 **Restoring a backup.** Not in the plan. A backup lists payouts as pending that were paid after it
-was taken, and a worker that starts with it would pay them again. Nothing is signed while
-ingestion is behind; by the time it has caught up, the outflow that the backup knows nothing
-about has tripped the breaker (`test/integration/restore.test.ts`).
+was taken. Nothing is signed while ingestion is behind, and when it catches up, those payouts are
+recognised by their nonces and settle. Payouts that the backup has never heard of trip the breaker,
+and when the business repeats them with their keys it is told that they were made, and where
+(`test/integration/restore.test.ts`).
+
+**Sequential deposit IDs (6.1).** Kept, with a random tail: customer 1482 gets 1482 followed by nine
+random digits. A plain sequence in a database that was restored, or on a replica that took over,
+issues the numbers it has forgotten a second time, and then the money of one customer is credited to
+another, correctly signed, reconciled, and unnoticed.
 
 **Ingest only transfers _to_ the pool (6.2).** All outflows are ingested too. One that
 MuxLedger did not send debits suspense, trips the breaker and sends `outflow.unexpected`.

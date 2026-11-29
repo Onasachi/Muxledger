@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   balanceEventFilters,
   checkDestination,
@@ -10,11 +11,13 @@ import {
   hostFunction,
   LedgerMetaSource,
   LocalSigner,
+  payoutNonce,
   preparePayment,
   RpcEventSource,
   randomNonce,
   readContextRules,
   readContractInstance,
+  readNonce,
   readPayment,
   readPayoutStatus,
   readTokenBalance,
@@ -70,9 +73,8 @@ const rpcSource = (limit?: number) =>
   new RpcEventSource({ rpc: chain.rpc, ...(limit && { limit }) });
 const metaSource = () => new LedgerMetaSource({ rpc: chain.rpc });
 
-async function authorize(to: string, amount: bigint) {
+async function authorize(to: string, amount: bigint, nonce = randomNonce()) {
   const call = transferCall({ token: usd.contract, from: pool.address, to, amount });
-  const nonce = randomNonce();
   const entry = await signAuthEntry({
     entry: unsignedAuthEntry({
       account: pool.address,
@@ -226,6 +228,37 @@ describe('payouts', () => {
     }
     const tx = await chain.rpc.getTransaction(event!.txHash);
     expect(spentNonces(tx.resultMetaXdr!, usd.contract)).toEqual([]);
+  });
+
+  it('spend a nonce that the chain can be asked about', async () => {
+    const recipient = await chain.holder(usd, 0n);
+    const fresh = randomNonce();
+    const before = await readNonce(chain.rpc, pool.address, fresh);
+    expect(before.spent).toBe(false);
+    expect(before.rememberedFor).toBeGreaterThan(60);
+    const { nonce } = await pay(recipient.publicKey(), 1n);
+    const after = await readNonce(chain.rpc, pool.address, nonce);
+    expect(after).toMatchObject({ spent: true });
+    expect(after.ledger).toBeGreaterThanOrEqual(before.ledger);
+    // Nobody else's.
+    expect((await readNonce(chain.rpc, usd.contract, nonce)).spent).toBe(false);
+  });
+
+  it('are refused by the chain when their nonce was spent, however fresh the signature', async () => {
+    const recipient = await chain.holder(usd, 0n);
+    const nonce = payoutNonce(randomBytes(32), pool.address, 'order-77');
+    const first = await authorize(recipient.publicKey(), 2n, nonce);
+    const stranger = await chain.fundedAccount();
+    const sent = await chain.sendRaw(stranger, hostFunction(first.call), [first.entry]);
+    expect(sent.status).toBe('SUCCESS');
+    // What a replica that lost the first one would do: sign for the same payout again.
+    const second = await authorize(recipient.publicKey(), 2n, nonce);
+    expect(second.entry.toXdr('base64')).not.toBe(first.entry.toXdr('base64'));
+    await expect(
+      chain.sendRaw(stranger, hostFunction(second.call), [second.entry]),
+    ).rejects.toThrow(/nonce|Auth/i);
+    const { amount } = await readTokenBalanceOfAccount(recipient.publicKey());
+    expect(amount).toBe(2n);
   });
 
   it('are not identified by authorizations that merely ride along', async () => {

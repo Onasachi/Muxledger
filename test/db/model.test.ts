@@ -22,7 +22,8 @@ import {
   transfer,
   type Withdrawal,
 } from '@muxledger/core';
-import { encodeMuxedContract, parseAddress, randomNonce } from '@muxledger/stellar';
+import { encodeMuxedContract, parseAddress } from '@muxledger/stellar';
+import { rememberedUntil } from '@muxledger/withdrawals';
 import fc from 'fast-check';
 import { afterAll, beforeAll, expect, inject, it } from 'vitest';
 import { createDatabase } from '../helpers/db.js';
@@ -57,7 +58,8 @@ type Step =
       kind: 'ingest';
       upTo: number;
       crashAfter: number | null;
-      lose: number | null;
+      /** Leave out a payout, and perhaps a deposit that hides its absence. */
+      lose: { which: number; compensate: boolean } | null;
       invent: { who: number; amount: bigint } | null;
     }
   | { kind: 'redeliver'; count: number }
@@ -70,6 +72,8 @@ type Step =
 
 /** Ledgers that a signature in these histories is valid for, at most. */
 const MAX_TTL = 14;
+/** Ledgers for which the chain remembers a nonce. Longer than a signature is valid. */
+const NONCE_MEMORY = 20;
 const who = fc.nat(2);
 const which = fc.nat(9);
 const large = fc.bigInt({ min: 40n, max: 400n });
@@ -119,7 +123,7 @@ const step: fc.Arbitrary<Step> = fc.oneof(
       kind: kind('ingest'),
       upTo: fc.nat(8),
       crashAfter: rarely(15, fc.nat(2)),
-      lose: rarely(45, fc.nat(2)),
+      lose: rarely(45, fc.record({ which: fc.nat(2), compensate: fc.boolean() })),
       invent: rarely(7, fc.record({ who, amount: large })),
     }),
   },
@@ -147,8 +151,8 @@ class World {
   /** Signed authorizations the chain would still accept. */
   readonly signed: { withdrawal: Withdrawal; attempt: Attempt }[] = [];
   readonly paid = new Map<string, number>();
-  readonly landed = new Set<bigint>();
-  /** Payouts that happened, but that the RPC never told the books about. */
+  readonly landedAt = new Map<bigint, number>();
+  /** Events that happened, but that the RPC never told the books about. */
   readonly lost: PoolEvent[] = [];
   /** Deposits that the RPC told the books about, but that never happened. */
   readonly invented: PoolEvent[] = [];
@@ -173,6 +177,12 @@ class World {
     ];
   }
 
+  /** The chain spends a nonce once, and forgets that after a while. */
+  spent(nonce: bigint): boolean {
+    const at = this.landedAt.get(nonce);
+    return at !== undefined && this.books.ledger < at + NONCE_MEMORY;
+  }
+
   /** One transaction that lands several signed payouts, as anyone may compose. */
   land(payouts: { withdrawal: Withdrawal; attempt: Attempt }[]): void {
     let first: PoolEvent | undefined;
@@ -189,7 +199,7 @@ class World {
       });
       if (first) this.books.ledger = tip;
       first ??= this.events.at(-1)!;
-      this.landed.add(attempt.nonce);
+      this.landedAt.set(attempt.nonce, this.books.ledger);
       this.paid.set(withdrawal.id, (this.paid.get(withdrawal.id) ?? 0) + 1);
     }
   }
@@ -280,7 +290,7 @@ async function apply(w: World, s: Step): Promise<void> {
       const attempt = await db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal,
-          nonce: randomNonce(),
+          signedLedger: books.ledger,
           expirationLedger: books.ledger + s.ttl,
           func: 'f',
           auth: 'a',
@@ -300,10 +310,11 @@ async function apply(w: World, s: Step): Promise<void> {
       const chosen: typeof w.signed = [];
       let left = w.balance;
       const usable = w.signed.filter(
-        (x) => x.attempt.expirationLedger > books.ledger && !w.landed.has(x.attempt.nonce),
+        (x) => x.attempt.expirationLedger > books.ledger && !w.spent(x.attempt.nonce),
       );
       for (let i = 0; i <= s.batch && usable.length > 0; i++) {
         const [next] = usable.splice((s.which + i) % usable.length, 1);
+        if (chosen.some((c) => c.attempt.nonce === next!.attempt.nonce)) continue;
         if (next!.withdrawal.amount > left) continue;
         left -= next!.withdrawal.amount;
         chosen.push(next!);
@@ -312,7 +323,9 @@ async function apply(w: World, s: Step): Promise<void> {
     }
     case 'ingest': {
       const through = Math.min(books.ledger, w.ingested + 1 + s.upTo);
-      let batch = w.events.filter((e) => e.ledger > w.ingested && e.ledger <= through);
+      let batch = w.events.filter(
+        (e) => e.ledger > w.ingested && e.ledger <= through && !w.lost.includes(e),
+      );
       if (s.crashAfter !== null) {
         // The process dies part-way: its transaction must leave no trace.
         await db
@@ -339,11 +352,16 @@ async function apply(w: World, s: Step): Promise<void> {
       if (w.rpc === 'loses' && s.lose !== null) {
         const lost = pick(
           batch.filter((e) => e.spentNonces?.length),
-          s.lose,
+          s.lose.which,
         );
         if (lost) {
           w.lost.push(lost);
           batch = batch.filter((e) => e !== lost);
+          if (s.lose.compensate) {
+            // Of the same amount, so that the books equal the chain although both are missing.
+            w.emit({ amount: lost.amount, toMuxedId: null });
+            w.lost.push(w.events.at(-1)!);
+          }
         }
       }
       await books.ingest(batch, through);
@@ -366,12 +384,15 @@ async function apply(w: World, s: Step): Promise<void> {
     case 'sweep':
       for (const withdrawal of await w.openWithdrawals()) {
         const attempt = await liveAttempt(db, withdrawal.id);
-        if (attempt) await db.tx((tx) => closeDeadAttempt(tx, withdrawal, attempt));
+        // As the worker does: the chain has the last word, and after that nobody has.
+        if (!attempt || w.spent(attempt.nonce)) continue;
+        if (books.ledger > rememberedUntil(attempt, NONCE_MEMORY)) continue;
+        await db.tx((tx) => closeDeadAttempt(tx, withdrawal, attempt, { ledger: books.ledger }));
       }
       return;
     case 'deadline': {
       const live = w.signed.filter(
-        (x) => x.attempt.expirationLedger >= books.ledger && !w.landed.has(x.attempt.nonce),
+        (x) => x.attempt.expirationLedger >= books.ledger && !w.spent(x.attempt.nonce),
       );
       const target = pick(live, s.which);
       if (!target) return;
@@ -427,6 +448,13 @@ async function checkAgainstChain(w: World): Promise<void> {
   }
 }
 
+/** Fails whatever can be failed. */
+async function giveUp(w: World): Promise<void> {
+  for (const { id } of await w.openWithdrawals()) {
+    await db.tx((tx) => failWithdrawal(tx, id, { code: 'x', message: 'x' }));
+  }
+}
+
 async function run(steps: Step[], rpc: World['rpc']): Promise<World> {
   const books = await Books.create(db);
   await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [books.tenant.id]);
@@ -441,12 +469,12 @@ async function run(steps: Step[], rpc: World['rpc']): Promise<World> {
   books.ledger += MAX_TTL + 1;
   w.balanceAt.set(books.ledger, w.balance);
   await books.ingest(
-    w.events.filter((e) => e.ledger > w.ingested),
+    w.events.filter((e) => e.ledger > w.ingested && !w.lost.includes(e)),
     books.ledger,
   );
   w.ingested = books.ledger;
   for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
-  for (let which = 0; which < 10; which++) await apply(w, { kind: 'fail', which });
+  await giveUp(w);
   return w;
 }
 
@@ -518,7 +546,11 @@ it('random histories always reconcile, and nothing is ever paid twice', async ()
       const w = await run(history, 'honest');
       await checkAgainstChain(w);
       await checkPayouts(w);
-      expect((await w.openWithdrawals()).length).toBe(0);
+      // What is left open had no chance to be judged in time. It is for a human.
+      for (const x of await w.openWithdrawals()) {
+        const attempt = await liveAttempt(db, x.id);
+        expect(w.books.ledger).toBeGreaterThan(rememberedUntil(attempt!, NONCE_MEMORY));
+      }
       await coverage.add(w);
     }),
     parameters,
@@ -547,13 +579,13 @@ it('nothing is paid twice, or refunded after it was paid, even by an RPC that lo
       for (const event of w.lost) await w.books.book(event);
       await checkAgainstChain(w);
       for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
-      for (let which = 0; which < 10; which++) await apply(w, { kind: 'fail', which });
+      await giveUp(w);
       await checkPayouts(w);
       await coverage.add(w);
     }),
     parameters,
   );
-  coverage.expectPerRun({ signed: 2, paid: 1, lost: 0.3 });
+  coverage.expectPerRun({ signed: 1.5, paid: 1, lost: 0.5 });
 }, 900_000);
 
 it('money that an RPC made up is never paid out', async () => {

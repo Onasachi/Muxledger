@@ -30,7 +30,7 @@ The software is self-hosted. Its vendor holds no key and no funds, and cannot re
 | An API key with `read`          | What that tenant's customers own                                                                                                                                                     |                                                                                                                                                                                                           |
 | The RPC, inventing deposits     | Nothing is paid out of them                                                                                                                                                          | No payout is signed before the books equalled the chain at or after the moment it was requested. Read balances elsewhere (`RECONCILE_RPC_URL`), or one RPC can lie about both.                            |
 | The RPC, withholding deposits   | Deposits are late                                                                                                                                                                    | Reconciliation                                                                                                                                                                                            |
-| The RPC, dropping events        | Payouts freeze                                                                                                                                                                       | A second signature needs proof that the books match the chain                                                                                                                                             |
+| The RPC, dropping events        | Payouts freeze                                                                                                                                                                       | A second signature needs proof that the books match the chain, and the chain's word that the nonce was not spent                                                                                          |
 | The Relayer                     | Delays, and knowing payouts in advance                                                                                                                                               | It sees signed authorizations, which can only do what they say. Naming one in another transaction does not pass that off as the payout: only what was spent counts.                                       |
 | A webhook endpoint              | Reading that tenant's events                                                                                                                                                         | Signatures stop forgeries                                                                                                                                                                                 |
 | Fewer admins than the threshold | Nothing                                                                                                                                                                              | m of n                                                                                                                                                                                                    |
@@ -53,9 +53,11 @@ upgrading, other tokens. Rules are read from the chain, never from configuration
 
 Described in [architecture.md](architecture.md). What matters for security:
 
-- A signature is created at most once per withdrawal and nonce, stored before it is used, and
-  matched to what happened by that nonce, whoever submitted it.
-- Money that a signature can still move is never promised twice.
+- Every withdrawal has one nonce, and every signature for it uses that nonce. The chain spends it once.
+- A signature is stored before it is used, and matched to what happened by that nonce, whoever
+  submitted it.
+- Money that a signature can still move is never promised twice. The database demands evidence for
+  giving up on a signature: the chain's word, or somebody's name.
 - Nothing resumes by itself after the breaker trips. It takes somebody with the `withdraw` scope, or the
   command line.
 

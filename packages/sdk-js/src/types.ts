@@ -232,7 +232,10 @@ export type WebhookEvent =
   | Event<
       'outflow.unexpected',
       {
-        kind: 'transfer' | 'burn' | 'clawback';
+        /** `unreported`: a payout that the chain says was made, but no RPC told us about. */
+        kind: 'transfer' | 'burn' | 'clawback' | 'unreported';
+        /** The payout it seems to be, if any. */
+        withdrawal_id: string | null;
         asset: string;
         asset_contract: string;
         amount: Amount;

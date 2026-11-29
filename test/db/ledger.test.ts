@@ -17,9 +17,11 @@ import {
   customerBalances,
   customerEntries,
   type Database,
+  declareUnpaid,
   extendLease,
   FEES,
   failWithdrawal,
+  fittingOutflow,
   getCursor,
   idempotent,
   isBacked,
@@ -52,7 +54,7 @@ import {
   updateTenant,
   webhookSecrets,
 } from '@muxledger/core';
-import { encodeMuxedContract, endOfLedgerCursor, U64_MAX } from '@muxledger/stellar';
+import { encodeMuxedContract, endOfLedgerCursor, payoutNonce, U64_MAX } from '@muxledger/stellar';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, MIGRATIONS } from '../helpers/db.js';
 import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
@@ -654,7 +656,7 @@ describe('withdrawals', () => {
       db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal: w,
-          nonce: 1n,
+          signedLedger: b.ledger,
           expirationLedger: b.ledger + 60,
           func: 'f',
           auth: 'a',
@@ -720,6 +722,215 @@ describe('withdrawals', () => {
     expect(await rows()).toBe(3);
   });
 
+  it('have one nonce, which depends on nothing a database could forget', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n, { key: 'order-1' });
+    const { rows } = await db.query<{ nonce_key: Buffer }>(
+      'SELECT nonce_key FROM tenants WHERE id = $1',
+      [b.tenant.id],
+    );
+    expect(rows[0]!.nonce_key).toHaveLength(32);
+    expect(w.nonce).toBe(payoutNonce(rows[0]!.nonce_key, b.tenant.account, 'order-1'));
+    const other = await b.withdraw(c, 40n, { key: 'order-2' });
+    expect(other.nonce).not.toBe(w.nonce);
+
+    // Every attempt is made with it.
+    const first = await b.attempt(w, 5);
+    expect(first.nonce).toBe(w.nonce);
+    b.ledger = first.expirationLedger;
+    await b.ingest([], b.ledger);
+    await b.reconcile();
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, first, { ledger: b.ledger }))).toBe(true);
+    expect((await b.attempt(w)).nonce).toBe(w.nonce);
+
+    // No code can change that.
+    await expect(
+      db.query('UPDATE withdrawals SET nonce = nonce + 1 WHERE id = $1', [w.id]),
+    ).rejects.toThrow('terms cannot change');
+    await expect(
+      db.query(
+        `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, expiration_ledger,
+                                          func_xdr, auth_xdr, state)
+         SELECT gen_random_uuid(), tenant_id, id, nonce + 1, 1, '', '', 'live'
+           FROM withdrawals WHERE id = $1`,
+        [other.id],
+      ),
+    ).rejects.toThrow('violates foreign key');
+  });
+
+  it('that were made are settled, even if this database never signed them', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    // What a backup looks like: the payout is pending, and was made since.
+    const w = await b.withdraw(c, 40n, { fee: 2n });
+    const event = b.payoutEvent(w, w.nonce);
+    expect(await b.ingest([event])).toEqual(['settled']);
+    expect(await b.reload(w)).toMatchObject({ status: 'confirmed', txHash: event.txHash });
+    expect(await balanceOf(b, c.id)).toMatchObject({ balance: 58n, held: 0n });
+    expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
+    expect((await b.reconcile()).status).toBe('ok');
+  });
+
+  it('can be declared unpaid by a human, but not against the evidence', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const declare = async () =>
+      db.tx(async (tx) =>
+        declareUnpaid(tx, await b.reload(w), { actor: 'cli:ops', reason: 'INC-9' }),
+      );
+    expect(await declare()).toBe('no_attempt');
+    const attempt = await b.attempt(w, 10);
+    expect(await declare()).toBe('open');
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([], b.ledger);
+    expect(await declare()).toBe('unproven');
+    await b.reconcile();
+    expect(await declare()).toBe('done');
+    expect((await b.reload(w)).status).toBe('pending');
+    const { rows } = await db.query(
+      `SELECT actor, detail ->> 'reason' AS reason FROM audit_log
+        WHERE tenant_id = $1 AND action = 'withdrawal.declared_unpaid' AND target = $2`,
+      [b.tenant.id, w.id],
+    );
+    expect(rows).toEqual([{ actor: 'cli:ops', reason: 'INC-9' }]);
+  });
+
+  it('that fit an unexplained outflow are not given up on', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 200n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    expect(await fittingOutflow(db, w, attempt)).toBeNull();
+    // The same terms, but the nonce of somebody else. Or that is what the RPC says.
+    const event = b.payoutEvent(w, 12345n);
+    await b.ingest([event]);
+    expect(await fittingOutflow(db, w, attempt)).toBe(event.id);
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([], b.ledger);
+    await b.reconcile();
+    // Not even with the chain's word that the nonce was not spent.
+    const close = () => db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
+    expect(await close()).toBe(false);
+
+    const declare = (despite?: string[]) =>
+      db.tx((tx) =>
+        declareUnpaid(tx, w, { actor: 'cli:ops', reason: 'sure', ...(despite && { despite }) }),
+      );
+    expect(await declare()).toEqual({ fits: event.id });
+    expect(await declare(['another'])).toEqual({ fits: event.id });
+    expect(await declare([event.id])).toBe('done');
+    expect((await b.reload(w)).status).toBe('pending');
+  });
+
+  it('are not requested again if the chain has seen them already', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const destination = accountAddress();
+    const order = { key: 'order-1', destination };
+    const w = await b.withdraw(c, 40n, order);
+
+    // After a restore: the payout was made, but the database has never heard of it.
+    const other = await Books.create(db);
+    await db.query(
+      'UPDATE tenants SET nonce_key = (SELECT nonce_key FROM tenants WHERE id = $2) WHERE id = $1',
+      [other.tenant.id, b.tenant.id],
+    );
+    const restored = new Books(db, { ...other.tenant }, other.asset);
+    const customer = await restored.customer();
+    await restored.deposit(customer, 100n);
+    const { rows } = await db.query<{ nonce_key: Buffer }>(
+      'SELECT nonce_key FROM tenants WHERE id = $1',
+      [b.tenant.id],
+    );
+    const nonce = payoutNonce(rows[0]!.nonce_key, restored.tenant.account, 'order-1');
+    expect(nonce).not.toBe(w.nonce); // another account
+    const event = restored.event({
+      from: restored.tenant.account,
+      to: destination,
+      amount: 40n,
+      spentNonces: [nonce],
+    });
+    expect(await restored.ingest([event])).toEqual(['unexpected']);
+    await db.tx((tx) => resumeWithdrawals(tx, restored.tenant.id, 'cli:ops'));
+
+    // With the same terms or with others: this key has paid.
+    for (const amount of [40n, 41n]) {
+      await expect(restored.withdraw(customer, amount, order)).rejects.toMatchObject({
+        code: 'already_paid',
+        details: { tx_hash: event.txHash, ledger: event.ledger, event_id: event.id },
+      });
+    }
+    expect(await balanceOf(restored, customer.id)).toMatchObject({ balance: 100n, held: 0n });
+    await restored.withdraw(customer, 41n, { key: 'order-2' });
+  });
+
+  it('are not signed once their nonce has been spent on other terms', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const event = b.payoutEvent(w, w.nonce, { amount: 39n });
+    expect(await b.ingest([event])).toEqual(['unexpected']);
+    const outbox = await b.outbox();
+    expect(outbox.at(-1)).toMatchObject({
+      type: 'outflow.unexpected',
+      data: { withdrawal_id: w.id, event_id: event.id },
+    });
+    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    await expect(b.attempt(w)).rejects.toThrow('attempt refused');
+  });
+
+  it('cannot be given up without evidence, whatever the code does', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w, 10);
+    const close = (set: string) =>
+      db.query(`UPDATE withdrawal_attempts SET state = 'dead' ${set} WHERE id = $1`, [attempt.id]);
+    await expect(close('')).rejects.toThrow('dead_means_unspent');
+    await expect(close(`, unspent_ledger = ${attempt.expirationLedger - 1}`)).rejects.toThrow(
+      'dead_means_unspent',
+    );
+    await close(`, unspent_ledger = ${attempt.expirationLedger}`);
+  });
+
+  it('settle when they land at the moment they are signed', async () => {
+    // After a restore the worker may sign a payout while its outflow is being read.
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    await b.reconcile();
+    const event = b.payoutEvent(w, w.nonce);
+    let settled: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await beginAttempt(tx, {
+        withdrawal: w,
+        signedLedger: b.ledger,
+        expirationLedger: b.ledger + 60,
+        func: 'func',
+        auth: 'auth',
+      });
+      settled = b.ingest([event]);
+      await new Promise((r) => setTimeout(r, 200)); // it waits for the row
+    });
+    expect(await settled).toEqual(['settled']);
+    const { rows } = await db.query(
+      'SELECT state FROM withdrawal_attempts WHERE withdrawal_id = $1',
+      [w.id],
+    );
+    expect(rows).toEqual([{ state: 'landed' }]);
+    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+  });
+
   it('have at most one live authorization', async () => {
     const b = await Books.create(db);
     const c = await b.customer();
@@ -746,7 +957,7 @@ describe('withdrawals', () => {
     await b.deposit(c, 100n);
     const w = await b.withdraw(c, 40n);
     const attempt = await b.attempt(w, 10);
-    const close = () => db.tx((tx) => closeDeadAttempt(tx, w, attempt));
+    const close = () => db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
     const fate = () => attemptFate(db, w, attempt);
 
     // Proof from before it expired says nothing about what happened after.
@@ -793,7 +1004,9 @@ describe('withdrawals', () => {
       b.ledger = attempt.expirationLedger;
       await b.ingest([], b.ledger);
       await b.reconcile();
-      expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(true);
+      expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(
+        true,
+      );
     };
     const unavailable = await b.attempt(w, 5);
     for (let i = 0; i < 3; i++) {
@@ -822,7 +1035,7 @@ describe('withdrawals', () => {
     const event = b.payoutEvent(w, attempt.nonce, { ledger: attempt.expirationLedger });
     await b.ingest([event], attempt.expirationLedger);
     await b.reconcile();
-    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(false);
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(false);
     expect((await b.reload(w)).status).toBe('confirmed');
   });
 
@@ -836,7 +1049,7 @@ describe('withdrawals', () => {
     b.ledger = attempt.expirationLedger + 1;
     await b.ingest([], b.ledger);
     await b.reconcile(-40n);
-    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt))).toBe(false);
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(false);
 
     const rewind = (ledger: number) => db.tx((tx) => rewindCursor(tx, b.tenant.id, ledger));
     expect(await rewind(b.ledger + 1)).toBe(false);

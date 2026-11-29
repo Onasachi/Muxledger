@@ -117,9 +117,11 @@ The rule everything follows: **once a signature exists, only the chain decides.*
    because what it has not seen yet may be a reason not to pay, nor before the books were
    **proven against the chain** at or after the moment the payout was requested: money that a wrong
    RPC made up is noticed before it can leave.
-3. It builds `transfer(pool, destination, amount)` with a random nonce and an expiry a few
+3. It builds `transfer(pool, destination, amount)` with the payout's nonce and an expiry a few
    minutes away, has the operator key sign it, and **commits the signed authorization** before
-   anything leaves the process.
+   anything leaves the process. A payout has one nonce, derived from its account and idempotency
+   key (and a secret, because nonces are public), and every signature ever made for it uses that
+   nonce.
 4. It submits, through the Relayer or a fee account. The answer is a hint about when to look
    again, never about whether money moved.
 5. The ingestor sees the outflow, finds the withdrawal by the nonce that its transaction
@@ -133,10 +135,17 @@ the hold, needs proof that the old one is dead:
 
 - its expiry ledger has passed;
 - every ledger up to it has been ingested;
-- the books equalled the chain's balance at or after it.
+- the books equalled the chain's balance at or after it;
+- no unexplained outflow took the same amount to the same place;
+- the chain itself says that the nonce was not spent. The RPC that balances are read from is asked,
+  which should be another provider's than the one that serves events.
 
-The last one is there for an RPC that loses events. A payout that landed unseen leaves the
-pool short, reconciliation fails, and the payout stays frozen until somebody looks.
+So an RPC that loses or hides events cannot cause a second payment. It freezes the payout. The chain
+remembers a spent nonce for about a day. If MuxLedger was down for longer, nobody can be asked any
+more, and the payout waits for a human (`withdrawal unpaid`).
+
+And should all of that fail, because a database lost its last seconds or somebody started an old
+backup: the second signature has the same nonce as the first, and the chain refuses it.
 
 ## Reconciliation
 

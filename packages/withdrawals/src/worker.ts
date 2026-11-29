@@ -7,16 +7,19 @@ import {
   type Database,
   extendLease,
   failWithdrawal,
+  fittingOutflow,
   getCursor,
   getTenant,
   isBacked,
   lastAttempt,
   leaseWithdrawals,
   liveAttempt,
+  raiseAlert,
   recordOutcome,
   recordSigned,
   releaseWithdrawal,
   requestReconciliation,
+  spentBy,
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
@@ -29,8 +32,8 @@ import {
   hostFunction,
   type PayoutRefusal,
   type RpcClient,
-  randomNonce,
   readContextRules,
+  readNonce,
   readPayoutStatus,
   readTokenBalance,
   SimulationError,
@@ -52,6 +55,8 @@ export interface Logger {
 export interface WithdrawalWorkerOptions {
   db: Database;
   rpc: RpcClient;
+  /** Where the chain is asked whether a payout happened. Ideally another provider's. */
+  proofRpc?: RpcClient;
   networkPassphrase: string;
   submitter: Submitter;
   /** The operator key of a tenant. */
@@ -192,9 +197,15 @@ export class WithdrawalWorker {
 
     const tenant = await getTenant(db, withdrawal.tenantId);
     if (tenant.withdrawalsPausedAt) return releaseWithdrawal(db, withdrawal.id, 5);
+    const paid = await spentBy(db, tenant.id, withdrawal.nonce);
+    if (paid) {
+      const message = `a payout with this key was already made in ${paid.tx_hash}`;
+      return this.#fail(withdrawal, 'already_paid', message);
+    }
 
     const latestLedger = await this.#o.rpc.getLatestLedger(signal);
-    const unseen = latestLedger - (await getCursor(db, tenant.id, 'main')).ledgerSeq;
+    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+    const unseen = latestLedger - ledgerSeq;
     if (unseen > MAX_UNSEEN_LEDGERS) {
       logger.warn({ tenant: tenant.id, unseen }, 'ingestion is behind; not signing payouts');
       return releaseWithdrawal(db, withdrawal.id, 5);
@@ -228,17 +239,21 @@ export class WithdrawalWorker {
     if (refusal === 'defer') return releaseWithdrawal(db, withdrawal.id, 60);
     if (refusal) return this.#fail(withdrawal, refusal.code, refusal.message);
 
-    // The nonce is ours, not the RPC's: it is what identifies this payout on-chain.
     const call = transferCall({
       token: withdrawal.token,
       from: tenant.account,
       to: withdrawal.destination,
       amount: withdrawal.amount,
     });
-    const nonce = randomNonce();
     const expirationLedger = latestLedger + this.#ttl;
     const entry = await signAuthEntry({
-      entry: unsignedAuthEntry({ account: tenant.account, call, nonce, expirationLedger }),
+      // The nonce belongs to the payout, so the chain lets only one of its signatures pass.
+      entry: unsignedAuthEntry({
+        account: tenant.account,
+        call,
+        nonce: withdrawal.nonce,
+        expirationLedger,
+      }),
       contextRuleId: rule.id,
       verifier: rule.verifier,
       signer,
@@ -250,7 +265,7 @@ export class WithdrawalWorker {
     const attempt = await db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal,
-        nonce,
+        signedLedger: Math.min(latestLedger, ledgerSeq),
         expirationLedger,
         func: hostFunction(call).toXdr('base64'),
         auth: entry.toXdr('base64'),
@@ -431,7 +446,9 @@ export class WithdrawalWorker {
       return releaseWithdrawal(db, withdrawal.id, 5);
     }
     if (fate === 'dead') {
-      const closed = await db.tx((tx) => closeDeadAttempt(tx, withdrawal, attempt));
+      const ledger = await this.#askTheChain(withdrawal, attempt);
+      if (ledger === 'wait') return releaseWithdrawal(db, withdrawal.id, 30);
+      const closed = await db.tx((tx) => closeDeadAttempt(tx, withdrawal, attempt, { ledger }));
       if (!closed) return releaseWithdrawal(db, withdrawal.id, 1);
       this.#o.logger.warn(
         {
@@ -463,6 +480,61 @@ export class WithdrawalWorker {
       return this.#submit(withdrawal, attempt, signal);
     }
     await releaseWithdrawal(db, withdrawal.id, 3);
+  }
+
+  /**
+   * The last word on a signature that has expired and was not seen: did the chain spend its
+   * nonce? Asked through the RPC that balances are read from, so that one RPC that leaves
+   * something out cannot make us pay twice.
+   *
+   * @returns the ledger at which it was not spent
+   */
+  async #askTheChain(withdrawal: Withdrawal, attempt: Attempt): Promise<number | 'wait'> {
+    const { db, logger } = this.#o;
+    const tenant = await getTenant(db, withdrawal.tenantId);
+    const { spent, ledger, rememberedFor } = await readNonce(
+      this.#o.proofRpc ?? this.#o.rpc,
+      tenant.account,
+      attempt.nonce,
+    );
+    const log = { withdrawal: withdrawal.id, attempt: attempt.id, ledger };
+    const outflow = await fittingOutflow(db, withdrawal, attempt);
+    if (outflow) {
+      logger.error(
+        { ...log, outflow },
+        'money left on terms that fit this payout; a human has to decide',
+      );
+      return 'wait';
+    }
+    if (spent) {
+      logger.error(log, 'this payout was made, but its event was never reported to us');
+      if (!tenant.withdrawalsPausedAt) {
+        await db.tx((tx) =>
+          raiseAlert(tx, tenant.id, {
+            type: 'outflow.unexpected',
+            reason: `payout ${withdrawal.id} was made, but the RPC did not report it`,
+            data: {
+              kind: 'unreported',
+              withdrawal_id: withdrawal.id,
+              asset: withdrawal.asset,
+              asset_contract: withdrawal.token,
+              amount: withdrawal.amount.toString(),
+              to: withdrawal.destinationBase,
+              tx_hash: attempt.txHash ?? '',
+              ledger,
+              event_id: '',
+            },
+          }),
+        );
+      }
+      return 'wait';
+    }
+    if (ledger < attempt.expirationLedger) return 'wait';
+    if (ledger <= rememberedUntil(attempt, rememberedFor)) return ledger;
+    // Too late to ask, so nobody knows for sure. Events and balances alone are not enough to
+    // promise the money again.
+    logger.error(log, 'the chain no longer remembers this nonce; a human has to decide');
+    return 'wait';
   }
 
   async #failedOnChain(attempt: Attempt): Promise<boolean> {
@@ -529,6 +601,17 @@ export class WithdrawalWorker {
     if (usable.length === 0) this.#rules.delete(tenant.account);
     return usable;
   }
+}
+
+/**
+ * The last ledger at which a spent nonce is certain to be found: until its signature has
+ * expired, and for at least so many ledgers after it was spent.
+ */
+export function rememberedUntil(
+  attempt: Pick<Attempt, 'signedLedger' | 'expirationLedger'>,
+  rememberedFor: number,
+): number {
+  return Math.max(attempt.expirationLedger, attempt.signedLedger + rememberedFor - 1);
 }
 
 function nextLook(outcome: SubmitOutcome): number {

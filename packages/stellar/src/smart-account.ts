@@ -2,7 +2,7 @@
  * Client side of the pooled account: authorization payloads and configuration
  * reads for OpenZeppelin `stellar-accounts` 0.8.
  */
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import {
   Address,
   authorizeEntry,
@@ -64,6 +64,61 @@ export function authDigest(preimage: {
       signature_payload: bytes(preimage.signaturePayload),
     }).toXdr(),
   );
+}
+
+/**
+ * The nonce of a payout, derived from what identifies it, so that whoever signs for the
+ * same payout again signs with the same nonce. The chain spends a nonce once.
+ *
+ * Keyed, because nonces are public and what identifies a payout may be easy to guess.
+ */
+export function payoutNonce(key: Uint8Array, account: string, payout: string, salt = 0): bigint {
+  return createHmac('sha256', key)
+    .update(['muxledger payout', account, payout, salt].join('\0'))
+    .digest()
+    .readBigInt64BE(0);
+}
+
+export interface NonceStatus {
+  spent: boolean;
+  /** As of the end of this ledger. */
+  ledger: number;
+  /**
+   * The chain remembers a spent nonce for at least this many ledgers, and at least until
+   * the signature that spent it has expired.
+   */
+  rememberedFor: number;
+}
+
+/** Whether an authorization of `account` with this nonce has been used, says the chain. */
+export async function readNonce(
+  rpc: RpcClient,
+  account: string,
+  nonce: bigint,
+): Promise<NonceStatus> {
+  const { entries, latestLedger } = await rpc.getLedgerEntries([
+    xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: new Address(account).toScAddress(),
+        key: xdr.ScVal.scvLedgerKeyNonce(new xdr.ScNonceKey({ nonce })),
+        durability: xdr.ContractDataDurability.temporary,
+      }),
+    ),
+    xdr.LedgerKey.configSetting(
+      new xdr.LedgerKeyConfigSetting({
+        configSettingId: xdr.ConfigSettingId.configSettingStateArchival,
+      }),
+    ),
+  ]);
+  let spent = false;
+  let rememberedFor = 0;
+  for (const { data } of entries) {
+    if (data.type === 'contractData') spent = true;
+    if (data.type === 'configSetting' && data.configSetting.type === 'configSettingStateArchival') {
+      rememberedFor = data.configSetting.stateArchivalSettings.minTemporaryTtl;
+    }
+  }
+  return { spent, ledger: latestLedger, rememberedFor };
 }
 
 export interface SignerSignature {

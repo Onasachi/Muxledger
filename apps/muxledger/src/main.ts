@@ -43,6 +43,8 @@ Operate
                                       correct the books (customer ID, fees or suspense)
   withdrawals pause <tenant> --reason R | withdrawals resume <tenant>
   withdrawal fail <tenant> <id> --reason R
+  withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
+                                      an expired signature was never used (when the chain has forgotten)
 
 Admin operations (m-of-n, signed offline)
   admin build <${account.ADMIN_ACTIONS.join('|')}> ...
@@ -65,6 +67,7 @@ const COMMANDS: Record<string, Command> = {
   keygen: ops.keygen,
   'operator show': ops.operatorShow,
   'withdrawal fail': ops.withdrawalFail,
+  'withdrawal unpaid': ops.withdrawalUnpaid,
   'withdrawals pause': tenants.withdrawalsPause,
   'withdrawals resume': tenants.withdrawalsResume,
   'tenant create': tenants.tenantCreate,

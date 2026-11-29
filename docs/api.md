@@ -51,16 +51,16 @@ which is null on the last page.
 }
 ```
 
-| Status | Codes                                                                                                                                                                               |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                 |
-| 401    | `unauthorized`                                                                                                                                                                      |
-| 403    | `forbidden`                                                                                                                                                                         |
-| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                 |
-| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `withdrawals_paused` `use_internal_transfer` `muxed_ids_exhausted` |
-| 422    | `idempotency_key_reused`                                                                                                                                                            |
-| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                  |
-| 500    | `internal`                                                                                                                                                                          |
+| Status | Codes                                                                                                                                                                                              |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                |
+| 401    | `unauthorized`                                                                                                                                                                                     |
+| 403    | `forbidden`                                                                                                                                                                                        |
+| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                |
+| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `use_internal_transfer` `muxed_ids_exhausted` |
+| 422    | `idempotency_key_reused`                                                                                                                                                                           |
+| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                 |
+| 500    | `internal`                                                                                                                                                                                         |
 
 Codes are stable. Messages are for humans and can change.
 

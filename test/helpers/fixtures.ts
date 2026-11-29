@@ -21,7 +21,7 @@ import {
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
-import { endOfLedgerCursor, formatEventId, parseAddress, randomNonce } from '@muxledger/stellar';
+import { endOfLedgerCursor, formatEventId, parseAddress } from '@muxledger/stellar';
 import { hash, Keypair, StrKey } from '@stellar/stellar-sdk';
 
 export const contractId = () => StrKey.encodeContract(randomBytes(32));
@@ -148,7 +148,7 @@ export class Books {
     const attempt = await this.db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal,
-        nonce: randomNonce(),
+        signedLedger: this.ledger,
         expirationLedger: this.ledger + ttl,
         func: 'func',
         auth: 'auth',

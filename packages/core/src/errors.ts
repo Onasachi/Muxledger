@@ -29,6 +29,7 @@ export const ERROR_STATUS = {
   customer_exists: 409,
   customer_disabled: 409,
   already_assigned: 409,
+  already_paid: 409,
   insufficient_funds: 409,
   withdrawals_paused: 409,
   use_internal_transfer: 409,
