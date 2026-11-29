@@ -1,22 +1,11 @@
-import { lookup as dnsLookup } from 'node:dns';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
-import { BlockList, isIP, type LookupFunction } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
+import { checkAddress, ForbiddenTargetError } from './address.js';
+import { Names } from './names.js';
 
-/**
- * Cloud metadata services and other link-local addresses. Nothing that receives
- * webhooks lives there, and credentials do.
- */
-const FORBIDDEN = new BlockList();
-FORBIDDEN.addSubnet('169.254.0.0', 16, 'ipv4');
-FORBIDDEN.addSubnet('0.0.0.0', 8, 'ipv4');
-FORBIDDEN.addSubnet('fe80::', 10, 'ipv6');
-FORBIDDEN.addAddress('fd00:ec2::254', 'ipv6');
-FORBIDDEN.addAddress('::', 'ipv6');
-
-export class ForbiddenTargetError extends Error {
-  override readonly name = 'ForbiddenTargetError';
-}
+export { ForbiddenTargetError } from './address.js';
 
 export interface WebhookPolicy {
   /** Allow plain http, for receivers on a private network. */
@@ -39,33 +28,27 @@ export function checkWebhookUrl(text: string, policy: WebhookPolicy = {}): URL {
   return url;
 }
 
-function checkAddress(address: string): void {
-  const version = isIP(address);
-  if (version === 0) throw new ForbiddenTargetError(`not an address: ${address}`);
-  // ::ffff:169.254.169.254 is matched by the IPv4 rules.
-  if (FORBIDDEN.check(address, version === 6 ? 'ipv6' : 'ipv4')) {
-    throw new ForbiddenTargetError(`${address} is not allowed`);
-  }
-}
+const names = new Names((hostname) => dnsLookup(hostname, { all: true }));
 
 /**
  * Checks the address that is actually connected to. Checking the name beforehand would
  * not do: it can resolve to something else a moment later.
  */
 const guardedLookup: LookupFunction = (hostname, options, callback) => {
-  dnsLookup(hostname, { ...options, all: true }, (error, addresses) => {
-    if (error) return callback(error, '', 0);
-    try {
+  names
+    .resolve(hostname)
+    .then((all) => {
+      const addresses = all.filter((a) => !options.family || a.family === options.family);
       for (const { address } of addresses) checkAddress(address);
-    } catch (forbidden) {
-      return callback(forbidden as Error, '', 0);
-    }
-    if (options.all) {
-      (callback as (e: null, a: typeof addresses) => void)(null, addresses);
-    } else {
-      callback(null, addresses[0]!.address, addresses[0]!.family);
-    }
-  });
+      const [first] = addresses;
+      if (!first) throw new Error(`${hostname} has no address`);
+      if (options.all) {
+        (callback as (e: null, a: typeof addresses) => void)(null, addresses);
+      } else {
+        callback(null, first.address, first.family);
+      }
+    })
+    .catch((error: Error) => callback(error, '', 0));
 };
 
 /**
@@ -97,6 +80,9 @@ export function postJson(
       },
     );
     request.on('error', reject);
+    // An answer that switches to another protocol is none, and ends without an error.
+    request.on('upgrade', (_, socket) => socket.destroy());
+    request.on('close', () => reject(new Error('closed without an answer')));
     request.end(params.body);
   });
 }

@@ -69,8 +69,9 @@ const toItem = (r: OutboxRow): OutboxItem => ({
 });
 
 /**
- * Leases events that are due, at most `perTenant` of them at a time for one tenant: an
- * endpoint that hangs must not use up the capacity that others need.
+ * Leases events that are due, at most `perTenant` of them at a time for one tenant, and in
+ * turns: neither an endpoint that hangs nor one with a long queue may use up the capacity
+ * that others need.
  *
  * A dispatcher that dies mid-delivery loses its lease and another one picks the event up,
  * which is why delivery is at-least-once.
@@ -85,19 +86,27 @@ export async function leaseOutbox(
             attempts = attempts + 1,
             first_try_at = COALESCE(first_try_at, now())
        FROM (
-         SELECT due.id
-           FROM tenants t
-          CROSS JOIN LATERAL (
-            SELECT x.id FROM outbox x
-             WHERE x.tenant_id = t.id AND x.delivered_at IS NULL AND x.failed_at IS NULL
-               AND x.next_try_at <= now()
-               AND (x.lease_until IS NULL OR x.lease_until < now())
-             ORDER BY x.next_try_at, x.id
-             LIMIT GREATEST(0, $3 - (SELECT count(*) FROM outbox l
-                                      WHERE l.tenant_id = t.id AND l.lease_until >= now()))
-               FOR UPDATE SKIP LOCKED
-          ) due
-          WHERE t.webhook_url IS NOT NULL AND t.webhook_secret IS NOT NULL
+         SELECT id FROM (
+           SELECT due.id, due.next_try_at,
+                  live.n + row_number() OVER (PARTITION BY t.id
+                                              ORDER BY due.next_try_at, due.id) AS turn
+             FROM tenants t
+            CROSS JOIN LATERAL (
+              SELECT count(*) AS n FROM outbox l
+               WHERE l.tenant_id = t.id AND l.lease_until >= now()
+            ) live
+            CROSS JOIN LATERAL (
+              SELECT x.id, x.next_try_at FROM outbox x
+               WHERE x.tenant_id = t.id AND x.delivered_at IS NULL AND x.failed_at IS NULL
+                 AND x.next_try_at <= now()
+                 AND (x.lease_until IS NULL OR x.lease_until < now())
+               ORDER BY x.next_try_at, x.id
+               LIMIT GREATEST(0, $3 - live.n)
+                 FOR UPDATE SKIP LOCKED
+            ) due
+            WHERE t.webhook_url IS NOT NULL AND t.webhook_secret IS NOT NULL
+         ) q
+          ORDER BY turn, next_try_at, id
           LIMIT $1
        ) picked
       WHERE o.id = picked.id

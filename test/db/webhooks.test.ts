@@ -1,6 +1,12 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { type Database, SecretBox, setWebhook } from '@muxledger/core';
+import {
+  type Database,
+  leaseOutbox,
+  leaseWithdrawals,
+  SecretBox,
+  setWebhook,
+} from '@muxledger/core';
 import { WebhookDispatcher } from '@muxledger/webhooks';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase } from '../helpers/db.js';
@@ -111,3 +117,38 @@ it('several dispatchers share the work without repeating it', async () => {
   expect(b.seen).toHaveLength(80);
   expect(new Set(b.seen).size).toBe(80);
 }, 30_000);
+
+it('tenants take turns, whatever is in the queue', async () => {
+  const busy = await business(true);
+  const others = await Promise.all([1, 2, 3].map(() => business(true)));
+  for (let i = 0; i < 40; i++) await busy.books.deposit(null, 1n);
+  for (const { books } of others) await books.deposit(null, 1n);
+  // Only four at a time, and the long queue was there first.
+  const leased = await leaseOutbox(db, { limit: 4, leaseSeconds: 60, perTenant: 16 });
+  expect(new Set(leased.map((e) => e.tenantId)).size).toBe(4);
+  // Those that are under way count.
+  for (const { books } of others) await books.deposit(null, 1n);
+  const next = await leaseOutbox(db, { limit: 3, leaseSeconds: 60, perTenant: 16 });
+  expect(next).toHaveLength(3);
+  const more = await leaseOutbox(db, { limit: 3, leaseSeconds: 60, perTenant: 16 });
+  expect(more).toHaveLength(3);
+  const all = [...next, ...more].filter((e) => e.tenantId === busy.books.tenant.id);
+  expect(all.length).toBeLessThanOrEqual(3);
+});
+
+it('payouts of tenants take turns, too', async () => {
+  const [busy, calm] = [await business(true), await business(true)];
+  for (const [{ books }, n] of [
+    [busy, 30],
+    [calm, 1],
+  ] as const) {
+    const c = await books.customer();
+    await books.deposit(c, 100n);
+    for (let i = 0; i < n; i++) await books.withdraw(c, 1n);
+  }
+  const leased = await leaseWithdrawals(db, { limit: 2, leaseSeconds: 60 });
+  expect(new Set(leased.map((w) => w.tenantId))).toEqual(
+    new Set([busy.books.tenant.id, calm.books.tenant.id]),
+  );
+  expect(await leaseWithdrawals(db, { limit: 10, leaseSeconds: 60 })).toHaveLength(10);
+});

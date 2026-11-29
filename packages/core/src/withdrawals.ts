@@ -293,8 +293,8 @@ export async function sendingStopped(db: Queryable, withdrawalId: string): Promi
 }
 
 /**
- * Leases open withdrawals that are due. Those that may not be signed are skipped, but
- * withdrawals that already have a signature out must be followed to their end.
+ * Leases open withdrawals that are due, tenants in turns. Those that may not be signed are
+ * skipped, but withdrawals that already have a signature out must be followed to their end.
  */
 export async function leaseWithdrawals(
   db: Queryable,
@@ -304,18 +304,28 @@ export async function leaseWithdrawals(
     `UPDATE withdrawals w
         SET lease_until = now() + make_interval(secs => $2)
        FROM (
-         SELECT x.id FROM withdrawals x
-           JOIN tenants t ON t.id = x.tenant_id
-           JOIN assets a ON a.id = x.asset_id
-           JOIN customers c ON c.id = x.customer_id
-          WHERE x.status IN ('pending','submitted')
-            AND x.next_attempt_at <= now()
-            AND (x.lease_until IS NULL OR x.lease_until < now())
-            AND (x.status = 'submitted'
-                 OR (t.withdrawals_paused_at IS NULL AND a.enabled AND c.status = 'active'))
-          ORDER BY x.next_attempt_at, x.id
+         SELECT id FROM (
+           SELECT mine.id, mine.next_attempt_at,
+                  row_number() OVER (PARTITION BY t.id
+                                     ORDER BY mine.next_attempt_at, mine.id) AS turn
+             FROM tenants t
+            CROSS JOIN LATERAL (
+              SELECT x.id, x.next_attempt_at FROM withdrawals x
+                JOIN assets a ON a.id = x.asset_id
+                JOIN customers c ON c.id = x.customer_id
+               WHERE x.tenant_id = t.id AND x.status IN ('pending','submitted')
+                 AND x.next_attempt_at <= now()
+                 AND (x.lease_until IS NULL OR x.lease_until < now())
+                 AND (x.status = 'submitted'
+                      OR (t.withdrawals_paused_at IS NULL AND a.enabled
+                          AND c.status = 'active'))
+               ORDER BY x.next_attempt_at, x.id
+               LIMIT $1
+                 FOR UPDATE OF x SKIP LOCKED
+            ) mine
+         ) q
+          ORDER BY turn, next_attempt_at, id
           LIMIT $1
-          FOR UPDATE OF x SKIP LOCKED
        ) due
       WHERE w.id = due.id
       RETURNING w.id, w.tenant_id`,
