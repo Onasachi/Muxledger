@@ -167,11 +167,14 @@ from you: `--despite <event id>`. Then the payout is made again, unless you canc
 
 ### Ingestion stopped
 
-| Error                            |                                                                                                                           |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `cannot decode event`            | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder. |
-| cursor has left the RPC's window | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                            |
-| HTTP errors                      | The RPC. Deposits are late, not lost.                                                                                     |
+| Error                                                |                                                                                                                           |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `cannot decode event`                                | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder. |
+| cursor has left the RPC's window                     | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                            |
+| `is not what it was when it was booked`              | One of two answers of your RPCs was wrong. Find out which on an explorer. If it was the first, `event void` and `rewind`. |
+| `was compared with the chain, and has no event`      | Your RPCs left something out before, all of them. `rewind` to before that ledger.                                         |
+| `cannot have closed yet`, `served event ... between` | The RPC is on another network, or makes things up. Use another one, and `rewind` to the last ledger that reconciled.      |
+| HTTP errors                                          | The RPC. Deposits are late, not lost.                                                                                     |
 
 ### A customer says their deposit is missing
 

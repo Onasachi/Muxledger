@@ -1,7 +1,8 @@
+import type { EventDifference } from '@muxledger/sdk';
 import type { Metadata } from 'next';
 import { ActionForm } from '@/components/action-form';
 import { Refresh } from '@/components/refresh';
-import { Amount, Banner, Page, Section, Status, Table } from '@/components/ui';
+import { Amount, Banner, Mono, Page, Section, Status, Table } from '@/components/ui';
 import { api, assets } from '@/lib/api';
 import { formatTime } from '@/lib/format';
 import { reconcileNow } from '../actions';
@@ -23,7 +24,7 @@ export default async function Reconciliation() {
   return (
     <Page
       title="Reconciliation"
-      intro="What the pool holds on-chain against what the books say, both at exactly the same ledger."
+      intro="What the pool holds on-chain against what the books say, both at exactly the same ledger, and every event against the one that was booked."
       actions={
         <ActionForm
           action={reconcileNow}
@@ -37,6 +38,8 @@ export default async function Reconciliation() {
       {latest.data.map((r) => {
         const decimals = decimalsOf(r.asset_contract);
         const errors = r.detail['errors'] as string[] | undefined;
+        const events = (r.detail['events'] ?? []) as EventDifference[];
+        const differ = Number(r.detail['events_that_differ'] ?? events.length);
         const row = (label: string, units: string, strong = false) => (
           <div
             className={`flex justify-between gap-6 px-4 py-2 ${strong ? 'border-t border-line font-semibold' : ''}`}
@@ -78,6 +81,41 @@ export default async function Reconciliation() {
                     ))}
                   </ul>
                 </Banner>
+              </div>
+            )}
+            {differ > 0 && (
+              <div className="grid gap-3 p-4">
+                <Banner
+                  tone="bad"
+                  title={`${differ} ${differ === 1 ? 'event is' : 'events are'} not the same in the books and on the chain`}
+                >
+                  One that the two disagree about is listed twice. Look each up on an explorer
+                  before anything is undone.
+                </Banner>
+                <Table
+                  rows={events}
+                  rowKey={(e) => `${e.what}:${e.event_id}:${e.direction}`}
+                  empty="Nothing here."
+                  columns={[
+                    {
+                      head: 'Only',
+                      cell: (e) => (e.what === 'not_on_chain' ? 'in the books' : 'on the chain'),
+                    },
+                    { head: 'Event', cell: (e) => `${e.direction}, ${e.type}` },
+                    {
+                      head: 'Amount',
+                      align: 'right',
+                      cell: (e) => <Amount units={e.amount} decimals={decimals} />,
+                    },
+                    { head: 'ID', cell: (e) => e.muxed_id ?? 'none' },
+                    { head: 'Transaction', cell: (e) => <Mono text={e.tx_hash} /> },
+                    {
+                      head: 'Ledger',
+                      align: 'right',
+                      cell: (e) => e.ledger.toLocaleString('en-US'),
+                    },
+                  ]}
+                />
               </div>
             )}
           </section>
@@ -126,7 +164,13 @@ function History({
         {
           head: 'Difference',
           align: 'right',
-          cell: (r) => <Amount units={r.difference} decimals={decimalsOf(r.asset_contract)} />,
+          cell: (r) => (
+            <>
+              <Amount units={r.difference} decimals={decimalsOf(r.asset_contract)} />
+              {Number(r.detail['events_that_differ'] ?? 0) > 0 &&
+                ` · ${r.detail['events_that_differ']} events`}
+            </>
+          ),
         },
         { head: 'Result', cell: (r) => <Status value={r.status} /> },
       ]}

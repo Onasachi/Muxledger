@@ -453,6 +453,21 @@ describe('the reconciler', () => {
     expect(rows).toEqual([{ detail: expect.objectContaining({ reason: 'explorer' }) }]);
   });
 
+  it('is not confused by an RPC that repeats what it said before', async () => {
+    const s = await scene();
+    const { b, victim, honest, ingest } = s;
+    const before = honest.events[0]!;
+    const event = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+    happens(s, event);
+    await ingest.pollOnce();
+    honest.page = () => ({
+      events: [before, event],
+      cursor: endOfLedgerCursor(b.ledger),
+      latestLedger: b.ledger,
+    });
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
   it('does not vouch for events that its RPC has not got to yet', async () => {
     const s = await scene();
     const { b, victim, honest, ingest } = s;
@@ -876,6 +891,17 @@ describe('whoever took over the ingestor', () => {
     });
     const paused = await getTenant(db, b.tenant.id);
     expect(paused.withdrawalsPausedReason).toContain('unexpected transfer of 5 USDC');
+    // In nobody else's name.
+    await as('ingestor').query('SELECT pause_withdrawals($1, $2, $3)', [
+      b.tenant.id,
+      'another reason',
+      'cli:alice',
+    ]);
+    const { rows: pauses } = await db.query<{ actor: string }>(
+      `SELECT actor FROM audit_log WHERE tenant_id = $1 AND action = 'withdrawals.paused'`,
+      [b.tenant.id],
+    );
+    expect(pauses.map((p) => p.actor)).toEqual(['system', 'system']);
     for (const role of ['ingestor', 'reconciler', 'withdrawals', 'webhooks'] as const) {
       await expect(
         as(role).query('UPDATE tenants SET withdrawals_paused_at = NULL WHERE id = $1', [

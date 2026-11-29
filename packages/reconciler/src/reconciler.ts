@@ -267,7 +267,9 @@ export class Reconciler {
         await sleep(200, signal);
         continue;
       }
-      seen.push(...page.events.flatMap((event) => understand(account, asset, event)));
+      // (An RPC that repeats itself says nothing new about ledgers that were compared.)
+      const fresh = page.events.filter((event) => event.ledger > from);
+      seen.push(...fresh.flatMap((event) => understand(account, asset, event)));
       cursor = page.cursor;
       const upTo = Math.min(page.scannedThrough, through);
       if (upTo <= from) continue;
