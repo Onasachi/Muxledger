@@ -247,7 +247,7 @@ async function main() {
     });
     system.useSigner(pool.account, operator.secret());
     const receiver = await system.receiver();
-    receiver.secret = await setWebhook(db, new SecretBox(system.config.encryptionKey), tenant.id, {
+    receiver.secret = await setWebhook(db, new SecretBox(system.config.encryptionKey!), tenant.id, {
       url: receiver.url,
     });
     const { key } = await createApiKey(db, {

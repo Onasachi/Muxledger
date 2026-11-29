@@ -146,6 +146,25 @@ export async function setWebhook(
   return `whsec_${secret.toString('base64url')}`;
 }
 
+/** Seals every webhook secret again, with the first key of the box. */
+export async function resealWebhookSecrets(db: Queryable, box: SecretBox): Promise<number> {
+  const { rows } = await db.query<{ id: string; current: Buffer | null; prev: Buffer | null }>(
+    `SELECT id, webhook_secret AS current, webhook_secret_prev AS prev FROM tenants
+      WHERE webhook_secret IS NOT NULL OR webhook_secret_prev IS NOT NULL`,
+  );
+  for (const { id, current, prev } of rows) {
+    const context = secretContext(id);
+    const again = (sealed: Buffer | null) => sealed && box.seal(box.open(sealed, context), context);
+    await db.query(
+      `UPDATE tenants SET webhook_secret = $2, webhook_secret_prev = $3
+        WHERE id = $1 AND webhook_secret IS NOT DISTINCT FROM $4
+          AND webhook_secret_prev IS NOT DISTINCT FROM $5`,
+      [id, again(current), again(prev), current, prev],
+    );
+  }
+  return rows.length;
+}
+
 /** Secrets to sign with: the current one first, then one being rotated out. */
 export async function webhookSecrets(
   db: Queryable,

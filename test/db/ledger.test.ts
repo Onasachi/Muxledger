@@ -50,6 +50,7 @@ import {
   recordReconciliation,
   redeliver,
   releaseWithdrawal,
+  resealWebhookSecrets,
   resolveAsset,
   restoreCustomer,
   resumeWithdrawals,
@@ -81,10 +82,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vi
 import { createDatabase, MIGRATIONS } from '../helpers/db.js';
 import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
 
+/** What services have. */
 let db: Database;
+/** What can do everything that Postgres allows. */
+let owner: Database;
+let webhooks: Database;
 let drop: () => Promise<void>;
 beforeAll(async () => {
-  ({ db, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, webhooks, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterAll(() => drop());
 
@@ -101,15 +106,15 @@ const move = (b: Books, from: string, to: string, amount: bigint) =>
 
 describe('migrations', () => {
   it('are idempotent and refuse edited files', async () => {
-    expect((await migrate(db, MIGRATIONS)).applied).toEqual([]);
-    await db.query(`UPDATE schema_migrations SET checksum = 'x'`);
-    await expect(migrate(db, MIGRATIONS)).rejects.toThrow('modified after it was applied');
-    await db.query('DELETE FROM schema_migrations');
-    await db.query(`DROP TABLE schema_migrations`);
+    expect((await migrate(owner, MIGRATIONS)).applied).toEqual([]);
+    await owner.query(`UPDATE schema_migrations SET checksum = 'x'`);
+    await expect(migrate(owner, MIGRATIONS)).rejects.toThrow('modified after it was applied');
+    await owner.query('DELETE FROM schema_migrations');
   });
 
   it('pin the database to one network', async () => {
-    await pinNetwork(db, 'Net A');
+    await pinNetwork(owner, 'Net A');
+    // Services look at it, and cannot change it.
     await pinNetwork(db, 'Net A');
     await expect(pinNetwork(db, 'Net B')).rejects.toThrow('belongs to "Net A"');
   });
@@ -212,7 +217,11 @@ describe('what the database itself refuses', () => {
     await b.deposit(c, 100n);
     await b.withdraw(c, 10n);
     await db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, 'test', 'test'));
-    await expect(db.query(sql)).rejects.toMatchObject({ code: '23000' });
+    await expect(owner.query(sql)).rejects.toMatchObject({ code: '23000' });
+    // And for services that is not even the question.
+    await expect(db.query(sql)).rejects.toMatchObject({
+      code: expect.stringMatching(/^(23000|42501)$/),
+    });
   });
 
   it('a second world account', async () => {
@@ -242,7 +251,7 @@ describe('what the database itself refuses', () => {
 describe('the database', () => {
   /** A statement that the application would never send. */
   const refuses = (sql: string, values: unknown[] = [], message?: string | RegExp) =>
-    expect(db.query(sql, values), sql).rejects.toThrow(message);
+    expect(owner.query(sql, values), sql).rejects.toThrow(message);
   const world = async (b: Books) => accountOf(b, 'world');
   const accountOf = async (b: Books, kind: string) =>
     (
@@ -427,6 +436,100 @@ describe('the database', () => {
     }
   });
 
+  it('does not let services do what they have no business doing', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 10n);
+    const denied = async (database: Database, sql: string) =>
+      expect(
+        await database.query(sql).then(
+          () => 'done',
+          (e) => e.code,
+        ),
+        sql,
+      ).toBe('42501');
+    const tables = (
+      await owner.query<{ name: string }>(
+        `SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' ORDER BY 1`,
+      )
+    ).rows.map((r) => r.name);
+    expect(tables.length).toBeGreaterThanOrEqual(20);
+    for (const table of tables) {
+      for (const database of [db, webhooks]) {
+        await denied(database, `TRUNCATE ${table}`);
+        await denied(database, `ALTER TABLE ${table} DISABLE TRIGGER USER`);
+        await denied(database, `DROP TABLE ${table}`);
+        await denied(database, `CREATE INDEX sneaky ON ${table} ((1))`);
+      }
+      if (!['unlisted_tokens', 'ignored_events'].includes(table)) {
+        await denied(db, `DELETE FROM ${table}`);
+      }
+      await denied(webhooks, `DELETE FROM ${table}`);
+      await denied(webhooks, `INSERT INTO ${table} DEFAULT VALUES`);
+    }
+    await denied(db, 'CREATE TABLE mine (id int)');
+    await denied(db, 'CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$');
+    await denied(db, `SET session_replication_role = replica`);
+    await denied(db, `COPY ledger_entries TO PROGRAM 'cat'`);
+    await denied(db, `UPDATE ledger_accounts SET balance = 0`);
+    await denied(db, `UPDATE ledger_accounts SET held = 0`);
+    await denied(db, `UPDATE ledger_accounts SET head = ''`);
+    await denied(db, `UPDATE deployment SET network_passphrase = 'x'`);
+    await denied(db, `UPDATE schema_migrations SET checksum = 'x'`);
+
+    // The dispatcher sees webhooks, and nothing of anybody's money.
+    for (const table of ['ledger_entries', 'ledger_accounts', 'customers', 'withdrawals']) {
+      await denied(webhooks, `SELECT 1 FROM ${table}`);
+    }
+    await denied(webhooks, 'SELECT operator_key_ref FROM tenants');
+    await denied(webhooks, `UPDATE tenants SET webhook_url = 'https://evil.example/'`);
+    await denied(webhooks, 'SELECT nonce_key FROM tenants');
+    await denied(webhooks, 'SELECT hash FROM api_keys');
+    expect((await b.reload(w)).status).toBe('pending');
+  });
+
+  it('gets its secrets sealed again when the key is changed', async () => {
+    const b = await Books.create(db);
+    const [old, fresh] = ['33'.repeat(32), '44'.repeat(32)];
+    await setWebhook(db, new SecretBox(old), b.tenant.id, { url: 'https://x.test/' });
+    await setWebhook(db, new SecretBox(old), b.tenant.id, {});
+    const before = await webhookSecrets(db, new SecretBox(old), b.tenant.id);
+    expect(before.secrets).toHaveLength(2);
+    // (Other tests have sealed theirs with other keys.)
+    const others = await db.query<{ id: string; a: Buffer | null; b: Buffer | null }>(
+      'SELECT id, webhook_secret AS a, webhook_secret_prev AS b FROM tenants WHERE id <> $1',
+      [b.tenant.id],
+    );
+    await db.query(
+      'UPDATE tenants SET webhook_secret = NULL, webhook_secret_prev = NULL WHERE id <> $1',
+      [b.tenant.id],
+    );
+    expect(await resealWebhookSecrets(db, new SecretBox(`${fresh},${old}`))).toBe(1);
+    expect(await webhookSecrets(db, new SecretBox(fresh), b.tenant.id)).toEqual(before);
+    await expect(webhookSecrets(db, new SecretBox(old), b.tenant.id)).rejects.toThrow();
+    for (const t of others.rows) {
+      await db.query(
+        'UPDATE tenants SET webhook_secret = $2, webhook_secret_prev = $3 WHERE id = $1',
+        [t.id, t.a, t.b],
+      );
+    }
+  });
+
+  it('lets the dispatcher do its work', async () => {
+    const b = await Books.create(db);
+    const box = new SecretBox('22'.repeat(32));
+    const secret = await setWebhook(db, box, b.tenant.id, { url: 'https://x.test/' });
+    await b.deposit(null, 1n);
+    const leased = await leaseOutbox(webhooks, { limit: 1_000, leaseSeconds: 60 });
+    const [item] = leased.filter((e) => e.tenantId === b.tenant.id);
+    expect((await webhookSecrets(webhooks, box, b.tenant.id)).secrets).toHaveLength(1);
+    expect(secret).toMatch(/^whsec_/);
+    await markAttemptFailed(webhooks, item!.id, { status: 500, error: 'x', retryInSeconds: 1 });
+    await markDelivered(webhooks, item!.id, 200);
+    for (const other of leased) await markDelivered(webhooks, other.id, 200);
+  });
+
   it('shows when an entry was changed behind its back', async () => {
     const b = await Books.create(db);
     const [x, y] = [await b.customer(), await b.customer()];
@@ -438,7 +541,7 @@ describe('the database', () => {
 
     // Somebody with all the rights that there are.
     const tamper = async (sql: string) => {
-      await db.tx(async (tx) => {
+      await owner.tx(async (tx) => {
         await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER USER');
         await tx.query(sql, [b.tenant.id]);
         await tx.query('ALTER TABLE ledger_entries ENABLE TRIGGER USER');
@@ -463,7 +566,7 @@ describe('the database', () => {
       )
       UPDATE ledger_entries e SET hash = chain.hash FROM chain WHERE chain.id = e.id`;
     expect(await tamper(rewrite)).toEqual(['the head of an account is its last entry']);
-    await db.tx(async (tx) => {
+    await owner.tx(async (tx) => {
       await tx.query('ALTER TABLE ledger_accounts DISABLE TRIGGER USER');
       await tx.query(
         `UPDATE ledger_accounts a SET head = (SELECT hash FROM ledger_entries e

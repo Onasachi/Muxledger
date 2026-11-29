@@ -6,6 +6,8 @@ export interface VaultTransitSignerOptions {
   token: string | (() => Promise<string>);
   /** Name of an `ed25519` transit key. */
   key: string;
+  /** Version of that key. The latest one when this starts, if not given. */
+  version?: number;
   mount?: string;
   namespace?: string;
   timeoutMs?: number;
@@ -16,10 +18,13 @@ export interface VaultTransitSignerOptions {
 export class VaultTransitSigner implements Ed25519Signer {
   readonly #options: VaultTransitSignerOptions;
   readonly #mount: string;
+  /** Rotating the key in Vault must not change who signs while we run. */
+  #version: number | undefined;
 
   constructor(options: VaultTransitSignerOptions) {
     this.#options = options;
     this.#mount = options.mount ?? 'transit';
+    this.#version = options.version;
   }
 
   async publicKey(): Promise<Uint8Array> {
@@ -29,16 +34,18 @@ export class VaultTransitSigner implements Ed25519Signer {
     if (body.data.type !== 'ed25519') {
       throw new Error(`vault key is ${body.data.type}, expected ed25519`);
     }
-    const version = body.data.keys[String(body.data.latest_version)];
-    if (!version) throw new Error('vault key has no latest version');
+    this.#version ??= body.data.latest_version;
+    const version = body.data.keys[String(this.#version)];
+    if (!version) throw new Error(`vault key has no version ${this.#version}`);
     return new Uint8Array(Buffer.from(version.public_key, 'base64'));
   }
 
   async sign(message: Uint8Array): Promise<Uint8Array> {
+    if (this.#version === undefined) await this.publicKey();
     const body = await this.#request<{ data: { signature: string } }>(
       'POST',
       `sign/${this.#key()}`,
-      { input: Buffer.from(message).toString('base64') },
+      { input: Buffer.from(message).toString('base64'), key_version: this.#version },
     );
     // vault:v<version>:<base64>
     const encoded = body.data.signature.split(':')[2];

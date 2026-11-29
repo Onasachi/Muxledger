@@ -10,6 +10,7 @@ import {
   listTenants,
   pauseWithdrawals,
   pinNetwork,
+  resealWebhookSecrets,
   resolveAsset,
   restoreCustomer,
   resumeWithdrawals,
@@ -298,6 +299,18 @@ export const webhookSet: Command = async (argv) => {
 export const webhookRotate: Command = async (argv) => {
   const { options, args } = parse(argv, { 'overlap-hours': { default: '24' } }, ['tenant']);
   await issueSecret(args.tenant, undefined, Number(options['overlap-hours']));
+};
+
+/**
+ * For changing MUXLEDGER_ENCRYPTION_KEY: put the new key in front of the old one, separated
+ * by a comma, everywhere; run this; take the old one out.
+ */
+export const encryptionRotate: Command = async (argv) => {
+  parse(argv, {}, []);
+  const box = new SecretBox(required(process.env, 'MUXLEDGER_ENCRYPTION_KEY'));
+  await withDatabase(async (db) => {
+    print(`sealed the secrets of ${await db.tx((tx) => resealWebhookSecrets(tx, box))} businesses`);
+  });
 };
 
 async function issueSecret(ref: string, url: string | undefined, overlapHours: number) {

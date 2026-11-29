@@ -1,5 +1,5 @@
 import { encodeMuxedContract } from '@muxledger/stellar';
-import type { Database, Queryable } from './db.js';
+import type { Queryable } from './db.js';
 
 export interface InvariantViolation {
   invariant: string;
@@ -270,7 +270,7 @@ async function wrongAddresses(db: Queryable, tenantId?: string): Promise<Invaria
  * later whether any of that has been changed: `<entry>:<hash>`.
  */
 export async function booksDigest(
-  db: Database,
+  db: Queryable,
   tenantId?: string,
   through?: string,
 ): Promise<string> {
@@ -296,14 +296,7 @@ export async function booksDigest(
 }
 
 /** The last entry before which none can appear any more. */
-function lastEntry(db: Database): Promise<string> {
-  return db.tx(async (tx) => {
-    // Waits for whoever is writing, and lets nobody start: but not for long.
-    await tx.query(`SET LOCAL lock_timeout = '5s'`);
-    await tx.query('LOCK TABLE ledger_entries IN SHARE MODE');
-    const { rows } = await tx.query<{ last: string }>(
-      'SELECT COALESCE(max(id), 0) AS last FROM ledger_entries',
-    );
-    return rows[0]!.last;
-  });
+async function lastEntry(db: Queryable): Promise<string> {
+  const { rows } = await db.query<{ last: string }>('SELECT last_settled_entry() AS last');
+  return rows[0]!.last;
 }

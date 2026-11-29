@@ -13,7 +13,7 @@ import { ConfigError, type Env, read, required } from './config.js';
  * Resolves where an operator key lives. The database holds the reference, never the key:
  *
  * - `aws-kms:<key id or ARN>`
- * - `vault:<mount>/<key>` (Vault or OpenBao transit; `VAULT_ADDR`, `VAULT_TOKEN`)
+ * - `vault:<mount>/<key>[@<version>]` (Vault or OpenBao transit; `VAULT_ADDR`, `VAULT_TOKEN`)
  * - `local:<ENV_VAR>` an `S...` seed in an environment variable, for development
  */
 export async function resolveSigner(
@@ -28,16 +28,20 @@ export async function resolveSigner(
     case 'aws-kms':
       return new VerifiedSigner(await AwsKmsSigner.create(rest));
     case 'vault': {
-      const slash = rest.lastIndexOf('/');
-      if (slash < 1) throw new ConfigError('vault key reference must be vault:<mount>/<key>');
+      const [path, version] = rest.split('@') as [string, string?];
+      const slash = path.lastIndexOf('/');
+      if (slash < 1 || (version !== undefined && !/^[1-9]\d*$/.test(version))) {
+        throw new ConfigError('vault key reference must be vault:<mount>/<key>[@<version>]');
+      }
       const namespace = read(env, 'VAULT_NAMESPACE');
       return new VerifiedSigner(
         new VaultTransitSigner({
           address: required(env, 'VAULT_ADDR'),
           // Read again for every call, so a rotated token file is picked up.
           token: async () => required(env, 'VAULT_TOKEN'),
-          mount: rest.slice(0, slash),
-          key: rest.slice(slash + 1),
+          mount: path.slice(0, slash),
+          key: path.slice(slash + 1),
+          ...(version !== undefined && { version: Number(version) }),
           ...(namespace && { namespace }),
         }),
       );

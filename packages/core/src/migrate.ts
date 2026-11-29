@@ -2,10 +2,13 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Database } from './db.js';
+import { applyGrants } from './grants.js';
 
 export interface MigrationResult {
   applied: string[];
   total: number;
+  /** Roles that were granted what they need. */
+  roles: string[];
 }
 
 /**
@@ -48,7 +51,7 @@ export async function migrate(db: Database, directory: string): Promise<Migratio
       });
       applied.push(name);
     }
-    return { applied, total: files.length };
+    return { applied, total: files.length, roles: await applyGrants(db) };
   });
   if (!result) throw new Error('another process is migrating');
   return result;
@@ -71,13 +74,17 @@ export async function assertMigrated(db: Database, directory: string): Promise<v
 
 /** Records the network on first use, and refuses any other one afterwards. */
 export async function pinNetwork(db: Database, networkPassphrase: string): Promise<void> {
-  await db.query('INSERT INTO deployment (network_passphrase) VALUES ($1) ON CONFLICT DO NOTHING', [
-    networkPassphrase,
-  ]);
-  const { rows } = await db.query<{ network_passphrase: string }>(
-    'SELECT network_passphrase FROM deployment',
-  );
-  const pinned = rows[0]!.network_passphrase;
+  const read = async () =>
+    (await db.query<{ network_passphrase: string }>('SELECT network_passphrase FROM deployment'))
+      .rows[0]?.network_passphrase;
+  let pinned = await read();
+  if (pinned === undefined) {
+    await db.query(
+      'INSERT INTO deployment (network_passphrase) VALUES ($1) ON CONFLICT DO NOTHING',
+      [networkPassphrase],
+    );
+    pinned = await read();
+  }
   if (pinned !== networkPassphrase) {
     throw new Error(`this database belongs to "${pinned}", not "${networkPassphrase}"`);
   }

@@ -14,11 +14,12 @@ Try everything on Testnet first. Nothing below differs on Mainnet except the val
 ## 1. Configure
 
 ```sh
-cp deploy/.env.example deploy/.env
+sh deploy/setup.sh
 ```
 
-Fill in the required section. Back up `MUXLEDGER_ENCRYPTION_KEY` separately from the database:
-without it, webhook secrets cannot be read and have to be set again.
+This writes `deploy/.env` with fresh secrets; set the network and what else you need. Back up
+`MUXLEDGER_ENCRYPTION_KEY` separately from the database: without it, webhook secrets cannot be read and
+have to be set again.
 
 Every variable can be given as `NAME_FILE=/path` instead, for Docker or Kubernetes secrets.
 
@@ -32,6 +33,22 @@ muxledger doctor
 
 `migrate` runs first; the rest starts when it is done. The database remembers which network it
 belongs to and refuses any other.
+
+Each service gets what it needs and no more:
+
+| Service       | Database                                       | Secrets                                    | Reaches                   |
+| ------------- | ---------------------------------------------- | ------------------------------------------ | ------------------------- |
+| `migrate`     | Owns the tables                                |                                            | Postgres                  |
+| `api`         | Adds; changes what may change; deletes nothing | None                                       | Postgres                  |
+| `ingestor`    | The same                                       | None                                       | Postgres, RPC             |
+| `reconciler`  | The same                                       | None                                       | Postgres, RPC             |
+| `withdrawals` | The same                                       | Operator key or access to it, fee accounts | Postgres, RPC, Vault, KMS |
+| `webhooks`    | Reads and updates webhooks                     | `MUXLEDGER_ENCRYPTION_KEY`                 | Postgres, the internet    |
+| `dashboard`   | None                                           | `DASHBOARD_SECRET`                         | `api`                     |
+| `pay`         | None                                           | None                                       | `api`, RPC                |
+
+Postgres has no way out of its network. No service can change or remove an entry of the ledger, or
+switch off the triggers that keep it: it does not have the rights.
 
 ## 3. Create the operator key
 
@@ -54,11 +71,11 @@ Put the credentials into `deploy/.env` and ask for its address:
 muxledger operator show vault:transit/muxledger-operator     # or aws-kms:<key id>
 ```
 
-| Reference                 |                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `vault:<mount>/<key>`     | Needs `VAULT_ADDR`, `VAULT_TOKEN`. Policy: `update` on `<mount>/sign/<key>`, `read` on `<mount>/keys/<key>`. |
-| `aws-kms:<key id or ARN>` | Default AWS credential chain. Permissions: `kms:GetPublicKey`, `kms:Sign`.                                   |
-| `local:<ENV_VAR>`         | A seed in the environment. Development only; refused on Mainnet.                                             |
+| Reference                 |                                                                                                                                                                                                |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vault:<mount>/<key>`     | Needs `VAULT_ADDR`, `VAULT_TOKEN`. Policy: `update` on `<mount>/sign/<key>`, `read` on `<mount>/keys/<key>`. `@2` at the end pins a version; otherwise it is the latest when a service starts. |
+| `aws-kms:<key id or ARN>` | Default AWS credential chain. Permissions: `kms:GetPublicKey`, `kms:Sign`.                                                                                                                     |
+| `local:<ENV_VAR>`         | A seed in the environment. Development only; refused on Mainnet.                                                                                                                               |
 
 ## 4. Deploy the pooled account
 
@@ -128,9 +145,10 @@ rate limits see the caller's address. The session cookie requires https;
 `DASHBOARD_INSECURE_COOKIE=true` is for trying things out on your own machine. People sign in to the
 dashboard with an API key, and can do what its scopes allow.
 
-Expose nothing to the internet that does not have to be. For the pay page, publish the path
-`/pay/` only, along with `/_next/static/`, and limit its rate in the proxy: every payment costs a few calls
-to your RPC.
+Expose nothing to the internet that does not have to be. The pay page is the only thing for strangers,
+so it runs on its own: `docker compose -f deploy/docker-compose.yml --profile pay up -d`, with
+`PUBLIC_PAY=true`, on `PAY_BIND`. Limit its rate in the proxy: every payment costs a few calls to your
+RPC.
 
 ## 7. Try it
 
@@ -166,7 +184,9 @@ pnpm build:ts
 node apps/muxledger/dist/main.js serve
 ```
 
-Node 22.12 or later, Postgres 15 or later.
+Node 22.12 or later, Postgres 15 or later. Run `migrate` as whoever owns the database, and services as
+`muxledger_app` and `muxledger_webhooks`: create these roles (`CREATE ROLE muxledger_app LOGIN PASSWORD ...`),
+and `migrate` grants them what they need, every time it runs.
 
 ## Upgrading
 
@@ -174,42 +194,52 @@ Back up, pull, `docker compose up -d --build`. Migrations run first. Services to
 one at a time: until it is its turn, an old one may refuse something that the new database does not
 allow, but it cannot do it.
 
+A deployment from before there were database roles has to create them once. Put `APP_DB_PASSWORD` and
+`WEBHOOKS_DB_PASSWORD` into `deploy/.env`, then:
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d postgres
+docker compose -f deploy/docker-compose.yml exec postgres sh /docker-entrypoint-initdb.d/10-roles.sh
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
 Contracts are not upgraded by this. `admin build upgrade` is an m-of-n operation and deserves its
 own review.
 
 ## Configuration
 
-| Variable                                              | Default           |                                                                               |
-| ----------------------------------------------------- | ----------------- | ----------------------------------------------------------------------------- |
-| `DATABASE_URL`                                        | required          | Postgres 15+, directly                                                        |
-| `DATABASE_POOL_SIZE`                                  | 20                | Per process                                                                   |
-| `STELLAR_RPC_URL`                                     | required          |                                                                               |
-| `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                            |
-| `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`            |                   | RPC with full history, for outages longer than the event window               |
-| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances are read                                                       |
-| `STELLAR_NETWORK_PASSPHRASE`                          | required          |                                                                               |
-| `MUXLEDGER_ENCRYPTION_KEY`                            | required          | 32 bytes, hex or base64                                                       |
-| `SUBMITTER`                                           | `none`            | `direct`, `relayer`, `none`                                                   |
-| `SUBMITTER_SECRET_KEYS`                               |                   | Comma separated                                                               |
-| `SUBMITTER_INCLUSION_FEE`                             | 10000             | Stroops                                                                       |
-| `RELAYER_URL`, `RELAYER_API_KEY`, `RELAYER_PLUGIN_ID` |                   |                                                                               |
-| `RELAYER_CONCURRENCY`                                 | 8                 |                                                                               |
-| `WITHDRAWAL_AUTH_TTL_LEDGERS`                         | 60                | How long a signature is valid, and so how long a lost payout takes to resolve |
-| `WITHDRAWAL_MAX_ATTEMPTS`                             | 3                 | Signatures before giving up                                                   |
-| `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`        |                   |                                                                               |
-| `INGEST_POLL_MS`                                      | 1000              |                                                                               |
-| `WATCH_UNLISTED_TOKENS`                               | true              | Count tokens that are not listed                                              |
-| `RECONCILE_INTERVAL_SECONDS`                          | 300               |                                                                               |
-| `WEBHOOK_ALLOW_HTTP`                                  | false             | For receivers on a private network                                            |
-| `PUBLIC_PAY`                                          | false             | Serve the hosted pay page's data                                              |
-| `RATE_LIMIT_PER_MINUTE`                               | 600               | Per API key, or per address without one                                       |
-| `TRUST_PROXY`                                         | false             | How many proxies are in front, or their addresses                             |
-| `HOST`, `PORT`                                        | 0.0.0.0, 8080     | API                                                                           |
-| `METRICS_PORT`                                        |                   | Prometheus metrics at `/metrics`                                              |
-| `LOG_LEVEL`                                           | info              | JSON logs                                                                     |
-| `DEPLOYER_SECRET_KEY`                                 |                   | CLI only: `account deploy`, `admin submit`                                    |
-| `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                | set in the image  | Where migrations and contract code are                                        |
-| `ALLOW_LOCAL_OPERATOR_KEY`                            | false             | Accept a `local:` operator key on Mainnet. Do not.                            |
+| Variable                                              | Default           |                                                                                                    |
+| ----------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                                        | required          | Postgres 15+, directly                                                                             |
+| `DATABASE_POOL_SIZE`                                  | 20                | Per process                                                                                        |
+| `STELLAR_RPC_URL`                                     | required          |                                                                                                    |
+| `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                                                 |
+| `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`            |                   | RPC with full history, for outages longer than the event window                                    |
+| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances are read, and where the chain is asked whether a payout happened                    |
+| `STELLAR_NETWORK_PASSPHRASE`                          | required          |                                                                                                    |
+| `MUXLEDGER_ENCRYPTION_KEY`                            | required          | 32 bytes, hex or base64; `webhooks` and the CLI only. Several, separated by commas, while rotating |
+| `SUBMITTER`                                           | `none`            | `direct`, `relayer`, `none`                                                                        |
+| `SUBMITTER_SECRET_KEYS`                               |                   | Comma separated                                                                                    |
+| `SUBMITTER_INCLUSION_FEE`                             | 10000             | Stroops                                                                                            |
+| `RELAYER_URL`, `RELAYER_API_KEY`, `RELAYER_PLUGIN_ID` |                   |                                                                                                    |
+| `RELAYER_CONCURRENCY`                                 | 8                 |                                                                                                    |
+| `WITHDRAWAL_AUTH_TTL_LEDGERS`                         | 60                | How long a signature is valid, and so how long a lost payout takes to resolve                      |
+| `WITHDRAWAL_MAX_ATTEMPTS`                             | 3                 | Signatures before giving up                                                                        |
+| `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`        |                   |                                                                                                    |
+| `INGEST_POLL_MS`                                      | 1000              |                                                                                                    |
+| `WATCH_UNLISTED_TOKENS`                               | true              | Record payments in tokens that are not listed                                                      |
+| `RECONCILE_INTERVAL_SECONDS`                          | 300               |                                                                                                    |
+| `WEBHOOK_ALLOW_HTTP`                                  | false             | For receivers on a private network                                                                 |
+| `PUBLIC_PAY`                                          | false             | Serve the hosted pay page's data                                                                   |
+| `RATE_LIMIT_PER_MINUTE`                               | 600               | Per API key, or per address without one                                                            |
+| `TRUST_PROXY`                                         | false             | How many proxies are in front, or their addresses                                                  |
+| `HOST`, `PORT`                                        | 0.0.0.0, 8080     | API                                                                                                |
+| `METRICS_PORT`                                        |                   | Prometheus metrics at `/metrics`                                                                   |
+| `LOG_LEVEL`                                           | info              | JSON logs                                                                                          |
+| `DEPLOYER_SECRET_KEY`                                 |                   | CLI only: `account deploy`, `admin submit`                                                         |
+| `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                | set in the image  | Where migrations and contract code are                                                             |
+| `ALLOW_LOCAL_OPERATOR_KEY`                            | false             | Accept a `local:` operator key on Mainnet. Do not.                                                 |
 
 Dashboard: `MUXLEDGER_API_URL`, `DASHBOARD_SECRET` (32 characters or more), `DASHBOARD_INSECURE_COOKIE`,
-and for the pay page `STELLAR_RPC_URL`, `STELLAR_RPC_HEADERS`.
+`DASHBOARD_PAGES` (`admin`, `pay`, or `all`), and for the pay page `STELLAR_RPC_URL`,
+`STELLAR_RPC_HEADERS`.

@@ -1,32 +1,41 @@
 # MuxLedger, self-hosted.
 #
-#   cp deploy/.env.example deploy/.env      and fill it in
+#   sh deploy/setup.sh                      writes deploy/.env with fresh secrets; fill in the rest
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #   docker compose -f deploy/docker-compose.yml run --rm cli doctor
 #
 # Every service runs from one image. They share nothing but the database, so each can be
-# restarted, or run twice, at any time.
+# restarted, or run twice, at any time. Each gets the secrets it needs and no others, and
+# only `migrate` gets to change tables.
 name: muxledger
 
-x-app: &app
-  image: muxledger:${MUXLEDGER_VERSION:-latest}
-  build:
-    context: ..
-    dockerfile: deploy/Dockerfile
-    target: app
+x-limits: &limits
   restart: unless-stopped
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   tmpfs: [/tmp]
+  mem_limit: ${SERVICE_MEMORY:-512m}
+  pids_limit: 200
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+x-app: &app
+  <<: *limits
+  image: muxledger:${MUXLEDGER_VERSION:-latest}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+    target: app
   extra_hosts: ["host.docker.internal:host-gateway"]
 
 x-env: &env
-  DATABASE_URL: postgres://muxledger:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/muxledger
+  DATABASE_URL: postgres://muxledger_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD}@postgres:5432/muxledger
+  DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
   STELLAR_RPC_URL: ${STELLAR_RPC_URL:?set STELLAR_RPC_URL}
   STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
   STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE:?set STELLAR_NETWORK_PASSPHRASE}
-  MUXLEDGER_ENCRYPTION_KEY: ${MUXLEDGER_ENCRYPTION_KEY:?set MUXLEDGER_ENCRYPTION_KEY}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   METRICS_PORT: "9090"
 
@@ -34,6 +43,7 @@ x-env: &env
 x-payout-env: &payout-env
   SUBMITTER: ${SUBMITTER:-none}
   SUBMITTER_SECRET_KEYS: ${SUBMITTER_SECRET_KEYS:-}
+  SUBMITTER_INCLUSION_FEE: ${SUBMITTER_INCLUSION_FEE:-10000}
   RELAYER_URL: ${RELAYER_URL:-}
   RELAYER_API_KEY: ${RELAYER_API_KEY:-}
   RELAYER_PLUGIN_ID: ${RELAYER_PLUGIN_ID:-}
@@ -51,6 +61,10 @@ x-proof-env: &proof-env
   RECONCILE_RPC_URL: ${RECONCILE_RPC_URL:-}
   RECONCILE_RPC_HEADERS: ${RECONCILE_RPC_HEADERS:-}
 
+x-webhook-env: &webhook-env
+  MUXLEDGER_ENCRYPTION_KEY: ${MUXLEDGER_ENCRYPTION_KEY:?set MUXLEDGER_ENCRYPTION_KEY}
+  WEBHOOK_ALLOW_HTTP: ${WEBHOOK_ALLOW_HTTP:-false}
+
 x-after-migration: &after-migration
   migrate:
     condition: service_completed_successfully
@@ -63,24 +77,39 @@ x-worker-health: &worker-health
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     restart: unless-stopped
     environment:
       POSTGRES_USER: muxledger
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: muxledger
-    volumes: ["postgres:/var/lib/postgresql/data"]
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      WEBHOOKS_DB_PASSWORD: ${WEBHOOKS_DB_PASSWORD:?set WEBHOOKS_DB_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./postgres-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+    # What the entrypoint needs to hand over to the postgres user, and nothing else.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 256m
+    pids_limit: 500
+    logging: *logging
+    networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U muxledger"]
+      test: ["CMD-SHELL", "pg_isready -U muxledger -h 127.0.0.1"]
       interval: 3s
       retries: 30
 
+  # The only one with the rights to change tables, for as long as that takes.
   migrate:
     <<: *app
     restart: "no"
     command: ["migrate"]
     environment:
-      <<: *env
+      DATABASE_URL: postgres://muxledger:${POSTGRES_PASSWORD}@postgres:5432/muxledger
+      STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
+    networks: [data]
     depends_on:
       postgres:
         condition: service_healthy
@@ -96,6 +125,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-false}
     # Loopback only. Put a TLS-terminating proxy in front to expose it.
     ports: ["${API_BIND:-127.0.0.1:8080}:8080"]
+    networks: [data, front]
     depends_on: *after-migration
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
@@ -110,6 +140,9 @@ services:
       <<: *env
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
+      INGEST_POLL_MS: ${INGEST_POLL_MS:-1000}
+      WATCH_UNLISTED_TOKENS: ${WATCH_UNLISTED_TOKENS:-true}
+    networks: [data, out]
     depends_on: *after-migration
     healthcheck: *worker-health
 
@@ -120,15 +153,20 @@ services:
       <<: [*env, *payout-env, *proof-env]
       WITHDRAWAL_AUTH_TTL_LEDGERS: ${WITHDRAWAL_AUTH_TTL_LEDGERS:-60}
       WITHDRAWAL_MAX_ATTEMPTS: ${WITHDRAWAL_MAX_ATTEMPTS:-3}
+    networks: [data, out]
     depends_on: *after-migration
     healthcheck: *worker-health
 
+  # Talks to strangers, so it can read webhooks and nothing else.
   webhooks:
     <<: *app
     command: ["serve", "--only", "webhooks"]
     environment:
-      <<: *env
-      WEBHOOK_ALLOW_HTTP: ${WEBHOOK_ALLOW_HTTP:-false}
+      <<: [*env, *webhook-env]
+      DATABASE_URL: postgres://muxledger_webhooks:${WEBHOOKS_DB_PASSWORD}@postgres:5432/muxledger
+      # Required of every service, not used by this one.
+      STELLAR_RPC_HEADERS: ""
+    networks: [data, out]
     depends_on: *after-migration
     healthcheck: *worker-health
 
@@ -138,36 +176,47 @@ services:
     environment:
       <<: [*env, *proof-env]
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
+    networks: [data, out]
     depends_on: *after-migration
     healthcheck: *worker-health
 
-  dashboard:
+  dashboard: &dashboard
+    <<: *limits
     image: muxledger-dashboard:${MUXLEDGER_VERSION:-latest}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
       target: dashboard
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp, "/app/apps/dashboard/.next/cache:uid=1000"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     environment:
+      DASHBOARD_PAGES: admin
       MUXLEDGER_API_URL: http://api:8080
-      STELLAR_RPC_URL: ${STELLAR_RPC_URL}
-      STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
       DASHBOARD_SECRET: ${DASHBOARD_SECRET:?set DASHBOARD_SECRET}
       DASHBOARD_INSECURE_COOKIE: ${DASHBOARD_INSECURE_COOKIE:-false}
     ports: ["${DASHBOARD_BIND:-127.0.0.1:3000}:3000"]
+    networks: [front]
     depends_on:
       api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
       interval: 15s
       timeout: 5s
       retries: 4
+
+  # The hosted pay page, for strangers: in a process of its own, without the session secret.
+  #   docker compose --profile pay up -d
+  pay:
+    <<: *dashboard
+    profiles: [pay]
+    environment:
+      DASHBOARD_PAGES: pay
+      MUXLEDGER_API_URL: http://api:8080
+      STELLAR_RPC_URL: ${STELLAR_RPC_URL}
+      STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
+    ports: ["${PAY_BIND:-127.0.0.1:3001}:3000"]
+    networks: [front, out]
 
   # docker compose run --rm cli <command>
   cli:
@@ -175,12 +224,19 @@ services:
     profiles: [tools]
     restart: "no"
     environment:
-      <<: [*env, *payout-env, *proof-env]
+      <<: [*env, *payout-env, *proof-env, *webhook-env]
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
-      WEBHOOK_ALLOW_HTTP: ${WEBHOOK_ALLOW_HTTP:-false}
+    networks: [data, out]
     depends_on: *after-migration
+
+networks:
+  # Postgres is here, and has no way out.
+  data:
+    internal: true
+  front:
+  out:
 
 volumes:
   postgres:

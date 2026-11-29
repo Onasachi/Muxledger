@@ -181,6 +181,11 @@ muxledger webhook rotate Acme
 
 Both secrets sign for 24 hours.
 
+### The encryption key has to be changed
+
+`MUXLEDGER_ENCRYPTION_KEY=<new>,<old>`, restart `webhooks`, `muxledger encryption rotate`, then take the
+old one out. Nothing is lost on the way.
+
 ### The operator key has to be rotated
 
 New key in KMS or Vault. Then, with the admins: `admin build add-signer`, sign, submit; `tenant

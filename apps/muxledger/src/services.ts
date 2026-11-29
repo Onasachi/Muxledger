@@ -219,6 +219,9 @@ const withdrawals: Service = async (ctx, signal) => {
 };
 
 const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
+  if (config.encryptionKey === null) {
+    throw new ConfigError('MUXLEDGER_ENCRYPTION_KEY is required to send webhooks');
+  }
   await new WebhookDispatcher({
     db,
     box: new SecretBox(config.encryptionKey),

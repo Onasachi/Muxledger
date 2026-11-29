@@ -7,6 +7,7 @@ export * from './crypto.js';
 export * from './customers.js';
 export * from './db.js';
 export * from './errors.js';
+export * from './grants.js';
 export * from './idempotency.js';
 export * from './ids.js';
 export * from './ingest.js';

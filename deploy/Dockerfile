@@ -3,7 +3,7 @@
 #   docker build -f deploy/Dockerfile --target app -t muxledger .
 #   docker build -f deploy/Dockerfile --target dashboard -t muxledger-dashboard .
 
-FROM node:24-alpine AS base
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /repo
 
@@ -38,7 +38,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm --filter @muxledger/dashboard build
 
 # ---------------------------------------------------------------- services and CLI
-FROM node:24-alpine AS app
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS app
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build --chown=root:root /out/app ./
@@ -51,7 +51,7 @@ ENTRYPOINT ["node", "--enable-source-maps", "dist/main.js"]
 CMD ["serve"]
 
 # ---------------------------------------------------------------- dashboard
-FROM node:24-alpine AS dashboard
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS dashboard
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 WORKDIR /app
 COPY --from=build-dashboard /repo/apps/dashboard/.next/standalone ./

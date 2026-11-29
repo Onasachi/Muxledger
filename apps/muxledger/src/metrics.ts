@@ -25,9 +25,12 @@ export class Metrics {
     ['tenant', 'asset'],
   );
 
-  constructor(db?: Database) {
+  /** @param services what runs here: the dispatcher alone may not read anything else */
+  constructor(db?: Database, services: readonly string[] = []) {
     collectDefaultMetrics({ register: this.registry });
-    if (db) this.#observe(db);
+    if (!db) return;
+    if (services.some((s) => s !== 'webhooks') || services.length === 0) this.#observe(db);
+    this.#observeOutbox(db);
   }
 
   #gauge(name: string, help: string, labelNames: string[]): Gauge {
@@ -38,21 +41,24 @@ export class Metrics {
     return new Counter({ name: `muxledger_${name}`, help, labelNames, registers: [this.registry] });
   }
 
-  /** Gauges read from the database on every scrape. */
+  /** A gauge that is read from the database on every scrape. */
+  #query(db: Database, name: string, help: string, sql: string, labelNames: string[] = []): void {
+    new Gauge({
+      name: `muxledger_${name}`,
+      help,
+      labelNames,
+      registers: [this.registry],
+      async collect() {
+        this.reset();
+        const { rows } = await db.query<{ value: string }>(sql);
+        for (const { value, ...labels } of rows) this.set(labels, Number(value));
+      },
+    });
+  }
+
   #observe(db: Database): void {
-    const query = (name: string, help: string, sql: string, labelNames: string[] = []) => {
-      new Gauge({
-        name: `muxledger_${name}`,
-        help,
-        labelNames,
-        registers: [this.registry],
-        async collect() {
-          this.reset();
-          const { rows } = await db.query<{ value: string }>(sql);
-          for (const { value, ...labels } of rows) this.set(labels, Number(value));
-        },
-      });
-    };
+    const query = (name: string, help: string, sql: string, labelNames: string[] = []) =>
+      this.#query(db, name, help, sql, labelNames);
     // ALERT when it grows: the RPC is stuck, and says that it is not.
     query(
       'chain_tip_age_seconds',
@@ -99,6 +105,10 @@ export class Metrics {
         WHERE status = 'suspense' GROUP BY tenant_id`,
       ['tenant'],
     );
+  }
+
+  #observeOutbox(db: Database): void {
+    const query = (name: string, help: string, sql: string) => this.#query(db, name, help, sql);
     query(
       'outbox_pending',
       'Webhooks not delivered yet',

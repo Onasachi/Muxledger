@@ -16,7 +16,8 @@ export interface Config {
   reconcileRpcUrl: string | null;
   reconcileRpcHeaders: Record<string, string>;
   networkPassphrase: string;
-  encryptionKey: string;
+  /** Only for services that send webhooks, and commands that set them up. */
+  encryptionKey: string | null;
   host: string;
   port: number;
   metricsPort: number | null;
@@ -88,7 +89,7 @@ export function loadConfig(env: Env = process.env): Config {
     reconcileRpcUrl: read(env, 'RECONCILE_RPC_URL') ?? null,
     reconcileRpcHeaders: headers(env, 'RECONCILE_RPC_HEADERS'),
     networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
-    encryptionKey: required(env, 'MUXLEDGER_ENCRYPTION_KEY'),
+    encryptionKey: read(env, 'MUXLEDGER_ENCRYPTION_KEY') ?? null,
     host: read(env, 'HOST') ?? '0.0.0.0',
     port: integer(env, 'PORT', 8080, 0, 65_535),
     metricsPort: read(env, 'METRICS_PORT') ? integer(env, 'METRICS_PORT', 9090, 0, 65_535) : null,

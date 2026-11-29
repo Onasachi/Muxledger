@@ -34,6 +34,7 @@ Set up a business
   key create <tenant> --name N --scopes read,write,withdraw [--expires-days D]
   key list <tenant> | key revoke <tenant> <key-id>
   webhook set <tenant> --url URL | webhook rotate <tenant>
+  encryption rotate                   seal secrets again, with the first key that is configured
 
 Operate
   verify [--against DIGEST]...        re-derive every balance; check that nothing was rewritten
@@ -93,6 +94,7 @@ const COMMANDS: Record<string, Command> = {
   'key revoke': tenants.keyRevoke,
   'webhook set': tenants.webhookSet,
   'webhook rotate': tenants.webhookRotate,
+  'encryption rotate': tenants.encryptionRotate,
   'account deploy': account.accountDeploy,
   'account show': account.accountShow,
   'account freeze': account.accountFreeze,
@@ -123,7 +125,7 @@ async function serve(argv: string[]): Promise<void> {
   await assertMigrated(db, config.migrationsDir);
   await pinNetwork(db, config.networkPassphrase);
 
-  const metrics = new Metrics(db);
+  const metrics = new Metrics(db, names);
   const metricsServer =
     config.metricsPort === null
       ? null

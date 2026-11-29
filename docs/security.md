@@ -67,8 +67,9 @@ Described in [architecture.md](architecture.md). What matters for security:
 - **Tenants share a database.** They are separated by every query and by composite foreign
   keys, not by database roles. Run separate deployments for businesses that must not trust
   each other's operators.
-- **Whoever can write to the database is trusted** up to the on-chain limits. Give the services
-  their own role and nobody else a writing one.
+- **Whoever can write to the database is trusted** up to the on-chain limits. Services have roles that can
+  neither change nor remove an entry, nor switch off triggers (`muxledger_app`), or that see nothing but
+  webhooks (`muxledger_webhooks`). Give nobody else a writing one.
 - **Reconciliation sees totals.** It proves that the pool holds what all customers together
   should own. It cannot tell that two customers were confused with each other; the unique
   keys and the model test are there for that.

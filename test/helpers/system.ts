@@ -352,7 +352,7 @@ export class System {
     const receiver = await this.receiver();
     receiver.secret = await setWebhook(
       this.db,
-      new SecretBox(this.config.encryptionKey),
+      new SecretBox(this.config.encryptionKey!),
       tenant.id,
       {
         url: receiver.url,

@@ -1,5 +1,6 @@
 import pg from 'pg';
 import type { TestProject } from 'vitest/node';
+import { createRoles } from '../helpers/db.js';
 
 const URL_ =
   process.env['TEST_DATABASE_URL'] ?? 'postgres://muxledger:muxledger@localhost:54329/muxledger';
@@ -21,5 +22,6 @@ export default async function setup(project: TestProject): Promise<void> {
   );
   await client.end();
   if (Number(rows[0]!.v) < 150_000) throw new Error('Postgres 15 or later is required');
+  await createRoles(URL_);
   project.provide('databaseUrl', URL_);
 }

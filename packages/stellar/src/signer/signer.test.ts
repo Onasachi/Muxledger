@@ -105,6 +105,45 @@ describe('VaultTransitSigner', () => {
     ]);
   });
 
+  it('keeps signing with the version it began with, or was told to use', async () => {
+    let latest = 2;
+    const used: unknown[] = [];
+    const answer = (url: string, init: RequestInit) => {
+      if (url.includes('/keys/')) {
+        const key = { public_key: Buffer.from(keypair.rawPublicKey()).toString('base64') };
+        return Response.json({
+          data: { type: 'ed25519', latest_version: latest, keys: { 1: key, 2: key, 3: key } },
+        });
+      }
+      used.push(JSON.parse(String(init.body)).key_version);
+      return Response.json({
+        data: { signature: `vault:v1:${Buffer.alloc(64).toString('base64')}` },
+      });
+    };
+    const signer = vault(answer);
+    await signer.sign(message);
+    latest = 3; // somebody rotates the key
+    await signer.publicKey();
+    await signer.sign(message);
+    const pinned = new VaultTransitSigner({
+      address: 'https://vault.test/',
+      token: 't',
+      key: 'op',
+      version: 1,
+      fetch: async (url, init) => answer(String(url), init!),
+    });
+    await pinned.sign(message);
+    expect(used).toEqual([2, 2, 1]);
+    const gone = new VaultTransitSigner({
+      address: 'https://vault.test/',
+      token: 't',
+      key: 'op',
+      version: 9,
+      fetch: async (url, init) => answer(String(url), init!),
+    });
+    await expect(gone.publicKey()).rejects.toThrow('no version 9');
+  });
+
   it('refuses other key types and reports HTTP errors', async () => {
     const aes = vault(() =>
       Response.json({ data: { type: 'aes256-gcm96', latest_version: 1, keys: {} } }),

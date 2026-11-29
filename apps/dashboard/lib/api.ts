@@ -1,6 +1,6 @@
 import 'server-only';
 import { type Customer, MuxLedger, MuxLedgerError } from '@muxledger/sdk';
-import { redirect } from 'next/navigation';
+import { redirect, unstable_rethrow } from 'next/navigation';
 import { cache } from 'react';
 import { sessionKey } from './session';
 
@@ -67,6 +67,7 @@ export async function attempt(
     }
     return { ok: await run(mux) };
   } catch (error) {
+    unstable_rethrow(error); // a redirect is thrown, too
     if (error instanceof MuxLedgerError) {
       if (error.status === 401) redirect('/login');
       return { error: error.message };
