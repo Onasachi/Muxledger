@@ -606,6 +606,61 @@ describe('the database', () => {
     }
   });
 
+  it('is not fooled by temporary tables that look like its own', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    await expect(as('ingestor').query('CREATE TEMPORARY TABLE mine (id int)')).rejects.toThrow(
+      'permission denied',
+    );
+    // Somebody may have been generous.
+    await owner.query(`DO $$ BEGIN
+      EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO muxledger_ingestor', current_database());
+    END $$`);
+    const before = await balanceOf(b, c.id);
+    // Temporary tables are looked for first, also by what runs with the owner's rights.
+    const shadow = (role: RoleName, table: string, like: string, then: string, values: unknown[]) =>
+      as(role).tx(async (tx) => {
+        await tx.query(`CREATE TEMPORARY TABLE ${table} ON COMMIT DROP AS ${like}`);
+        await tx.query(then, values);
+      });
+    // A balance that does not move when an entry is added.
+    await expect(
+      shadow(
+        'ingestor',
+        'ledger_accounts',
+        'SELECT * FROM public.ledger_accounts',
+        `INSERT INTO public.ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason)
+         SELECT tenant_id, gen_random_uuid(), id, 5, 0, 'adjust' FROM public.ledger_accounts
+          WHERE customer_id = $1`,
+        [c.id],
+      ),
+    ).rejects.toThrow();
+    // A payout that was confirmed by an event which does not exist.
+    await expect(
+      shadow(
+        'ingestor',
+        'chain_events',
+        `SELECT '${w.id}'::uuid AS withdrawal_id, '${b.tenant.id}'::uuid AS tenant_id, 'out' AS direction,
+                'settled' AS status, '${b.asset.id}'::uuid AS asset_id, 40::numeric AS amount,
+                5::bigint AS ledger_seq, 'fake' AS tx_hash`,
+        `UPDATE public.withdrawals SET status = 'confirmed', settled_ledger = 5, tx_hash = 'fake'
+          WHERE id = $1`,
+        [w.id],
+      ),
+    ).rejects.toThrow('was not seen on the chain');
+    expect(await balanceOf(b, c.id)).toEqual(before);
+    expect((await b.reload(w)).status).toBe('pending');
+    const { rows } = await owner.query<{ name: string }>(
+      `SELECT proname AS name FROM pg_proc p
+        WHERE pronamespace = 'public'::regnamespace AND prokind = 'f'
+          AND NOT COALESCE(array_to_string(proconfig, ',') LIKE '%pg_catalog, public, pg_temp%', false)
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')`,
+    );
+    expect(rows).toEqual([]);
+  });
+
   it('lets the dispatcher do its work', async () => {
     const b = await Books.create(db);
     const box = new SecretBox('22'.repeat(32));

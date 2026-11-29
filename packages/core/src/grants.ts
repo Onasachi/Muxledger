@@ -152,6 +152,14 @@ export async function applyGrants(db: Database): Promise<string[]> {
     `SELECT to_regprocedure('last_settled_entry()') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
+  // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.
+  // (If this is not the owner of the database, functions look there last, so it is not
+  // needed.)
+  await db
+    .query(`DO $$ BEGIN
+              EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+            END $$`)
+    .catch(() => {});
   for (const [service, role] of Object.entries(ROLES) as [Role, string][]) {
     if (!(await exists(db, role))) continue;
     await db.tx(async (tx) => {
