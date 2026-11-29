@@ -15,6 +15,7 @@ import {
   pinNetwork,
   rewindCursor,
   migrate as runMigrations,
+  spentBy,
   voidEvent,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
@@ -24,6 +25,7 @@ import {
   readContextRules,
   readContractInstance,
   readGuardians,
+  readNonce,
   readPayoutStatus,
   SimulationError,
 } from '@muxledger/stellar';
@@ -255,6 +257,12 @@ export const withdrawalUnpaid: Command = async (argv) => {
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
+    const { spent } = await readNonce(chain('reconcile').rpc, tenant.account, withdrawal.nonce);
+    if (spent && !(await spentBy(db, tenant.id, withdrawal.nonce))) {
+      throw new UsageError(
+        'the chain says that this payout was made, but its event was not read; use another RPC and rewind',
+      );
+    }
     const result = await db.tx((tx) =>
       declareUnpaid(tx, withdrawal, { actor: operator(), reason, despite }),
     );
@@ -328,6 +336,21 @@ export const doctor: Command = async (argv) => {
     );
   }
 
+  if (config.reconcileRpcUrl) {
+    await report('reconcile rpc', async () => {
+      const other = rpcFor(config, 'reconcile');
+      const network = await other.getNetwork();
+      assert(network.passphrase === networkPassphrase, `is on "${network.passphrase}"`);
+      const [mine, theirs] = await Promise.all([rpc.getLatestLedger(), other.getLatestLedger()]);
+      assert(Math.abs(mine - theirs) < 60, `is at ledger ${theirs}, the other at ${mine}`);
+      return `ledger ${theirs}`;
+    });
+  } else {
+    print(
+      '  note  reconcile rpc: RECONCILE_RPC_URL is not set; one RPC is believed about events and balances',
+    );
+  }
+
   if (config.submitter.kind === 'none') {
     print('  note  submitter: SUBMITTER is none; payouts are queued, not sent');
   }
@@ -335,6 +358,14 @@ export const doctor: Command = async (argv) => {
   await withDatabase(async (db) => {
     await report('database', async () => {
       await pinNetwork(db, networkPassphrase);
+      const { rows } = await db.query<{ name: string; all: boolean }>(
+        'SELECT rolname AS name, rolsuper AS all FROM pg_roles WHERE rolname = current_user',
+      );
+      if (rows[0]?.all) {
+        print(
+          `  note  database: ${rows[0].name} may do anything; services need less (muxledger_app)`,
+        );
+      }
       return 'reachable, pinned to this network';
     });
     for (const tenant of await listTenants(db).catch(() => [])) {

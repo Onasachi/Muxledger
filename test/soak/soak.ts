@@ -44,7 +44,7 @@ import {
   TransactionBuilder,
   xdr,
 } from '@stellar/stellar-sdk';
-import { createDatabase } from '../helpers/db.js';
+import { createDatabase, createRoles } from '../helpers/db.js';
 import { System } from '../helpers/system.js';
 
 const env = (name: string, fallback: string) => process.env[name] ?? fallback;
@@ -216,6 +216,7 @@ async function main() {
   });
   log(`pool ${pool.account}`);
 
+  await createRoles(DATABASE_URL);
   const { db, url, drop } = await createDatabase(DATABASE_URL);
   const system = await System.attach({
     rpcUrl: RPC_URL,

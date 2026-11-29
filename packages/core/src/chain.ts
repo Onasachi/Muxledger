@@ -461,9 +461,12 @@ export async function advanceCursor(
   const { rowCount } = await tx.query(
     `UPDATE ingest_cursor
         SET cursor = $4, ledger_seq = $5, polled_at = now(), error = NULL,
-            advanced_at = CASE WHEN latest_ledger IS DISTINCT FROM $6 THEN now()
+            -- A source that is behind does not turn the clock back.
+            advanced_at = CASE WHEN latest_ledger IS NULL OR latest_ledger < $6 THEN now()
                                ELSE advanced_at END,
-            latest_ledger = $6, latest_closed_at = $7
+            latest_closed_at = CASE WHEN latest_ledger IS NULL OR latest_ledger <= $6 THEN $7
+                                    ELSE latest_closed_at END,
+            latest_ledger = GREATEST(latest_ledger, $6)
       WHERE tenant_id = $1 AND stream = $2 AND cursor = $3`,
     [
       params.tenantId,

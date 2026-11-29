@@ -111,6 +111,19 @@ describe('a lock', () => {
 });
 
 describe('a listener', () => {
+  it('that is told to stop while it is still connecting lets go', async () => {
+    const closed = async (db: Database) =>
+      Promise.race([db.close().then(() => 'closed'), sleep(5_000).then(() => 'stuck')]);
+    for (const after of [0, 0, 1, 2, 5, 10, 20]) {
+      const db = open(2);
+      const stop = new AbortController();
+      for (let i = 0; i < 4; i++) db.listen(`test_stop_${i}`, () => {}, stop.signal);
+      if (after) await sleep(after);
+      stop.abort();
+      expect(await closed(db)).toBe('closed');
+    }
+  });
+
   it('comes back after its connection was lost, and does not use up the others', async () => {
     const db = open(1);
     const stop = new AbortController();

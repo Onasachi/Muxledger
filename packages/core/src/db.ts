@@ -141,6 +141,8 @@ export class Database implements Queryable {
               signal.removeEventListener('abort', done);
               resolve();
             };
+            // It may have been told to stop while it was connecting.
+            if (signal.aborted) return done();
             signal.addEventListener('abort', done, { once: true });
             client.on('error', done);
             client.on('end', done);

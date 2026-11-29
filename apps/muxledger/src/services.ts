@@ -242,7 +242,9 @@ const reconciler: Service = async (ctx, signal) => {
     );
   void digest();
   const daily = setInterval(digest, 86_400_000);
-  signal.addEventListener('abort', () => clearInterval(daily), { once: true });
+  // Not a reason to keep running.
+  daily.unref();
+  aborted(signal).then(() => clearInterval(daily));
   await new Reconciler({
     db,
     rpc: rpcFor(config, 'reconcile'),

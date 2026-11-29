@@ -9,7 +9,7 @@ import { sleep } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { Chain } from '../helpers/chain.js';
-import { MIGRATIONS } from '../helpers/db.js';
+import { createRoles, MIGRATIONS } from '../helpers/db.js';
 import { System } from '../helpers/system.js';
 
 const RPC_URL = process.env['TEST_RPC_URL'] ?? 'http://localhost:8000/rpc';
@@ -19,6 +19,7 @@ const SERVER =
 const PORT = Number(process.env['DEMO_PORT'] ?? 8090);
 
 async function freshDatabase(): Promise<{ db: Database; url: string }> {
+  await createRoles(SERVER);
   const admin = new pg.Client({ connectionString: SERVER });
   await admin.connect();
   await admin.query('DROP DATABASE IF EXISTS muxledger_demo WITH (FORCE)');

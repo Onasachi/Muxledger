@@ -22,28 +22,67 @@ pnpm test:all
 
 **The model test** (`test/db/model.test.ts`) is the one to trust most. It runs a small model of the
 chain beside the real books, does random things to both (deposits, transfers, payouts,
-signatures that land at any time until they expire, clawbacks, crashes in the middle of a batch,
-repeated delivery, operators giving up) and checks after every step that they agree and
-that nothing was paid twice. A second property has an RPC that loses payouts: nothing may be paid
-twice or refunded after it was paid, and reading the lost ledgers again must repair everything.
+signatures that land at any time until they expire, several in one transaction, clawbacks, crashes in
+the middle of a batch, repeated delivery, operators giving up) and checks after every step that they
+agree and that nothing was paid twice. Destinations and amounts are few, so that payouts look like each
+other. A second property has an RPC that loses payouts, and sometimes a deposit of the same amount, so
+that the balances agree: nothing may be paid twice or refunded after it was paid, and reading the
+lost ledgers again must repair everything. A third has an RPC that invents deposits: nothing may be paid
+out of them. The test fails if its random histories did not contain enough of what it is about.
 `MODEL_RUNS=2000 pnpm test:db` for a long one.
 
-It was checked against deliberate bugs, among them the original plan's rule for releasing holds. Each
-was found.
+**Roles.** The database tests and everything above them run as the role that services have
+(`muxledger_app`). What that role may not do is tested table by table.
+
+**Upgrade** (`upgrade.test.ts`): a database from before, with money and payouts in every state, through
+all migrations.
 
 **Chaos** (`test/integration/system.test.ts`), each on a real network, and each followed by a
-reconciliation: front-running, lost answers, a worker that dies after signing, payouts that never
-land, or land while believed dead, an RPC that is down, repeats itself, or loses events, an
-outage longer than the event window, killing the ingestor repeatedly, webhooks down, clawback, a
-stolen operator key.
+reconciliation: front-running, authorizations that ride along without being used, lost answers, a
+worker that dies after signing, payouts that never land, or land while believed dead, an RPC that is
+down, repeats itself, loses events or invents them, an outage longer than the event window, killing the
+ingestor repeatedly, webhooks down, clawback, a stolen operator key.
 
-**Restore** (`restore.test.ts`): an old backup with a payout that was made since, everything started
-at once, and then the runbook.
+**The chain** (`stellar.test.ts`): every claim about Protocol 30 that the code relies on, among them
+that a nonce is spent once, however often it is signed, and that a ledger which somebody has made
+hard to read is read.
+
+**Restore** (`restore.test.ts`): an old backup without a customer and a payout that were made since,
+everything started at once, and then the runbook.
 
 **Command line** (`cli.test.ts`): everything from an empty database to a moved threshold, with
 intents that were tampered with.
 
 **Vault** (`vault.test.ts`): a payout signed by a real Vault.
+
+**Contracts** (`cargo test`): attacks, and two properties over random histories; see
+[contracts/README.md](../contracts/README.md).
+
+## Breaking it on purpose
+
+Tests that pass prove little until they have been seen to fail. The core and its database rules were
+broken in 80 places, one at a time (a check left out, a comparison off by one, a wrong account, a
+trigger that looks away), and the tests run against each.
+
+Earlier versions of this page claimed more than was true: the first model test paid out about three
+times in sixty random histories, so most of what it was said to prove, it had hardly tried.
+
+## Large
+
+100,000 customers, 400,000 deposits, 800,000 entries, 200,000 reconciliations in one database. On a
+laptop that was busy with other things, with Postgres in a virtual machine (1.4 ms per round trip):
+
+| What                                       |          |
+| ------------------------------------------ | -------- |
+| Lists, searches, lookups, leases, status   | 1–10 ms  |
+| A transfer, a payout request, a settlement | 10–60 ms |
+| A deposit, in a batch of 200               | 10 ms    |
+| The proof that a payout waits for          | 15 ms    |
+| A reconciliation for the record            | 100 ms   |
+| `verify`                                   | 90 s     |
+
+The first try took 800 ms per deposit, because one lookup read the accounts of all customers. A test
+counts the rows that booking reads since then.
 
 ## The Relayer
 

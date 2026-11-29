@@ -15,8 +15,9 @@ out. That is what this does.
 - **Deposits** to a customer's address are credited within a second or so of the ledger closing.
 - **Transfers** between customers are instant and free.
 - **Payouts** to any `G`, `M`, `C` or `W` address, under limits enforced on-chain. A stolen server can
-  spend up to the limit and no more.
-- **Reconciliation** of books against chain, as of the same ledger. A mismatch stops payouts.
+  spend up to the limit in each window, and any one guardian can freeze the account.
+- **Reconciliation** of books against chain, as of the same ledger. Nothing is paid out before the books
+  were found to match, and a mismatch stops payouts.
 - **Webhooks**, signed and retried. A dashboard. A hosted pay page for wallets that do not know
   `W...` yet.
 

@@ -5,8 +5,8 @@
 #   docker compose -f deploy/docker-compose.yml run --rm cli doctor
 #
 # Every service runs from one image. They share nothing but the database, so each can be
-# restarted, or run twice, at any time. Each gets the secrets it needs and no others, and
-# only `migrate` gets to change tables.
+# restarted, or run twice, at any time. Each gets the secrets and the rights that it needs and
+# no others, and only `migrate` gets to change tables.
 name: muxledger
 
 x-limits: &limits
@@ -31,7 +31,6 @@ x-app: &app
   extra_hosts: ["host.docker.internal:host-gateway"]
 
 x-env: &env
-  DATABASE_URL: postgres://muxledger_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD}@postgres:5432/muxledger
   DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
   STELLAR_RPC_URL: ${STELLAR_RPC_URL:?set STELLAR_RPC_URL}
   STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
@@ -83,7 +82,11 @@ services:
       POSTGRES_USER: muxledger
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: muxledger
-      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD}
+      INGESTOR_DB_PASSWORD: ${INGESTOR_DB_PASSWORD:?set INGESTOR_DB_PASSWORD}
+      WITHDRAWALS_DB_PASSWORD: ${WITHDRAWALS_DB_PASSWORD:?set WITHDRAWALS_DB_PASSWORD}
+      RECONCILER_DB_PASSWORD: ${RECONCILER_DB_PASSWORD:?set RECONCILER_DB_PASSWORD}
       WEBHOOKS_DB_PASSWORD: ${WEBHOOKS_DB_PASSWORD:?set WEBHOOKS_DB_PASSWORD}
     volumes:
       - postgres:/var/lib/postgresql/data
@@ -119,6 +122,7 @@ services:
     command: ["serve", "--only", "api"]
     environment:
       <<: *env
+      DATABASE_URL: postgres://muxledger_api:${API_DB_PASSWORD}@postgres:5432/muxledger
       PUBLIC_PAY: ${PUBLIC_PAY:-false}
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
@@ -138,6 +142,7 @@ services:
     command: ["serve", "--only", "ingestor"]
     environment:
       <<: *env
+      DATABASE_URL: postgres://muxledger_ingestor:${INGESTOR_DB_PASSWORD}@postgres:5432/muxledger
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
       INGEST_POLL_MS: ${INGEST_POLL_MS:-1000}
@@ -151,6 +156,7 @@ services:
     command: ["serve", "--only", "withdrawals"]
     environment:
       <<: [*env, *payout-env, *proof-env]
+      DATABASE_URL: postgres://muxledger_withdrawals:${WITHDRAWALS_DB_PASSWORD}@postgres:5432/muxledger
       WITHDRAWAL_AUTH_TTL_LEDGERS: ${WITHDRAWAL_AUTH_TTL_LEDGERS:-60}
       WITHDRAWAL_MAX_ATTEMPTS: ${WITHDRAWAL_MAX_ATTEMPTS:-3}
     networks: [data, out]
@@ -164,8 +170,6 @@ services:
     environment:
       <<: [*env, *webhook-env]
       DATABASE_URL: postgres://muxledger_webhooks:${WEBHOOKS_DB_PASSWORD}@postgres:5432/muxledger
-      # Required of every service, not used by this one.
-      STELLAR_RPC_HEADERS: ""
     networks: [data, out]
     depends_on: *after-migration
     healthcheck: *worker-health
@@ -175,6 +179,7 @@ services:
     command: ["serve", "--only", "reconciler"]
     environment:
       <<: [*env, *proof-env]
+      DATABASE_URL: postgres://muxledger_reconciler:${RECONCILER_DB_PASSWORD}@postgres:5432/muxledger
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
     networks: [data, out]
     depends_on: *after-migration
@@ -225,6 +230,7 @@ services:
     restart: "no"
     environment:
       <<: [*env, *payout-env, *proof-env, *webhook-env]
+      DATABASE_URL: postgres://muxledger_app:${APP_DB_PASSWORD}@postgres:5432/muxledger
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { APP_ROLE, Database, migrate, WEBHOOKS_ROLE } from '@muxledger/core';
+import { Database, migrate, ROLES } from '@muxledger/core';
 import pg from 'pg';
 
 export const MIGRATIONS = fileURLToPath(new URL('../../deploy/migrations', import.meta.url));
@@ -9,7 +9,7 @@ export const MIGRATIONS = fileURLToPath(new URL('../../deploy/migrations', impor
 export async function createRoles(serverUrl: string): Promise<void> {
   const client = new pg.Client({ connectionString: serverUrl });
   await client.connect();
-  for (const role of [APP_ROLE, WEBHOOKS_ROLE]) {
+  for (const role of Object.values(ROLES)) {
     await client.query(`CREATE ROLE ${role} LOGIN`).catch((error: pg.DatabaseError) => {
       // Somebody else was faster.
       if (!['42710', '23505'].includes(error.code ?? '')) throw error;
@@ -28,14 +28,17 @@ export function asRole(url: string, role: string): string {
   return other.href;
 }
 
+export type RoleName = keyof typeof ROLES;
+
 /**
- * A migrated database of its own, dropped by `drop()`. `db` is what services have: if they
- * lack a right that they need, tests fail. `owner` may do everything.
+ * A migrated database of its own, dropped by `drop()`. `db` is what all services have
+ * together, `as` what one of them has: if they lack a right that they need, tests fail.
+ * `owner` may do everything.
  */
 export async function createDatabase(serverUrl: string): Promise<{
   db: Database;
   owner: Database;
-  webhooks: Database;
+  as: (role: RoleName) => Database;
   url: string;
   drop: () => Promise<void>;
 }> {
@@ -51,15 +54,22 @@ export async function createDatabase(serverUrl: string): Promise<{
   url.pathname = `/${name}`;
   const owner = new Database({ connectionString: url.href, max: 5 });
   await migrate(owner, MIGRATIONS);
-  const db = new Database({ connectionString: asRole(url.href, APP_ROLE), max: 20 });
-  const webhooks = new Database({ connectionString: asRole(url.href, WEBHOOKS_ROLE), max: 5 });
+  const open = new Map<RoleName, Database>();
+  const as = (role: RoleName) => {
+    const known = open.get(role);
+    if (known) return known;
+    const max = role === 'app' ? 20 : 10;
+    const db = new Database({ connectionString: asRole(url.href, ROLES[role]), max });
+    open.set(role, db);
+    return db;
+  };
   return {
-    db,
+    db: as('app'),
     owner,
-    webhooks,
+    as,
     url: url.href,
     drop: async () => {
-      await Promise.all([db.close(), owner.close(), webhooks.close()]);
+      await Promise.all([owner, ...open.values()].map((db) => db.close()));
       await admin(`DROP DATABASE ${name} WITH (FORCE)`);
     },
   };

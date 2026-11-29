@@ -10,7 +10,7 @@ umask 077
 secret() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 while IFS= read -r line; do
   case "$line" in
-    POSTGRES_PASSWORD= | APP_DB_PASSWORD= | WEBHOOKS_DB_PASSWORD= | MUXLEDGER_ENCRYPTION_KEY= | DASHBOARD_SECRET=)
+    POSTGRES_PASSWORD= | *_DB_PASSWORD= | MUXLEDGER_ENCRYPTION_KEY= | DASHBOARD_SECRET=)
       printf '%s%s\n' "$line" "$(secret)" ;;
     *) printf '%s\n' "$line" ;;
   esac

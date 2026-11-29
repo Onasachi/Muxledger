@@ -36,19 +36,21 @@ belongs to and refuses any other.
 
 Each service gets what it needs and no more:
 
-| Service       | Database                                       | Secrets                                    | Reaches                   |
-| ------------- | ---------------------------------------------- | ------------------------------------------ | ------------------------- |
-| `migrate`     | Owns the tables                                |                                            | Postgres                  |
-| `api`         | Adds; changes what may change; deletes nothing | None                                       | Postgres                  |
-| `ingestor`    | The same                                       | None                                       | Postgres, RPC             |
-| `reconciler`  | The same                                       | None                                       | Postgres, RPC             |
-| `withdrawals` | The same                                       | Operator key or access to it, fee accounts | Postgres, RPC, Vault, KMS |
-| `webhooks`    | Reads and updates webhooks                     | `MUXLEDGER_ENCRYPTION_KEY`                 | Postgres, the internet    |
-| `dashboard`   | None                                           | `DASHBOARD_SECRET`                         | `api`                     |
-| `pay`         | None                                           | None                                       | `api`, RPC                |
+| Service       | Database                                                            | Secrets                                    | Reaches                   |
+| ------------- | ------------------------------------------------------------------- | ------------------------------------------ | ------------------------- |
+| `migrate`     | Owns the tables                                                     |                                            | Postgres                  |
+| `api`         | Customers, transfers, payout requests. No proofs, keys or settings. | None                                       | Postgres                  |
+| `ingestor`    | Books what came from the chain. No proofs, no payout requests.      | None                                       | Postgres, RPC             |
+| `reconciler`  | Writes the proofs that payouts wait for, and no entries.            | None                                       | Postgres, RPC             |
+| `withdrawals` | Payouts and their signatures. No entries, no proofs.                | Operator key or access to it, fee accounts | Postgres, RPC, Vault, KMS |
+| `webhooks`    | Webhooks, and nothing else                                          | `MUXLEDGER_ENCRYPTION_KEY`                 | Postgres, the internet    |
+| `cli`         | All of this together, and settings                                  | What the commands need                     | Postgres, RPC             |
+| `dashboard`   | None                                                                | `DASHBOARD_SECRET`                         | `api`                     |
+| `pay`         | None                                                                | None                                       | `api`, RPC                |
 
 Postgres has no way out of its network. No service can change or remove an entry of the ledger, or
-switch off the triggers that keep it: it does not have the rights.
+switch off the triggers that keep it: it does not have the rights. Whoever takes over the one that reads
+the chain can invent deposits, but not the proof without which nothing is paid.
 
 ## 3. Create the operator key
 
@@ -185,8 +187,10 @@ node apps/muxledger/dist/main.js serve
 ```
 
 Node 22.12 or later, Postgres 15 or later. Run `migrate` as whoever owns the database, and services as
-`muxledger_app` and `muxledger_webhooks`: create these roles (`CREATE ROLE muxledger_app LOGIN PASSWORD ...`),
-and `migrate` grants them what they need, every time it runs.
+`muxledger_api`, `muxledger_ingestor`, `muxledger_withdrawals`, `muxledger_reconciler` and
+`muxledger_webhooks`, or everything in one process as `muxledger_app`. Create the roles
+(`CREATE ROLE muxledger_app LOGIN PASSWORD ...`), and `migrate` grants them what they need, every time it
+runs.
 
 ## Upgrading
 
@@ -194,8 +198,8 @@ Back up, pull, `docker compose up -d --build`. Migrations run first. Services to
 one at a time: until it is its turn, an old one may refuse something that the new database does not
 allow, but it cannot do it.
 
-A deployment from before there were database roles has to create them once. Put `APP_DB_PASSWORD` and
-`WEBHOOKS_DB_PASSWORD` into `deploy/.env`, then:
+A deployment from before there were database roles has to create them once. Put the `..._DB_PASSWORD`
+of `deploy/.env.example` into `deploy/.env`, then:
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d postgres

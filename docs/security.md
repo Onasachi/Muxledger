@@ -23,6 +23,7 @@ The software is self-hosted. Its vendor holds no key and no funds, and cannot re
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A MuxLedger server, completely  | One rolling window of payouts per payout rule, and another as each one passes, until somebody freezes the account. Authorizations signed meanwhile stay valid for up to half a year. | On-chain limits. Any one guardian can freeze. Afterwards the key has to leave every rule. An unexpected outflow alerts, unless the attacker controls that too: alert on chain events from somewhere else. |
 | The operator key                | The same                                                                                                                                                                             | The breaker trips at the first transfer MuxLedger did not send. Admins remove the signer.                                                                                                                 |
+| The ingestor, completely        | Invented balances, and payouts that stop                                                                                                                                             | Payouts wait for a proof that only the reconciler can write                                                                                                                                               |
 | The database, writing           | False balances, which a following payout can turn into one window of real money                                                                                                      | The same limits, and reconciliation. `verify` re-derives every balance and its reasons, and compares with an earlier digest.                                                                              |
 | The database, reading           | Customer references, addresses, balances. Signed authorizations that are still valid, which pay only who was going to be paid anyway.                                                | Keys and webhook secrets are not in there in usable form                                                                                                                                                  |
 | An API key with `withdraw`      | Payouts from customers' balances, up to the limits. It can also resume after the breaker tripped.                                                                                    | Scopes, limits, and giving that scope to one backend only                                                                                                                                                 |
@@ -67,9 +68,9 @@ Described in [architecture.md](architecture.md). What matters for security:
 - **Tenants share a database.** They are separated by every query and by composite foreign
   keys, not by database roles. Run separate deployments for businesses that must not trust
   each other's operators.
-- **Whoever can write to the database is trusted** up to the on-chain limits. Services have roles that can
-  neither change nor remove an entry, nor switch off triggers (`muxledger_app`), or that see nothing but
-  webhooks (`muxledger_webhooks`). Give nobody else a writing one.
+- **Whoever can write to the database is trusted** up to the on-chain limits. Each service has a role that can
+  neither change nor remove an entry, nor switch off triggers, and that can do what that service does and
+  no more. Give nobody else a writing one.
 - **Reconciliation sees totals.** It proves that the pool holds what all customers together
   should own. It cannot tell that two customers were confused with each other; the unique
   keys and the model test are there for that.
@@ -98,7 +99,11 @@ Described in [architecture.md](architecture.md). What matters for security:
 
 ## How this was tested
 
-See [testing.md](testing.md). In particular: a thief lands a customer's signed payout first; a
-worker dies between signing and sending; answers get lost; the RPC drops, repeats or hides
-events; the issuer claws back; the operator key is used behind MuxLedger's back. After each,
-the books must equal the chain.
+See [testing.md](testing.md). In particular: a thief lands a customer's signed payout first, or lets
+another authorization ride along with it; a worker dies between signing and sending; answers get lost;
+the RPC drops, repeats, hides or invents events, and hides a lost payout behind a lost deposit; an old
+backup is started; the issuer claws back; the operator key is used behind MuxLedger's back; admins try
+to lock the account. After each, the books must equal the chain.
+
+Four reviews of the code by the same kind of author that wrote it found what is fixed here. That is not
+an audit.

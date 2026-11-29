@@ -46,6 +46,7 @@ import {
   pauseWithdrawals,
   pinNetwork,
   post,
+  ROLES,
   recordOutcome,
   recordReconciliation,
   redeliver,
@@ -79,17 +80,17 @@ import {
 } from '@muxledger/stellar';
 import { nativeToScVal, SorobanDataBuilder } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
-import { createDatabase, MIGRATIONS } from '../helpers/db.js';
+import { createDatabase, MIGRATIONS, type RoleName } from '../helpers/db.js';
 import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
 
 /** What services have. */
 let db: Database;
 /** What can do everything that Postgres allows. */
 let owner: Database;
-let webhooks: Database;
+let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 beforeAll(async () => {
-  ({ db, owner, webhooks, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterAll(() => drop());
 
@@ -492,51 +493,89 @@ describe('the database', () => {
     const c = await b.customer();
     await b.deposit(c, 100n);
     const w = await b.withdraw(c, 10n);
-    const denied = async (database: Database, sql: string) =>
+    const denied = async (role: RoleName, sql: string) =>
       expect(
-        await database.query(sql).then(
-          () => 'done',
-          (e) => e.code,
-        ),
-        sql,
+        await as(role)
+          .query(sql)
+          .then(
+            () => 'done',
+            (e) => e.code,
+          ),
+        `${role}: ${sql}`,
       ).toBe('42501');
+    const roles = Object.keys(ROLES) as RoleName[];
     const tables = (
       await owner.query<{ name: string }>(
         `SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' ORDER BY 1`,
       )
     ).rows.map((r) => r.name);
     expect(tables.length).toBeGreaterThanOrEqual(20);
-    for (const table of tables) {
-      for (const database of [db, webhooks]) {
-        await denied(database, `TRUNCATE ${table}`);
-        await denied(database, `ALTER TABLE ${table} DISABLE TRIGGER USER`);
-        await denied(database, `DROP TABLE ${table}`);
-        await denied(database, `CREATE INDEX sneaky ON ${table} ((1))`);
+    const pruned: Partial<Record<RoleName, string[]>> = {
+      app: ['unlisted_tokens', 'ignored_events'],
+      ingestor: ['ignored_events'],
+    };
+    for (const role of roles) {
+      for (const table of tables) {
+        await denied(role, `TRUNCATE ${table}`);
+        await denied(role, `ALTER TABLE ${table} DISABLE TRIGGER USER`);
+        await denied(role, `DROP TABLE ${table}`);
+        if (!pruned[role]?.includes(table)) await denied(role, `DELETE FROM ${table}`);
       }
-      if (!['unlisted_tokens', 'ignored_events'].includes(table)) {
-        await denied(db, `DELETE FROM ${table}`);
+      await denied(role, 'CREATE TABLE mine (id int)');
+      await denied(role, 'CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$');
+      await denied(role, 'SET session_replication_role = replica');
+      await denied(role, `COPY outbox TO PROGRAM 'cat'`);
+      await denied(role, 'UPDATE ledger_entries SET amount = 1');
+      for (const column of ['balance = 0', 'held = 0', `head = ''`]) {
+        await denied(role, `UPDATE ledger_accounts SET ${column}`);
       }
-      await denied(webhooks, `DELETE FROM ${table}`);
-      await denied(webhooks, `INSERT INTO ${table} DEFAULT VALUES`);
+      await denied(role, `UPDATE deployment SET network_passphrase = 'x'`);
+      await denied(role, `UPDATE schema_migrations SET checksum = 'x'`);
     }
-    await denied(db, 'CREATE TABLE mine (id int)');
-    await denied(db, 'CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$');
-    await denied(db, `SET session_replication_role = replica`);
-    await denied(db, `COPY ledger_entries TO PROGRAM 'cat'`);
-    await denied(db, `UPDATE ledger_accounts SET balance = 0`);
-    await denied(db, `UPDATE ledger_accounts SET held = 0`);
-    await denied(db, `UPDATE ledger_accounts SET head = ''`);
-    await denied(db, `UPDATE deployment SET network_passphrase = 'x'`);
-    await denied(db, `UPDATE schema_migrations SET checksum = 'x'`);
 
-    // The dispatcher sees webhooks, and nothing of anybody's money.
-    for (const table of ['ledger_entries', 'ledger_accounts', 'customers', 'withdrawals']) {
-      await denied(webhooks, `SELECT 1 FROM ${table}`);
+    // Who has the operator's trust with what.
+    const others = (...allowed: RoleName[]) => roles.filter((r) => !allowed.includes(r));
+    for (const role of others('app', 'reconciler')) {
+      // The proof that payouts wait for.
+      await denied(role, 'UPDATE books_proofs SET ledger_seq = 999999');
+      await denied(role, 'INSERT INTO books_proofs DEFAULT VALUES');
+      await denied(role, 'INSERT INTO reconciliations DEFAULT VALUES');
     }
-    await denied(webhooks, 'SELECT operator_key_ref FROM tenants');
-    await denied(webhooks, `UPDATE tenants SET webhook_url = 'https://evil.example/'`);
-    await denied(webhooks, 'SELECT nonce_key FROM tenants');
-    await denied(webhooks, 'SELECT hash FROM api_keys');
+    for (const role of others('app')) {
+      await denied(role, 'INSERT INTO api_keys DEFAULT VALUES');
+      await denied(role, `UPDATE api_keys SET scopes = '{withdraw}'`);
+      await denied(role, 'UPDATE api_keys SET revoked_at = NULL');
+      await denied(role, 'INSERT INTO tenants DEFAULT VALUES');
+      await denied(role, `UPDATE tenants SET webhook_url = 'https://evil.example/'`);
+      await denied(role, `UPDATE tenants SET operator_key_ref = 'local:X'`);
+      await denied(role, 'UPDATE tenants SET pause_on_alert = false');
+      await denied(role, 'UPDATE assets SET enabled = true');
+      await denied(role, 'INSERT INTO assets DEFAULT VALUES');
+      await denied(role, `UPDATE withdrawals SET destination = 'G'`);
+    }
+    for (const role of others('app', 'ingestor')) {
+      await denied(role, 'INSERT INTO chain_events DEFAULT VALUES');
+      await denied(role, 'UPDATE ingest_cursor SET ledger_seq = 1');
+    }
+    for (const role of others('app', 'ingestor', 'withdrawals')) {
+      await denied(role, 'INSERT INTO withdrawal_attempts DEFAULT VALUES');
+      await denied(role, `UPDATE withdrawal_attempts SET state = 'dead'`);
+    }
+    for (const role of others('app', 'api')) {
+      await denied(role, 'INSERT INTO withdrawals DEFAULT VALUES');
+      await denied(role, 'INSERT INTO transfers DEFAULT VALUES');
+      await denied(role, 'SELECT nonce_key FROM tenants');
+      await denied(role, 'SELECT hash FROM api_keys');
+    }
+    for (const role of others('app', 'webhooks')) {
+      await denied(role, 'SELECT webhook_secret FROM tenants');
+    }
+    for (const role of ['withdrawals', 'reconciler', 'webhooks'] as const) {
+      await denied(role, 'INSERT INTO ledger_entries DEFAULT VALUES');
+    }
+    for (const table of ['ledger_entries', 'ledger_accounts', 'customers', 'withdrawals']) {
+      await denied('webhooks', `SELECT 1 FROM ${table}`);
+    }
     expect((await b.reload(w)).status).toBe('pending');
   });
 
@@ -572,13 +611,17 @@ describe('the database', () => {
     const box = new SecretBox('22'.repeat(32));
     const secret = await setWebhook(db, box, b.tenant.id, { url: 'https://x.test/' });
     await b.deposit(null, 1n);
-    const leased = await leaseOutbox(webhooks, { limit: 1_000, leaseSeconds: 60 });
+    const leased = await leaseOutbox(as('webhooks'), { limit: 1_000, leaseSeconds: 60 });
     const [item] = leased.filter((e) => e.tenantId === b.tenant.id);
-    expect((await webhookSecrets(webhooks, box, b.tenant.id)).secrets).toHaveLength(1);
+    expect((await webhookSecrets(as('webhooks'), box, b.tenant.id)).secrets).toHaveLength(1);
     expect(secret).toMatch(/^whsec_/);
-    await markAttemptFailed(webhooks, item!.id, { status: 500, error: 'x', retryInSeconds: 1 });
-    await markDelivered(webhooks, item!.id, 200);
-    for (const other of leased) await markDelivered(webhooks, other.id, 200);
+    await markAttemptFailed(as('webhooks'), item!.id, {
+      status: 500,
+      error: 'x',
+      retryInSeconds: 1,
+    });
+    await markDelivered(as('webhooks'), item!.id, 200);
+    for (const other of leased) await markDelivered(as('webhooks'), other.id, 200);
   });
 
   it('shows when an entry was changed behind its back', async () => {
@@ -2355,6 +2398,26 @@ describe('ingestion', () => {
       [b.tenant.id],
     );
     expect(await advance(1_013 + 17_280)).toBe(true);
+  });
+
+  it('is not thrown off by a source that is behind', async () => {
+    const b = await Books.create(db);
+    const sink = ledgerSink(db, b.tenant.id);
+    const poll = async (ledger: number, latestLedger: number, latestClosedAt: Date) => {
+      const { cursor, tokens } = await sink.target();
+      const to = endOfLedgerCursor(ledger);
+      const done = { from: cursor, to, ledger, latestLedger, latestClosedAt, tokens, events: [] };
+      expect(await sink.commit(done)).toBe(true);
+      return getCursor(db, b.tenant.id, 'main');
+    };
+    const now = new Date('2026-11-29T12:00:00Z');
+    await poll(1_001, 1_019, now);
+    // History comes from somewhere else, and that is far behind.
+    const behind = await poll(1_002, 1_005, new Date('2026-11-29T11:00:00Z'));
+    expect(behind).toMatchObject({ latestLedger: 1_019, latestClosedAt: now });
+    // The first one is asked again. A minute has not passed, but nothing is wrong.
+    const back = await poll(1_003, 1_030, new Date('2026-11-29T12:00:10Z'));
+    expect(back.latestLedger).toBe(1_030);
   });
 
   it('remembers when the chain last moved', async () => {

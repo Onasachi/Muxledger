@@ -5,7 +5,8 @@ import {
   createApiKey,
   createAsset,
   createTenant,
-  type Database,
+  Database,
+  ROLES,
   SecretBox,
   setWebhook,
   type Tenant,
@@ -18,7 +19,7 @@ import type { Config } from '../../apps/muxledger/src/config.js';
 import { Metrics } from '../../apps/muxledger/src/metrics.js';
 import { runServices, type ServiceName } from '../../apps/muxledger/src/services.js';
 import { Chain, type TestAsset, type TestPool } from './chain.js';
-import { createDatabase, MIGRATIONS } from './db.js';
+import { asRole, createDatabase, MIGRATIONS } from './db.js';
 
 /** An RPC proxy that can be told to misbehave. */
 export class ChaosRpc {
@@ -210,6 +211,7 @@ export class System {
   #receivers: Receiver[] = [];
   #port = 0;
   readonly signers = new Map<string, LocalSigner>();
+  readonly #databases = new Map<ServiceName, Database>();
 
   private constructor(
     readonly chain: Chain,
@@ -373,28 +375,46 @@ export class System {
     if (this.#running) throw new Error('already running');
     const logger = pino({ level: this.config.logLevel });
     this.#stop = new AbortController();
-    this.#running = runServices(
-      services,
-      {
-        config: this.config,
-        db: this.db,
-        logger,
-        metrics: new Metrics(),
-        signerFor: async (tenant) => {
-          const signer = this.signers.get(tenant.account);
-          if (!signer) throw new Error('no signer');
-          return signer;
-        },
-      },
-      this.#stop.signal,
-    );
+    const { signal } = this.#stop;
+    this.#running = Promise.all(
+      services.map((service) =>
+        runServices(
+          [service],
+          {
+            config: this.config,
+            db: this.#databaseOf(service),
+            logger,
+            metrics: new Metrics(),
+            signerFor: async (tenant) => {
+              const signer = this.signers.get(tenant.account);
+              if (!signer) throw new Error('no signer');
+              return signer;
+            },
+          },
+          signal,
+        ),
+      ),
+    ).then(() => {});
     this.#running.catch(() => {});
+  }
+
+  /** Each service has the rights that it has in production, and no others. */
+  #databaseOf(service: ServiceName): Database {
+    const known = this.#databases.get(service);
+    if (known) return known;
+    const connectionString = asRole(this.config.databaseUrl, ROLES[service]);
+    const db = new Database({ connectionString, max: 15, limits: true });
+    this.#databases.set(service, db);
+    return db;
   }
 
   async stop(): Promise<void> {
     this.#stop?.abort();
     await this.#running;
     this.#running = null;
+    const databases = [...this.#databases.values()];
+    this.#databases.clear();
+    await Promise.all(databases.map((db) => db.close()));
   }
 
   async onChain(business: Business, asset: TestAsset): Promise<bigint> {

@@ -18,19 +18,23 @@ import {
 import { encodeMuxedContract } from '@muxledger/stellar';
 import pino from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
-import { createDatabase } from '../helpers/db.js';
+import { createDatabase, type RoleName } from '../helpers/db.js';
 import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
 
 const PASSPHRASE = 'Test Network';
 let db: Database;
 let drop: () => Promise<void>;
+/** What the API itself has. */
+let apiDb: Database;
 let app: ApiServer;
 const logs: string[] = [];
 
 beforeAll(async () => {
-  ({ db, drop } = await createDatabase(inject('databaseUrl')));
+  let as: (role: RoleName) => Database;
+  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
+  apiDb = as('api');
   app = await buildServer({
-    db,
+    db: apiDb,
     networkPassphrase: PASSPHRASE,
     logger: pino({ level: 'info' }, { write: (line: string) => void logs.push(line) }),
     rateLimitPerMinute: 100_000,
@@ -509,7 +513,7 @@ describe('operations', () => {
       return r.json().status;
     };
     const impatient = await buildServer({
-      db,
+      db: apiDb,
       networkPassphrase: PASSPHRASE,
       logger: pino({ level: 'silent' }),
       reconcileStaleMs: 1,
@@ -770,7 +774,7 @@ describe('robustness', () => {
 
   it('limits the request rate per key', async () => {
     const limited = await buildServer({
-      db,
+      db: apiDb,
       networkPassphrase: PASSPHRASE,
       logger: pino({ level: 'silent' }),
       rateLimitPerMinute: 3,
@@ -791,7 +795,7 @@ describe('robustness', () => {
 describe('limits', () => {
   const server = (options: Partial<Parameters<typeof buildServer>[0]> = {}) =>
     buildServer({
-      db,
+      db: apiDb,
       networkPassphrase: PASSPHRASE,
       logger: pino({ level: 'silent' }),
       rateLimitPerMinute: 4,
@@ -987,7 +991,7 @@ describe('public pay information', () => {
 
   it('is off by default', async () => {
     const closed = await buildServer({
-      db,
+      db: apiDb,
       networkPassphrase: PASSPHRASE,
       logger: pino({ level: 'silent' }),
     });
