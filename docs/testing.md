@@ -38,10 +38,23 @@ gives deposits to somebody else, makes up two that cancel out, or leaves some ou
 the strength of that, and somebody has to be told. Then the database roles of the services, in the hands of
 whoever took one over, trying what they should not.
 
-**Failovers** (`failover.test.ts`). A database that has forgotten a signature: a payout that was made, or
-still can be, must not be refunded.
+**Takeovers** (`takeover.test.ts`). Whoever took over the ingestor or the API has its role in the database,
+and the other services and the second RPC are honest: entries that are left out so that totals stay as they
+are, events that are planted, hidden in the future, or said to have moved nothing. Nothing may be paid, and
+whatever can be planted can be undone.
 
-**Corrections** (`corrections.test.ts`): what operators undo, and what that leaves behind.
+**Failovers** (`failover.test.ts`). A database that has forgotten a signature: a payout that was made, or
+still can be, must not be refunded. And one that is older than what the chain remembers, with an RPC that
+leaves out what was paid since: it must not be paid again either.
+
+**Corrections** (`corrections.test.ts`): what operators undo, and what that leaves behind. **Ways out**
+(`ways-out.test.ts`): whatever an RPC got wrong, in whatever order the commands are used, they have to lead
+back to books that are right, and nobody is credited twice. **Chaos** (`chaos.test.ts`): random lies, and an
+operator who corrects things at random, rightly or wrongly. `verify` has to be content all the time, and in
+the end there has to be a way back. `CHAOS_RUNS=300` for a long one.
+
+**Legitimate** (`legitimate.test.ts`): what happens on a chain, with the rights that each service has.
+Nothing may be refused.
 
 **Verify** (`verify.test.ts`): with the triggers out of the way, `verify` has to find what they would have
 refused, and whatever was changed about an entry.
@@ -52,7 +65,7 @@ integration tests run each service as its own. What a role may not do is tested 
 **Upgrade** (`upgrade.test.ts`): a database from before, with money and payouts in every state, and one with
 entries from before they had an order, through all migrations.
 
-**Chaos** (`test/integration/system.test.ts`), each on a real network, and each followed by a
+**The whole system** (`test/integration/system.test.ts`), each on a real network, and each followed by a
 reconciliation: front-running, authorizations that ride along without being used, lost answers, a
 worker that dies after signing, payouts that never land, or land while believed dead, an RPC that is
 down, repeats itself, loses events, invents them or gives them to somebody else, an outage longer than the
@@ -63,7 +76,8 @@ that a nonce is spent once, however often it is signed, and that a ledger which 
 hard to read is read.
 
 **Restore** (`restore.test.ts`): an old backup without a customer and a payout that were made since,
-everything started at once, and then the runbook.
+everything started at once, and then the runbook. `old-backup.test.ts` waits until the chain has forgotten
+the nonce of the payout as well, which takes a quarter of an hour on a local network: `TEST_OLD_BACKUP=1`.
 
 **Command line** (`cli.test.ts`): everything from an empty database to a moved threshold, with
 intents that were tampered with.

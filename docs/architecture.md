@@ -62,13 +62,16 @@ to zero. Account kinds, per asset:
 | Balance when an asset is added | world          | suspense      | `opening`    |
 | Correction by an operator      | any but world  | any but world | `adjust`     |
 | An event that never happened   | whoever had it | world         | `void`       |
+| What they had spent of it      | customer       | suspense      | `repayment`  |
 
 Postgres enforces this, not the application: triggers reject a transaction that does not
 balance, any update or delete of an entry, and any direct write to a balance or a hold. An
 available balance below zero violates a check constraint. `world` moves only for what came from the
 chain; a deposit is credited once, to the customer whose ID its event has, and in full; a withdrawal is
-only confirmed by an event on its terms; and nothing that says where money came from can be deleted.
-Each service has a role of its own, and can write the entries that are its business.
+only confirmed by an event on its terms; and nothing that says where money came from can be deleted. A
+transaction is about one thing, and what happened has all of its entries when it is committed, or it is not
+committed: leaving out two halves that cancel out would leave every total as it is. Each service has a role
+of its own, and can write the entries that are its business.
 `muxledger verify` derives everything again without relying on those triggers, in both
 directions: every event, payout, transfer and fee has its entries, and every entry has its reason.
 
@@ -125,8 +128,9 @@ The rule everything follows: **once a signature exists, only the chain decides.*
    cannot work fails here, quickly and with a reason. Of several payout rules for a token, the
    first whose limits allow the payout is used. Nothing is signed while ingestion is behind,
    because what it has not seen yet may be a reason not to pay, nor before the books were
-   **proven against the chain** (below) through everything the payout can be paid from: money that a
-   wrong RPC made up, or gave to somebody else, is noticed before it can leave.
+   **proven against the chain** (below) through everything the payout can be paid from, and within the last
+   hundred ledgers: money that a wrong RPC made up, or gave to somebody else, is noticed before it can
+   leave.
 3. It builds `transfer(pool, destination, amount)` with the payout's nonce and an expiry a few
    minutes away, has the operator key sign it, and **commits the signed authorization** before
    anything leaves the process. A payout has one nonce, derived from its account and idempotency
@@ -155,13 +159,15 @@ remembers a spent nonce for about a day. If MuxLedger was down for longer, nobod
 more, and the payout waits for a human (`withdrawal unpaid`).
 
 And should all of that fail, because a database lost its last seconds or somebody started an old
-backup: the second signature has the same nonce as the first, and the chain refuses it.
+backup: the second signature has the same nonce as the first, and the chain refuses it. It remembers the
+nonce for a day. What was paid before that is among the events, and all but the last hundred ledgers of those
+were compared with the chain before anything is signed.
 
 That protects from paying twice, not from refunding what was paid. So a payout that this database does not
-know to be signed fails only if the chain says that its nonce was not spent, ingestion has got to that
-ledger, and no signature that was forgotten can still be valid. A database that was restored or took over
-shows it (another cluster, another timeline, or ingestion far behind), and then giving up takes as long as
-signatures live.
+know to be signed fails only if the chain says that its nonce was not spent, the books were found right not
+long before that, for the same reason, and no signature that was forgotten can still be valid. A database
+that was restored or took over shows it (another cluster, timeline, database or table, or ingestion far
+behind), and then giving up takes as long as signatures live, and as RPCs can be behind.
 
 ## Reconciliation
 
@@ -179,7 +185,9 @@ reports a difference.
 That the totals are equal does not say that the books are right. They stay equal if a deposit is credited
 to the wrong customer, or if two events are made up that cancel out. So the reconciler also reads the
 **events** up to L, from its own RPC, and compares each with the one that was booked: transaction, parties,
-amount, ID. What was compared is settled: the database accepts no event for those ledgers any more.
+amount, ID, and the nonces that it spent, which say whose payout it was. What was compared is settled: the
+database accepts no event for those ledgers any more. And what is booked in ledgers that have not come yet is
+a difference at once.
 
 A payout is signed only when both were found right at or after the last movement in the books at the moment
 it was requested. Everything it can be paid from is in there.
@@ -196,7 +204,9 @@ which cannot have closed yet is not followed.
 
 A reconciliation mismatch or an unexpected outflow pauses a tenant's payouts; for the latter the database
 sees to it, whoever books it. So can a human. While paused, nothing new is signed and nothing signed is
-sent again. Deposits, transfers and reads continue. Only a human resumes.
+sent again. Deposits, transfers and reads continue. Only a human resumes, and only over what they have
+seen: whoever resumes says which pause they mean. While the books are wrong, or while more is promised to
+customers than there is, that takes the command line.
 
 ## Webhooks
 

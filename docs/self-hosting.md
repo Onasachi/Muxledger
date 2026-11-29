@@ -213,37 +213,38 @@ own review.
 
 ## Configuration
 
-| Variable                                              | Default           |                                                                                                              |
-| ----------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `DATABASE_URL`                                        | required          | Postgres 15+, directly                                                                                       |
-| `DATABASE_POOL_SIZE`                                  | 20                | Per process                                                                                                  |
-| `STELLAR_RPC_URL`                                     | required          |                                                                                                              |
-| `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                                                           |
-| `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`            |                   | RPC with full history, for outages longer than the event window                                              |
-| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`          | `STELLAR_RPC_URL` | Where balances and events are read a second time, and whether a payout happened. Another provider.           |
-| `STELLAR_NETWORK_PASSPHRASE`                          | required          |                                                                                                              |
-| `MUXLEDGER_ENCRYPTION_KEY`                            | required          | 32 bytes, hex or base64; `webhooks` and the CLI only. Several, separated by commas, while rotating           |
-| `SUBMITTER`                                           | `none`            | `direct`, `relayer`, `none`                                                                                  |
-| `SUBMITTER_SECRET_KEYS`                               |                   | Comma separated                                                                                              |
-| `SUBMITTER_INCLUSION_FEE`                             | 10000             | Stroops                                                                                                      |
-| `RELAYER_URL`, `RELAYER_API_KEY`, `RELAYER_PLUGIN_ID` |                   |                                                                                                              |
-| `RELAYER_CONCURRENCY`                                 | 8                 |                                                                                                              |
-| `WITHDRAWAL_AUTH_TTL_LEDGERS`                         | 60                | How long a signature is valid, and so how long a lost payout takes to resolve                                |
-| `WITHDRAWAL_MAX_ATTEMPTS`                             | 3                 | Signatures before giving up                                                                                  |
-| `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`        |                   |                                                                                                              |
-| `INGEST_POLL_MS`                                      | 1000              |                                                                                                              |
-| `WATCH_UNLISTED_TOKENS`                               | true              | Record payments in tokens that are not listed                                                                |
-| `RECONCILE_INTERVAL_SECONDS`                          | 300               | Payouts are checked when they are requested. This is how long a wrong balance can stand until it is noticed. |
-| `WEBHOOK_ALLOW_HTTP`                                  | false             | For receivers on a private network                                                                           |
-| `PUBLIC_PAY`                                          | false             | Serve the hosted pay page's data                                                                             |
-| `RATE_LIMIT_PER_MINUTE`                               | 600               | Per API key, or per address without one                                                                      |
-| `TRUST_PROXY`                                         | false             | How many proxies are in front, or their addresses                                                            |
-| `HOST`, `PORT`                                        | 0.0.0.0, 8080     | API                                                                                                          |
-| `METRICS_PORT`                                        |                   | Prometheus metrics at `/metrics`                                                                             |
-| `LOG_LEVEL`                                           | info              | JSON logs                                                                                                    |
-| `DEPLOYER_SECRET_KEY`                                 |                   | CLI only: `account deploy`, `admin submit`                                                                   |
-| `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                | set in the image  | Where migrations and contract code are                                                                       |
-| `ALLOW_LOCAL_OPERATOR_KEY`                            | false             | Accept a `local:` operator key on Mainnet. Do not.                                                           |
+| Variable                                                       | Default           |                                                                                                                  |
+| -------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                                                 | required          | Postgres 15+, directly                                                                                           |
+| `DATABASE_POOL_SIZE`                                           | 20                | Per process                                                                                                      |
+| `STELLAR_RPC_URL`                                              | required          |                                                                                                                  |
+| `STELLAR_RPC_HEADERS`                                          |                   | JSON object, sent to that URL only                                                                               |
+| `BACKFILL_RPC_URL`, `BACKFILL_RPC_HEADERS`                     |                   | RPC with full history, for outages longer than the event window                                                  |
+| `RECONCILE_RPC_URL`, `RECONCILE_RPC_HEADERS`                   | `STELLAR_RPC_URL` | Where balances, events and transactions are read a second time, and whether a payout happened. Another provider. |
+| `RECONCILE_BACKFILL_RPC_URL`, `RECONCILE_BACKFILL_RPC_HEADERS` |                   | The same for what `RECONCILE_RPC_URL` has no more. Another provider than `BACKFILL_RPC_URL`.                     |
+| `STELLAR_NETWORK_PASSPHRASE`                                   | required          |                                                                                                                  |
+| `MUXLEDGER_ENCRYPTION_KEY`                                     | required          | 32 bytes, hex or base64; `webhooks` and the CLI only. Several, separated by commas, while rotating               |
+| `SUBMITTER`                                                    | `none`            | `direct`, `relayer`, `none`                                                                                      |
+| `SUBMITTER_SECRET_KEYS`                                        |                   | Comma separated                                                                                                  |
+| `SUBMITTER_INCLUSION_FEE`                                      | 10000             | Stroops                                                                                                          |
+| `RELAYER_URL`, `RELAYER_API_KEY`, `RELAYER_PLUGIN_ID`          |                   |                                                                                                                  |
+| `RELAYER_CONCURRENCY`                                          | 8                 |                                                                                                                  |
+| `WITHDRAWAL_AUTH_TTL_LEDGERS`                                  | 60                | How long a signature is valid, and so how long a lost payout takes to resolve                                    |
+| `WITHDRAWAL_MAX_ATTEMPTS`                                      | 3                 | Signatures before giving up                                                                                      |
+| `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`                 |                   |                                                                                                                  |
+| `INGEST_POLL_MS`                                               | 1000              |                                                                                                                  |
+| `WATCH_UNLISTED_TOKENS`                                        | true              | Record payments in tokens that are not listed                                                                    |
+| `RECONCILE_INTERVAL_SECONDS`                                   | 300               | Payouts are checked when they are requested. This is how long a wrong balance can stand until it is noticed.     |
+| `WEBHOOK_ALLOW_HTTP`                                           | false             | For receivers on a private network                                                                               |
+| `PUBLIC_PAY`                                                   | false             | Serve the hosted pay page's data                                                                                 |
+| `RATE_LIMIT_PER_MINUTE`                                        | 600               | Per API key, or per address without one                                                                          |
+| `TRUST_PROXY`                                                  | false             | How many proxies are in front, or their addresses                                                                |
+| `HOST`, `PORT`                                                 | 0.0.0.0, 8080     | API                                                                                                              |
+| `METRICS_PORT`                                                 |                   | Prometheus metrics at `/metrics`                                                                                 |
+| `LOG_LEVEL`                                                    | info              | JSON logs                                                                                                        |
+| `DEPLOYER_SECRET_KEY`                                          |                   | CLI only: `account deploy`, `admin submit`                                                                       |
+| `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                         | set in the image  | Where migrations and contract code are                                                                           |
+| `ALLOW_LOCAL_OPERATOR_KEY`                                     | false             | Accept a `local:` operator key on Mainnet. Do not.                                                               |
 
 Dashboard: `MUXLEDGER_API_URL`, `DASHBOARD_SECRET` (32 characters or more), `DASHBOARD_INSECURE_COOKIE`,
 `DASHBOARD_PAGES` (`admin`, `pay`, or `all`), and for the pay page `STELLAR_RPC_URL`,

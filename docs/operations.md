@@ -51,49 +51,56 @@ muxledger account extend C...  # contracts that are archived come back when used
 
 1. `GET /v1/reconciliation`: which asset, how much, in which direction, since which ledger. `detail.events`
    names the events that only one side has, also if the totals agree; one that the two disagree about is
-   there twice. Look them up on an explorer, to find out which side is wrong.
+   there twice (if it looks the same, they disagree about the nonces that it spent). Look them up on an
+   explorer, to find out which side is wrong.
 2. `muxledger verify`. If it reports anything, the ledger contradicts itself: somebody wrote to
    the database, or it was restored. Stop here and find out.
 3. **The chain has less than the books.** Something left that was not ingested.
    **The chain has more.** Something arrived that was not ingested.
    Either way, compare the pool's transfers on an explorer with the entries around the last
    ledger that reconciled.
-4. If an event is missing (`not_in_books`), the RPC did not serve it. Point `STELLAR_RPC_URL` at another
-   provider and read again:
-
-   ```sh
-   muxledger rewind Acme --to-ledger <last ledger that reconciled> --reason "INC-12"
-   ```
-
-   What was booked before is recognised; what was missed is booked; payouts that were frozen
-   settle.
-5. If an event was booked that the explorer does not have (`not_on_chain`), the RPC made it up, or got it
-   wrong. The chain is asked again, through `RECONCILE_RPC_URL`, before anything is undone:
+4. If an event was booked that the explorer does not have (`not_on_chain`), the RPC made it up, or got it
+   wrong. Point `STELLAR_RPC_URL` at another provider. The chain is asked again, through
+   `RECONCILE_RPC_URL`, before anything is undone:
 
    ```sh
    muxledger event void Acme <event id> --direction in --reason "INC-12"
    ```
 
    A customer who was credited pays it back as far as they still can; the rest is a negative balance in
-   suspense. The business is told (`event.voided`). Payouts of that customer that are queued have to be
-   cancelled first. Those that are signed already are named: they are not signed again, and when their
-   signatures have expired, `withdrawal fail` takes the money back. A payout that never happened can be
-   undone once its signature has expired; its amount comes back into suspense, and its fee stays with you
-   until you give it back (`adjust`). If the chain has something else in that place, `rewind` to before it
-   afterwards. If the
+   suspense, and they owe it. The business is told (`event.voided`). Payouts that the customer could not
+   have afforded are named, and not made any more, until that is paid back. Cancel them (step 7). A payout
+   that never happened can be undone once its signature has expired, or if it was made somewhere else; its
+   amount comes back into suspense, and its fee stays with you until you give it back (`adjust`). If the
    explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something was
    undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
-   and `rewind` to before it.
+   and step 5. A customer who had spent it is not credited twice.
+5. If an event is missing (`not_in_books`), the RPC did not serve it, or served something else, which you
+   have undone. Read again:
+
+   ```sh
+   muxledger rewind Acme --to-ledger <last ledger that reconciled> --reason "INC-12"
+   ```
+
+   What was booked before is recognised; what was missed is booked; payouts that were frozen
+   settle. It refuses while your two RPCs do not agree on where the chain is.
 6. If the books of an asset have never matched, not even once, although all events are right, it was
    listed with a wrong opening balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
-7. `muxledger reconcile Acme`. When it says ok: `muxledger withdrawals resume Acme`. It refuses while the
-   books are wrong.
+7. `muxledger reconcile Acme`. When it says ok, cancel the payouts that `event void` has named, with
+   `muxledger withdrawal fail`. (Those that are signed: when their signatures have expired.) What they held
+   is paid back.
+8. `muxledger withdrawals resume Acme` says why payouts were stopped, and since when. If that is what you
+   have just dealt with, say so: `--seen <time>`. It refuses while the books are wrong, and while more is
+   promised to customers than there is: suspense is short of what was spent and never came. Somebody has to
+   bear that (`adjust`), or you insist (`--despite-shortfall yes`), and whoever asks last is not paid.
 
 ### Events cannot be compared
 
-The reconciler's log says `events after ledger N cannot be compared`, and payouts wait. Its RPC does not
-have these ledgers any more: the reconciler did not run for a week, or an old backup was restored. With
-`BACKFILL_RPC_URL` it looks there. If no RPC has them, somebody has to say so:
+The reconciler's log says `events after ledger N cannot be compared`, or `does not have transaction`, and
+payouts wait. Its RPC does not have these ledgers any more: the reconciler did not run for a week, or an old
+backup was restored. With `RECONCILE_BACKFILL_RPC_URL` it looks there. (Not at `BACKFILL_RPC_URL`, which is
+where the events have come from, unless there is no `RECONCILE_RPC_URL` either.) If no RPC has them, somebody
+has to say so:
 
 ```sh
 muxledger event accept Acme --asset USDC --through-ledger N --reason "INC-14, compared with the explorer"
@@ -125,7 +132,7 @@ muxledger admin submit stop.json
 ```
 
 Make a new key, add the tokens again with `admin build add-token`, and `admin build unfreeze`. The
-shortfall sits in suspense as a negative balance until you decide who bears it:
+shortfall sits in suspense as a negative balance, and payouts stay stopped, until you decide who bears it:
 
 ```sh
 muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --reason "INC-13"
@@ -140,6 +147,7 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                              |
 | `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                  |
 | `pending`   | nothing                                          | Paused, or the service does not run, or its money was undone (`event void`): cancel it                                               |
+| `pending`   | `money left on terms that fit this payout`       | It was made before it was known here. `withdrawal fail` says how to book it as what it is.                                           |
 | `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                    |
 | `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or ingestion was far behind. It fails when nothing that was forgotten can be valid any more. |
 | `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                         |
@@ -149,8 +157,9 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | `submitted` | `money left on terms that fit this payout`       | See below                                                                                                                            |
 | `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                                                            |
 
-A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. A
-`submitted` one cannot, because its signature is out. Wait until it expires.
+A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. That needs books
+that were found to match the chain within the last hundred ledgers, because only then is it certain that it
+was not made. A `submitted` one cannot be cancelled, because its signature is out. Wait until it expires.
 
 **Never pay a `submitted` payout some other way.** It can still happen.
 
@@ -168,14 +177,14 @@ from you: `--despite <event id>`. Then the payout is made again, unless you canc
 
 ### Ingestion stopped
 
-| Error                                                |                                                                                                                           |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `cannot decode event`                                | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder. |
-| cursor has left the RPC's window                     | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                            |
-| `is not what it was when it was booked`              | One of two answers of your RPCs was wrong. Find out which on an explorer. If it was the first, `event void` and `rewind`. |
-| `was compared with the chain, and has no event`      | Your RPCs left something out before, all of them. `rewind` to before that ledger.                                         |
-| `cannot have closed yet`, `served event ... between` | The RPC is on another network, or makes things up. Use another one, and `rewind` to the last ledger that reconciled.      |
-| HTTP errors                                          | The RPC. Deposits are late, not lost.                                                                                     |
+| Error                                                |                                                                                                                                                                                           |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cannot decode event`                                | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder.                                                                 |
+| cursor has left the RPC's window                     | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                                                                                            |
+| `is not what it was when it was booked`              | One of two answers of your RPCs was wrong. Find out which on an explorer. If it was the first, `event void` (if it was booked by another name, that is said last), and ingestion goes on. |
+| `was compared with the chain, and has no event`      | Your RPCs left something out before, all of them, or named it differently. `rewind` to before that ledger. What is then there twice, by two names, the reconciler says.                   |
+| `cannot have closed yet`, `served event ... between` | The RPC is on another network, or makes things up. Use another one, and `rewind` to the last ledger that reconciled.                                                                      |
+| HTTP errors                                          | The RPC. Deposits are late, not lost.                                                                                                                                                     |
 
 ### A customer says their deposit is missing
 
@@ -260,24 +269,27 @@ chain has not.
    With a `--key`, asking twice charges once.
 
    **Until that is done these customers have money on the books that they have already received.**
-   Nothing but the pause keeps them from asking for it again.
+   Nothing but the pause keeps them from asking for it again. `withdrawals resume` refuses while suspense
+   is short of it.
 5. Go through the payouts that are still pending (`GET /v1/withdrawals?status=pending`). Those that the
    business was told had failed, it may have made in some other way since:
    `muxledger withdrawal fail Acme <id> --reason restore`.
 6. The business repeats its transfers and assignments since the backup. The same idempotency keys
    are safe. Repeat your own adjustments.
-7. `verify`, `reconcile`, `withdrawals resume`.
+7. `verify`, `reconcile`, `withdrawals resume Acme --seen <time>`.
 
-If somebody skips all this and starts everything at once, no payout is made twice: nothing is signed
-until ingestion has caught up, by then the first unexpected outflow has tripped the breaker (unless the
-tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Nor is one
-refunded that was made, or still can be: payouts do not fail until the longest signature that may have
-been forgotten has expired. Steps 4 and 5 are the ones that nothing replaces: what was paid but is not on
-the books, and what had failed but is in the queue. Synchronous replication makes all of this unnecessary.
-It is worth it.
+If somebody skips all this and starts everything at once, no payout is made twice: nothing is signed until
+every event up to the last hundred ledgers was read, and compared with what `RECONCILE_RPC_URL` has, and
+what was paid since then the chain remembers. By then the first unexpected outflow has tripped the breaker
+(unless the tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had.
+Nor is one refunded that was made, or still can be: payouts do not fail before the same comparison, nor
+until the longest signature that may have been forgotten has expired. Steps 4 and 5 are the ones that
+nothing replaces: what was paid but is not on the books, and what had failed but is in the queue. Synchronous
+replication makes all of this unnecessary. It is worth it.
 
-`doctor` says if your Postgres does not tell that it was restored or promoted. Then keep the withdrawals
-service off for `WITHDRAWAL_AUTH_TTL_LEDGERS` (about five minutes) after either.
+`doctor` says if your Postgres does not tell that it was restored or promoted. Then, and after you have put
+back a disk as it was less than two minutes before, keep the withdrawals service off for
+`WITHDRAWAL_AUTH_TTL_LEDGERS` (about five minutes).
 
 ## Corrections
 

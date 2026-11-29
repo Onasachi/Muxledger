@@ -51,16 +51,16 @@ which is null on the last page.
 }
 ```
 
-| Status | Codes                                                                                                                                                                                                               |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                                 |
-| 401    | `unauthorized`                                                                                                                                                                                                      |
-| 403    | `forbidden`                                                                                                                                                                                                         |
-| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                                 |
-| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `books_mismatch` `use_internal_transfer` `muxed_ids_exhausted` |
-| 422    | `idempotency_key_reused`                                                                                                                                                                                            |
-| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                                  |
-| 500    | `internal`                                                                                                                                                                                                          |
+| Status | Codes                                                                                                                                                                                                                             |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                                               |
+| 401    | `unauthorized`                                                                                                                                                                                                                    |
+| 403    | `forbidden`                                                                                                                                                                                                                       |
+| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                                               |
+| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `books_mismatch` `books_short` `use_internal_transfer` `muxed_ids_exhausted` |
+| 422    | `idempotency_key_reused`                                                                                                                                                                                                          |
+| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                                                |
+| 500    | `internal`                                                                                                                                                                                                                        |
 
 Codes are stable. Messages are for humans and can change.
 
@@ -80,7 +80,7 @@ Codes are stable. Messages are for humans and can change.
 | GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                                   |
 | GET    | `/v1/withdrawals/:id`                   | read     |                                                                                             |
 | POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                                     |
-| POST   | `/v1/withdrawals/resume`                | withdraw |                                                                                             |
+| POST   | `/v1/withdrawals/resume`                | withdraw | `{"since": "..."}`, as `/v1/status` has it. Refused if they were stopped again since.       |
 | GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                        |
 | POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                                 |
 | GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                                     |
@@ -191,15 +191,15 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 
 ## Webhooks
 
-| Type                      | When                                                                                                                                                            |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense                                                                                               |
-| `deposit.suspense`        | A deposit arrived that belongs to nobody                                                                                                                        |
-| `withdrawal.confirmed`    | A payout was seen on-chain                                                                                                                                      |
-| `withdrawal.failed`       | A payout will not happen                                                                                                                                        |
-| `reconciliation.mismatch` | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                       |
-| `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours. |
-| `event.voided`            | A deposit or a payout that was reported before never happened, and an operator undid it. What really happened instead is reported as usual.                     |
+| Type                      | When                                                                                                                                                                                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense                                                                                                                                                                                  |
+| `deposit.suspense`        | A deposit arrived that belongs to nobody                                                                                                                                                                                                           |
+| `withdrawal.confirmed`    | A payout was seen on-chain                                                                                                                                                                                                                         |
+| `withdrawal.failed`       | A payout will not happen                                                                                                                                                                                                                           |
+| `reconciliation.mismatch` | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                                                                                                          |
+| `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours.                                                                                    |
+| `event.voided`            | A deposit or a payout that was reported before never happened, and an operator undid it. What really happened instead is reported as usual. `unfunded_payouts` are those that it would have been paid out with, and that wait for an operator now. |
 
 ```json
 {
