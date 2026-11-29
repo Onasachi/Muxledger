@@ -38,6 +38,8 @@ export async function migrate(db: Database, directory: string): Promise<Migratio
       if (previous === checksum) continue;
       if (previous) throw new Error(`migration ${name} was modified after it was applied`);
       await db.tx(async (tx) => {
+        // Waiting in line for a table that somebody is using blocks everybody after us.
+        await tx.query(`SET LOCAL lock_timeout = '30s'`);
         await tx.query(sql);
         await tx.query('INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [
           name,

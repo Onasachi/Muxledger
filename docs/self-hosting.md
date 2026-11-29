@@ -151,8 +151,12 @@ stellar contract invoke --network testnet --source alice --id <token contract> -
 
 Every service can run twice. One ingestor works and the others stand by; workers share the queue.
 The API is stateless. Postgres is the one thing that must not fail: use replication, and
-synchronous commit. A promoted replica that lost transactions has forgotten payouts that were
-signed; see [operations.md](operations.md#the-database-was-restored).
+synchronous commit. A promoted replica that lost transactions has forgotten something; see
+[operations.md](operations.md#the-database-was-restored).
+
+Connect to Postgres directly, not through a pooler that shares sessions between transactions: locks
+and notifications belong to a session. Each process needs up to `DATABASE_POOL_SIZE` connections, and a
+handful more for those.
 
 ## Without Docker
 
@@ -166,8 +170,9 @@ Node 22.12 or later, Postgres 15 or later.
 
 ## Upgrading
 
-Back up, pull, `docker compose up -d --build`. Migrations only ever add. Services tolerate being
-replaced one at a time.
+Back up, pull, `docker compose up -d --build`. Migrations run first. Services tolerate being replaced
+one at a time: until it is its turn, an old one may refuse something that the new database does not
+allow, but it cannot do it.
 
 Contracts are not upgraded by this. `admin build upgrade` is an m-of-n operation and deserves its
 own review.
@@ -176,7 +181,7 @@ own review.
 
 | Variable                                              | Default           |                                                                               |
 | ----------------------------------------------------- | ----------------- | ----------------------------------------------------------------------------- |
-| `DATABASE_URL`                                        | required          | Postgres 15+                                                                  |
+| `DATABASE_URL`                                        | required          | Postgres 15+, directly                                                        |
 | `DATABASE_POOL_SIZE`                                  | 20                | Per process                                                                   |
 | `STELLAR_RPC_URL`                                     | required          |                                                                               |
 | `STELLAR_RPC_HEADERS`                                 |                   | JSON object, sent to that URL only                                            |

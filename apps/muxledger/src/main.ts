@@ -109,7 +109,11 @@ async function serve(argv: string[]): Promise<void> {
     // Defence in depth: nothing should log these, and nothing can.
     redact: ['req.headers.authorization', '*.secret', '*.apiKey', '*.webhook_secret'],
   });
-  const db = new Database({ connectionString: config.databaseUrl, max: config.databasePoolSize });
+  const db = new Database({
+    connectionString: config.databaseUrl,
+    max: config.databasePoolSize,
+    limits: true,
+  });
   await assertMigrated(db, config.migrationsDir);
   await pinNetwork(db, config.networkPassphrase);
 
