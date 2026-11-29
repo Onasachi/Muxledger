@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+**/.next
+**/*.tsbuildinfo
+**/target
+**/test_snapshots
+.git
+.env
+.env.*
+!.env.example
+.muxledger

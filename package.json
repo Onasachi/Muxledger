@@ -1,0 +1,37 @@
+{
+  "name": "muxledger-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc -b && pnpm --filter @muxledger/dashboard build",
+    "build:ts": "tsc -b",
+    "clean": "rm -rf packages/*/dist apps/muxledger/dist packages/*/*.tsbuildinfo apps/muxledger/*.tsbuildinfo",
+    "typecheck": "tsc -b && tsc -p test/tsconfig.json --noEmit",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run --project unit",
+    "test:db": "vitest run --project db",
+    "test:integration": "vitest run --project integration",
+    "test:contracts": "cd contracts && cargo test",
+    "test:all": "pnpm test && pnpm test:db && pnpm test:integration && pnpm test:contracts",
+    "build:contracts": "cd contracts && stellar contract build --locked --out-dir artifacts",
+    "dev:up": "docker compose -f deploy/docker-compose.dev.yml up -d --wait",
+    "dev:down": "docker compose -f deploy/docker-compose.dev.yml down -v",
+    "muxledger": "tsx apps/muxledger/src/main.ts",
+    "soak": "tsx --tsconfig test/tsconfig.json test/soak/soak.ts",
+    "demo": "tsx --tsconfig test/tsconfig.json test/demo/demo.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "fast-check": "^4.11.0",
+    "tsx": "^4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

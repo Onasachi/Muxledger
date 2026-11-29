@@ -1,0 +1,13 @@
+packages:
+  - packages/*
+  - apps/*
+  - test
+
+# Third-party install scripts are not run unless listed here.
+onlyBuiltDependencies:
+  - esbuild
+
+catalog:
+  "@stellar/stellar-sdk": 17.4.0
+  pg: ^8.23.1
+  pino: ^10.4.0

@@ -1,0 +1,32 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/stellar"
+    },
+    {
+      "path": "packages/ingestor"
+    },
+    {
+      "path": "packages/core"
+    },
+    {
+      "path": "packages/withdrawals"
+    },
+    {
+      "path": "packages/webhooks"
+    },
+    {
+      "path": "packages/reconciler"
+    },
+    {
+      "path": "packages/api"
+    },
+    {
+      "path": "packages/sdk-js"
+    },
+    {
+      "path": "apps/muxledger"
+    }
+  ]
+}
