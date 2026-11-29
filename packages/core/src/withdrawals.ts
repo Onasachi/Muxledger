@@ -645,7 +645,7 @@ export async function failWithdrawal(
   failure: { code: string; message: string },
   unmade: Unmade,
 ): Promise<Failing> {
-  // Before the row is locked: ingestion takes these locks in this order.
+  // Progress is read before the row is locked, so that what it implies is seen below.
   const { rows: before } = await tx.query<{ tenant_id: string; nonce: string }>(
     'SELECT tenant_id, nonce FROM withdrawals WHERE id = $1',
     [id],

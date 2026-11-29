@@ -78,8 +78,9 @@ muxledger account extend C...  # contracts that are archived come back when used
    suspense. The business is told (`event.voided`). Payouts of that customer that are queued have to be
    cancelled first. Those that are signed already are named: they are not signed again, and when their
    signatures have expired, `withdrawal fail` takes the money back. A payout that never happened can be
-   undone once its signature has expired. If the chain has something else in that place, `rewind` to
-   before it afterwards. If the
+   undone once its signature has expired; its amount comes back into suspense, and its fee stays with you
+   until you give it back (`adjust`). If the chain has something else in that place, `rewind` to before it
+   afterwards. If the
    explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something was
    undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
    and `rewind` to before it.
