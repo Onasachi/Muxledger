@@ -1,6 +1,6 @@
 import { type Actor, audit } from './audit.js';
 import { depositData } from './chain.js';
-import { getCustomer } from './customers.js';
+import { type Customer, getCustomer, recreateCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { accountId, post } from './ledger.js';
@@ -78,6 +78,31 @@ export async function listSuspense(
     [tenantId, params.before ?? null, params.limit],
   );
   return rows.map(fromRow);
+}
+
+/**
+ * Brings back a customer that this database has lost, and credits what arrived at their
+ * address in the meantime.
+ */
+export async function restoreCustomer(
+  tx: Tx,
+  tenantId: string,
+  params: { externalRef: string; address: string; actor: Actor },
+): Promise<{ customer: Customer; credited: SuspenseItem[] }> {
+  const customer = await recreateCustomer(tx, tenantId, params);
+  const { rows } = await tx.query<{ id: string }>(
+    `SELECT id FROM chain_events
+      WHERE tenant_id = $1 AND direction = 'in' AND status = 'suspense'
+        AND detail = 'unknown_id' AND to_muxed_id = $2
+      ORDER BY id`,
+    [tenantId, customer.muxedId.toString()],
+  );
+  const credited: SuspenseItem[] = [];
+  for (const { id } of rows) {
+    const { actor } = params;
+    credited.push(await assignSuspense(tx, tenantId, { id, customerId: customer.id, actor }));
+  }
+  return { customer, credited };
 }
 
 /** Credits a suspense deposit to a customer. Works once per deposit. */

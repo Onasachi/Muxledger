@@ -204,8 +204,8 @@ describe('customers', () => {
     const c = await newCustomer('user_8841');
     expect(c).toMatchObject({
       external_ref: 'user_8841',
-      muxed_id: '1',
-      address_w: encodeMuxedContract(books.tenant.account, 1n),
+      muxed_id: expect.stringMatching(/^1\d{9}$/),
+      address_w: encodeMuxedContract(books.tenant.account, BigInt(c.muxed_id)),
       status: 'active',
     });
     expect((await call('GET', `/v1/customers/${c.customer_id}`)).body).toEqual(c);
@@ -217,7 +217,8 @@ describe('customers', () => {
   });
 
   it('page without gaps or repeats, and can be searched', async () => {
-    for (let i = 0; i < 7; i++) await newCustomer(`u%_${i}`);
+    const customers = [];
+    for (let i = 0; i < 7; i++) customers.push(await newCustomer(`u%_${i}`));
     const seen: string[] = [];
     let cursor = '';
     do {
@@ -231,7 +232,9 @@ describe('customers', () => {
       (await call('GET', `/v1/customers?search=${encodeURIComponent(q)}`)).body.data.length;
     expect(await search('%_3')).toBe(1);
     expect(await search('%%')).toBe(0); // a literal, not a wildcard
-    expect(await search(encodeMuxedContract(books.tenant.account, 2n))).toBe(1);
+    for (const key of ['address_w', 'muxed_id', 'customer_id'] as const) {
+      expect(await search(customers[1]![key]), key).toBe(1);
+    }
     expect((await call('GET', '/v1/customers?external_ref=u%25_1')).body.data).toHaveLength(1);
   });
 

@@ -43,6 +43,7 @@ import {
   redeliver,
   releaseWithdrawal,
   resolveAsset,
+  restoreCustomer,
   resumeWithdrawals,
   revokeApiKey,
   rewindCursor,
@@ -218,18 +219,100 @@ describe('what the database itself refuses', () => {
 });
 
 describe('customers', () => {
-  it('get sequential IDs from 1 and the matching W address', async () => {
+  /** Customer number and tail of a deposit ID. */
+  const parts = (id: bigint) => [id / 1_000_000_000n, id % 1_000_000_000n] as const;
+
+  it('get a number from 1 with a random tail, and the matching W address', async () => {
     const b = await Books.create(db);
-    const [first, second] = [await b.customer(), await b.customer()];
-    expect([first.muxedId, second.muxedId]).toEqual([1n, 2n]);
-    expect(first.address).toBe(encodeMuxedContract(b.tenant.account, 1n));
+    const created = [];
+    for (let i = 0; i < 20; i++) created.push(await b.customer());
+    expect(created.map((c) => parts(c.muxedId)[0])).toEqual(
+      Array.from({ length: 20 }, (_, i) => BigInt(i + 1)),
+    );
+    expect(new Set(created.map((c) => parts(c.muxedId)[1])).size).toBe(20);
+    for (const c of created) {
+      expect(c.address).toBe(encodeMuxedContract(b.tenant.account, c.muxedId));
+    }
   });
 
-  it('get distinct IDs when created concurrently, with no gaps', async () => {
+  it('get distinct numbers when created concurrently, with no gaps', async () => {
     const b = await Books.create(db);
     const created = await Promise.all(Array.from({ length: 40 }, () => b.customer()));
-    const ids = created.map((c) => c.muxedId).sort((x, y) => Number(x - y));
-    expect(ids).toEqual(Array.from({ length: 40 }, (_, i) => BigInt(i + 1)));
+    const numbers = created.map((c) => Number(parts(c.muxedId)[0])).sort((x, y) => x - y);
+    expect(numbers).toEqual(Array.from({ length: 40 }, (_, i) => i + 1));
+  });
+
+  it('never get an address that a database has forgotten', async () => {
+    // A backup is taken, 200 customers are created, the backup is restored, and 200 others
+    // are created.
+    const b = await Books.create(db);
+    const numbers = async (n: number) => {
+      const ids: bigint[] = [];
+      for (let i = 0; i < n; i++) ids.push((await b.customer()).muxedId);
+      return ids;
+    };
+    const rollback = new Error('restored');
+    const lost: bigint[] = [];
+    await db
+      .tx(async (tx) => {
+        for (let i = 0; i < 200; i++) {
+          lost.push((await createCustomer(tx, b.tenant.id, `lost_${i}`)).muxedId);
+        }
+        throw rollback;
+      })
+      .catch((e) => expect(e).toBe(rollback));
+    const after = await numbers(200);
+    expect(after.map((id) => parts(id)[0])).toEqual(lost.map((id) => parts(id)[0]));
+    expect(after.filter((id) => lost.includes(id))).toEqual([]);
+  });
+
+  it('can be brought back with their address, and get what arrived meanwhile', async () => {
+    const b = await Books.create(db);
+    const kept = await b.customer('kept');
+    // Lost: the database does not know this customer, but their payers know the address.
+    const lostId = 7n * 1_000_000_000n + 123_456_789n;
+    const address = encodeMuxedContract(b.tenant.account, lostId);
+    await b.ingest([b.event({ amount: 30n, toMuxedId: lostId })]);
+    await b.ingest([b.event({ amount: 12n, toMuxedId: lostId })]);
+    await b.ingest([b.event({ amount: 5n, toMuxedId: lostId + 1n })]);
+    expect(await totals(b)).toMatchObject({ suspense: 47n, customers: 0n });
+
+    const restore = (externalRef: string, a = address) =>
+      db.tx((tx) =>
+        restoreCustomer(tx, b.tenant.id, { externalRef, address: a, actor: 'cli:ops' }),
+      );
+    const { customer, credited } = await restore('user_8841');
+    expect(customer).toMatchObject({ externalRef: 'user_8841', address, muxedId: lostId });
+    expect(credited.map((d) => d.amount)).toEqual([30n, 12n]);
+    expect((await balanceOf(b, customer.id)).balance).toBe(42n);
+    expect(await totals(b)).toMatchObject({ suspense: 5n, customers: 42n });
+    expect((await b.outbox()).filter((e) => e.type === 'deposit.credited')).toHaveLength(2);
+
+    // Nobody gets a number that has been passed.
+    expect(parts((await b.customer()).muxedId)[0]).toBe(8n);
+
+    for (const [ref, a, code] of [
+      ['user_8841', encodeMuxedContract(b.tenant.account, lostId + 2n), 'customer_exists'],
+      ['somebody', address, 'customer_exists'],
+      ['somebody', kept.address, 'customer_exists'],
+      ['somebody', encodeMuxedContract(contractId(), lostId + 2n), 'invalid_request'],
+      ['somebody', b.tenant.account, 'invalid_request'],
+      ['somebody', encodeMuxedContract(b.tenant.account, 0n), 'invalid_request'],
+      ['somebody', encodeMuxedContract(b.tenant.account, U64_MAX), 'invalid_request'],
+      ['somebody', encodeMuxedContract(b.tenant.account, U64_MAX / 2n), 'invalid_request'],
+      ['somebody', 'W123', 'invalid_request'],
+    ] as const) {
+      await expect(restore(ref, a), `${ref} ${a}`).rejects.toMatchObject({ code });
+    }
+    expect(parts((await b.customer()).muxedId)[0]).toBe(9n);
+  });
+
+  it('cannot get the sequence back', async () => {
+    const b = await Books.create(db);
+    await b.customer();
+    await expect(
+      db.query('UPDATE deposit_id_counters SET next = 1 WHERE tenant_id = $1', [b.tenant.id]),
+    ).rejects.toThrow('only move forward');
   });
 
   it('cannot share an external_ref, even when racing', async () => {
@@ -239,22 +322,32 @@ describe('customers', () => {
     for (const r of results) {
       if (r.status === 'rejected') expect(r.reason).toMatchObject({ code: 'customer_exists' });
     }
-    // Failed attempts did not burn IDs.
-    expect((await b.customer()).muxedId).toBe(2n);
+    // Failed attempts did not burn numbers.
+    expect(parts((await b.customer()).muxedId)[0]).toBe(2n);
   });
 
-  it('can use the largest u64, and then no more', async () => {
+  it('run out of numbers in the end', async () => {
     const b = await Books.create(db);
-    await db.query('UPDATE tenants SET next_muxed_id = $2 WHERE id = $1', [
+    await db.query('UPDATE deposit_id_counters SET next = $2 WHERE tenant_id = $1', [
       b.tenant.id,
-      U64_MAX.toString(),
+      (U64_MAX / 1_000_000_000n - 1n).toString(),
     ]);
     const last = await b.customer();
-    expect(last.muxedId).toBe(U64_MAX);
+    expect(last.muxedId).toBeLessThanOrEqual(U64_MAX);
     await expect(b.customer()).rejects.toMatchObject({ code: 'muxed_ids_exhausted' });
-    // And the largest ID is credited exactly, not a neighbour lost to rounding.
-    await b.deposit(last, 7n);
-    expect((await balanceOf(b, last.id)).balance).toBe(7n);
+  });
+
+  it('are credited exactly, up to the largest ID there is', async () => {
+    const b = await Books.create(db);
+    for (const id of [U64_MAX, U64_MAX - 1n, 2n ** 63n, 2n ** 53n + 1n, 2n ** 53n]) {
+      const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4) RETURNING id`,
+        [b.tenant.id, `u_${id}`, id.toString(), encodeMuxedContract(b.tenant.account, id)],
+      );
+      await b.ingest([b.event({ amount: id % 1000n, toMuxedId: id })]);
+      expect((await balanceOf(b, rows[0]!.id)).balance).toBe(id % 1000n);
+    }
   });
 });
 
@@ -273,7 +366,7 @@ describe('deposits', () => {
           asset: 'USDC',
           asset_contract: b.asset.contract,
           amount: '250000000',
-          muxed_id: '1',
+          muxed_id: c.muxedId.toString(),
           from: event.from,
           tx_hash: event.txHash,
           ledger: event.ledger,

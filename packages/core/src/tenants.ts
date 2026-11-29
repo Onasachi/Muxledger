@@ -61,6 +61,7 @@ export async function createTenant(
      RETURNING ${COLUMNS}`,
     [id, params.name, params.account, params.operatorKeyRef ?? null],
   );
+  await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
   for (const stream of ['main', 'unlisted']) {
     await tx.query(
       'INSERT INTO ingest_cursor (tenant_id, stream, cursor, ledger_seq) VALUES ($1, $2, $3, $4)',

@@ -8,6 +8,7 @@ import {
   getWithdrawal,
   listAssets,
   listTenants,
+  listUnexpectedOutflows,
   parseAmount,
   pinNetwork,
   rewindCursor,
@@ -117,6 +118,17 @@ export const rewind: Command = async (argv) => {
     });
     if (!moved) throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not past ${toLedger}`);
     print({ from_ledger: ledgerSeq, to_ledger: toLedger });
+  });
+};
+
+/** Money that left the pool without being a payout of ours. */
+export const outflows: Command = async (argv) => {
+  const { options, args } = parse(argv, { limit: { default: '100' } }, ['tenant']);
+  const limit = Number(options.limit);
+  if (!Number.isInteger(limit) || limit < 1) throw new UsageError('--limit must be a number');
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    print(await listUnexpectedOutflows(db, tenant.id, { limit }));
   });
 };
 

@@ -41,6 +41,9 @@ Operate
                                       read ledgers again, to book events an RPC left out
   adjust <tenant> --asset A --from F --to T --amount N --reason R
                                       correct the books (customer ID, fees or suspense)
+  outflows <tenant> [--limit N]       money that left without being a payout of ours
+  customer restore <tenant> --ref R --address W..
+                                      bring back a customer that the database has lost
   withdrawals pause <tenant> --reason R | withdrawals resume <tenant>
   withdrawal fail <tenant> <id> --reason R
   withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
@@ -64,6 +67,7 @@ const COMMANDS: Record<string, Command> = {
   reconcile: ops.reconcile,
   rewind: ops.rewind,
   adjust: ops.adjustBooks,
+  outflows: ops.outflows,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,
   'withdrawal fail': ops.withdrawalFail,
@@ -73,6 +77,7 @@ const COMMANDS: Record<string, Command> = {
   'tenant create': tenants.tenantCreate,
   'tenant list': tenants.tenantList,
   'tenant update': tenants.tenantUpdate,
+  'customer restore': tenants.customerRestore,
   'asset add': tenants.assetAdd,
   'asset list': tenants.assetList,
   'asset enable': tenants.assetEnable,

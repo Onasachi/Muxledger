@@ -102,11 +102,26 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                         |
 | `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                |
 | `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch? |
+| `submitted` | `its event was never reported to us`             | It was paid, and the RPC left that out. Another RPC, and `rewind`.                                   |
+| `submitted` | `money left on terms that fit this payout`       | See below                                                                                            |
+| `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                            |
 
 A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. A
 `submitted` one cannot, because its signature is out. Wait until it expires.
 
 **Never pay a `submitted` payout some other way.** It can still happen.
+
+The last two rows need you. A signature has expired, nobody saw the payout, and what could have
+proven that it did not happen is gone or speaks against it. Look at the pool on an explorer, from
+the withdrawal's creation to its signature's expiry. If the payout is there, `rewind` to before it. If
+it is not:
+
+```sh
+muxledger withdrawal unpaid Acme <id> --reason "INC-15: not on the explorer"
+```
+
+If another outflow has the same amount and destination, the command names it and wants to hear it
+from you: `--despite <event id>`. Then the payout is made again, unless you cancel it.
 
 ### Ingestion stopped
 
@@ -161,30 +176,44 @@ remain possible. This is why 2 of 3 and not 2 of 2.
 
 ### The database was restored
 
-A backup knows nothing of what happened after it. The chain does.
+Or a replica took over that lacked the last seconds. The database has forgotten something, and the
+chain has not.
 
-1. Start nothing but Postgres. Pause: `muxledger withdrawals pause Acme --reason restore`.
-2. Start everything except `withdrawals`. The ingestor reads on from the restored cursor; events that
-   were booked before are recognised.
-3. Payouts signed after the backup are unknown to it. Their outflows appear as unexpected, and
-   debit suspense. **Payouts that the backup has as pending may be among them.** Match them by
-   destination and amount. For each one that was paid, cancel the pending payout and charge its
-   customer:
+| What happened since             | What becomes of it                                                              |
+| ------------------------------- | ------------------------------------------------------------------------------- |
+| Deposits                        | Come back by themselves                                                         |
+| Payouts that it has as open     | Are recognised by their nonce, and settle by themselves                         |
+| Payouts it has never heard of   | Appear as unexpected outflows, at the expense of suspense, and trip the breaker |
+| New customers                   | Their deposits go to suspense (`unknown_id`). Nobody else gets their addresses. |
+| Transfers, assignments          | Are gone, also from the balances. They exist nowhere else.                      |
+| Adjustments, API keys, settings | Are gone                                                                        |
+
+1. Start nothing but Postgres. `muxledger withdrawals pause Acme --reason restore`.
+2. Start everything. Wait until `doctor` says that ingestion has caught up.
+3. Restore the customers that are missing, **before anybody creates them again**, with the addresses
+   that the business has shown them. What arrived for them is credited:
 
    ```sh
-   muxledger withdrawal fail Acme <withdrawal-id> --reason "paid before the restore, tx ab12"
+   muxledger customer restore Acme --ref user_8841 --address WABC...
+   ```
+4. Charge the payouts it has never heard of. Each is in `muxledger outflows Acme`. The business knows
+   whose it was: from the `withdrawal.confirmed` webhook with that `tx_hash`, or by repeating its
+   requests with the same idempotency keys, which are refused as `already_paid` with the hash.
+
+   ```sh
    muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12"
    ```
-4. Deposits and assignments since the backup come back by themselves, except for manual
-   assignments, transfers and adjustments: those exist nowhere else. Ask the business for theirs;
-   repeating them with the same idempotency keys is safe.
-5. Wait until everything signed has expired (`WITHDRAWAL_AUTH_TTL_LEDGERS` after the last signature).
-   `verify`, `reconcile`, resume.
 
-If somebody skips all this and starts everything at once, nothing is signed until ingestion has
-caught up, and by then the first unexpected outflow has tripped the breaker (unless the tenant turned
-`pause-on-alert` off). That is a safety net, and it has a hole: a backup or replica that is only
-seconds old. Synchronous replication makes all of this unnecessary. It is worth it.
+   **Until that is done these customers have money on the books that they have already received.**
+   Nothing but the pause keeps them from asking for it again.
+5. The business repeats its transfers and assignments since the backup. The same idempotency keys
+   are safe. Repeat your own adjustments.
+6. `verify`, `reconcile`, `withdrawals resume`.
+
+If somebody skips all this and starts everything at once, nothing is paid twice: nothing is signed
+until ingestion has caught up, by then the first unexpected outflow has tripped the breaker (unless the
+tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had. Step 4
+is the one that nothing replaces. Synchronous replication makes all of this unnecessary. It is worth it.
 
 ## Corrections
 

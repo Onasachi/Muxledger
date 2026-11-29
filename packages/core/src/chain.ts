@@ -394,6 +394,52 @@ export async function recordIngestError(
   ]);
 }
 
+export interface UnexpectedOutflow {
+  eventId: string;
+  kind: string;
+  asset: string;
+  amount: bigint;
+  to: string | null;
+  txHash: string;
+  ledger: number;
+  closedAt: Date;
+}
+
+/** Money that left the pool without being a payout of ours, newest first. */
+export async function listUnexpectedOutflows(
+  db: Queryable,
+  tenantId: string,
+  params: { limit: number },
+): Promise<UnexpectedOutflow[]> {
+  const { rows } = await db.query<{
+    event_id: string;
+    event_type: string;
+    code: string;
+    amount: string;
+    to_addr: string | null;
+    tx_hash: string;
+    ledger_seq: string;
+    closed_at: Date;
+  }>(
+    `SELECT e.event_id, e.event_type, s.code, e.amount, e.to_addr, e.tx_hash, e.ledger_seq,
+            e.closed_at
+       FROM chain_events e JOIN assets s ON s.id = e.asset_id
+      WHERE e.tenant_id = $1 AND e.status = 'unexpected'
+      ORDER BY e.id DESC LIMIT $2`,
+    [tenantId, params.limit],
+  );
+  return rows.map((r) => ({
+    eventId: r.event_id,
+    kind: r.event_type,
+    asset: r.code,
+    amount: BigInt(r.amount),
+    to: r.to_addr,
+    txHash: r.tx_hash,
+    ledger: Number(r.ledger_seq),
+    closedAt: r.closed_at,
+  }));
+}
+
 // ---------------------------------------------------------------- unlisted tokens
 
 /** Counts an incoming event of a token that is not allow-listed. */

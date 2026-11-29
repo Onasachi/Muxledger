@@ -8,6 +8,7 @@ import {
   pauseWithdrawals,
   pinNetwork,
   resolveAsset,
+  restoreCustomer,
   resumeWithdrawals,
   revokeApiKey,
   SCOPES,
@@ -113,6 +114,27 @@ export const tenantUpdate: Command = async (argv) => {
       ...(pause && { pauseOnAlert: pause === 'on' }),
     });
     print('updated');
+  });
+};
+
+/** Brings back a customer that the database has lost, with the address they had. */
+export const customerRestore: Command = async (argv) => {
+  const { options, args } = parse(argv, { ref: {}, address: {} }, ['tenant']);
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const { customer, credited } = await db.tx((tx) =>
+      restoreCustomer(tx, tenant.id, {
+        externalRef: options.ref,
+        address: options.address,
+        actor: operator(),
+      }),
+    );
+    print({
+      customer_id: customer.id,
+      external_ref: customer.externalRef,
+      address_w: customer.address,
+      credited: credited.map((d) => ({ asset: d.asset, amount: d.amount, tx_hash: d.txHash })),
+    });
   });
 };
 

@@ -1,8 +1,10 @@
-import { encodeMuxedContract } from '@muxledger/stellar';
+import { randomInt } from 'node:crypto';
+import { encodeMuxedContract, parseAddress, U64_MAX } from '@muxledger/stellar';
 import { type Actor, audit } from './audit.js';
 import { pgCode, pgConstraint, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
+import { getTenant } from './tenants.js';
 
 export interface Customer {
   id: string;
@@ -38,44 +40,104 @@ const fromRow = (r: CustomerRow): Customer => ({
   createdAt: r.created_at,
 });
 
+/** A deposit ID is a customer number and this many possible tails. */
+const TAILS = 1_000_000_000n;
+
 /**
  * Creates a customer and their deposit address.
  *
- * IDs are sequential per tenant, starting at 1. ID 0 is never issued, so that an
- * address built by someone who forgot the ID cannot belong to a customer.
+ * IDs are sequential per tenant with a random tail: customer 1482 gets 1482 and nine
+ * digits. A plain sequence is only unique as long as the database remembers it. After a
+ * restore from a backup it would issue forgotten IDs again, and whatever arrives for
+ * their first owners would be credited to somebody else.
+ *
+ * ID 0 is never issued, so that an address built by someone who forgot the ID cannot
+ * belong to a customer.
  */
 export async function createCustomer(
   tx: Tx,
   tenantId: string,
   externalRef: string,
 ): Promise<Customer> {
+  await assertNewRef(tx, tenantId, externalRef);
+  // The row lock serialises allocation; a rollback gives the number back.
+  const { rows } = await tx.query<{ number: string; account_c: string }>(
+    `UPDATE deposit_id_counters c SET next = c.next + 1 FROM tenants t
+      WHERE t.id = $1 AND c.tenant_id = t.id AND c.next < ${U64_MAX / TAILS}
+      RETURNING c.next - 1 AS number, t.account_c`,
+    [tenantId],
+  );
+  if (!rows[0]) throw new LedgerError('muxed_ids_exhausted', 'no deposit IDs left');
+  const tail = BigInt(randomInt(Number(TAILS)));
+  const muxedId = BigInt(rows[0].number) * TAILS + tail;
+  return insertCustomer(tx, tenantId, rows[0].account_c, externalRef, muxedId);
+}
+
+/**
+ * Creates a customer again that this database has lost, with the address they had.
+ *
+ * Only an address of this pool, and only one that nobody has. The sequence continues
+ * after it.
+ */
+export async function recreateCustomer(
+  tx: Tx,
+  tenantId: string,
+  params: { externalRef: string; address: string; actor: Actor },
+): Promise<Customer> {
+  await assertNewRef(tx, tenantId, params.externalRef);
+  const { account } = await getTenant(tx, tenantId);
+  const { kind, base, muxedId } = parse(params.address);
+  if (kind !== 'muxedContract' || base !== account || !muxedId) {
+    throw new LedgerError('invalid_request', 'not a deposit address of this pool');
+  }
+  const owner = await findByMuxedId(tx, tenantId, muxedId);
+  if (owner) throw customerExists(owner.id, 'this address belongs to another customer');
+
+  const { rowCount } = await tx.query(
+    // Far ahead of everything this database has issued, it cannot be one of ours.
+    `UPDATE deposit_id_counters SET next = GREATEST(next, $2::numeric + 1)
+      WHERE tenant_id = $1 AND $2::numeric < LEAST(next + 10000000, ${U64_MAX / TAILS})`,
+    [tenantId, (muxedId / TAILS).toString()],
+  );
+  if (!rowCount) throw new LedgerError('invalid_request', 'no such address was ever issued');
+  const customer = await insertCustomer(tx, tenantId, account, params.externalRef, muxedId);
+  await audit(tx, tenantId, {
+    actor: params.actor,
+    action: 'customer.restored',
+    target: customer.id,
+    detail: { external_ref: customer.externalRef, address: customer.address },
+  });
+  return customer;
+}
+
+function parse(address: string) {
+  try {
+    return parseAddress(address);
+  } catch {
+    throw new LedgerError('invalid_request', 'not an address');
+  }
+}
+
+async function assertNewRef(tx: Tx, tenantId: string, externalRef: string): Promise<void> {
   if (externalRef.length < 1 || externalRef.length > 255) {
     throw new LedgerError('invalid_request', 'external_ref must be 1 to 255 characters');
   }
   const existing = await findByExternalRef(tx, tenantId, externalRef);
   if (existing) throw customerExists(existing.id);
+}
 
-  // The row lock serialises allocation; a rollback gives the ID back.
-  const { rows: allocated } = await tx.query<{ muxed_id: string; account_c: string }>(
-    `UPDATE tenants SET next_muxed_id = next_muxed_id + 1
-      WHERE id = $1 AND next_muxed_id <= 18446744073709551615
-      RETURNING next_muxed_id - 1 AS muxed_id, account_c`,
-    [tenantId],
-  );
-  if (!allocated[0]) throw new LedgerError('muxed_ids_exhausted', 'no deposit IDs left');
-  const muxedId = BigInt(allocated[0].muxed_id);
-
+async function insertCustomer(
+  tx: Tx,
+  tenantId: string,
+  account: string,
+  externalRef: string,
+  muxedId: bigint,
+): Promise<Customer> {
   try {
     const { rows } = await tx.query<CustomerRow>(
       `INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
        VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
-      [
-        uuid(),
-        tenantId,
-        externalRef,
-        muxedId.toString(),
-        encodeMuxedContract(allocated[0].account_c, muxedId),
-      ],
+      [uuid(), tenantId, externalRef, muxedId.toString(), encodeMuxedContract(account, muxedId)],
     );
     return fromRow(rows[0]!);
   } catch (error) {
@@ -89,12 +151,11 @@ export async function createCustomer(
   }
 }
 
-function customerExists(id?: string): LedgerError {
-  return new LedgerError(
-    'customer_exists',
-    'a customer with this external_ref already exists',
-    id ? { customer_id: id } : undefined,
-  );
+function customerExists(
+  id?: string,
+  message = 'a customer with this external_ref already exists',
+): LedgerError {
+  return new LedgerError('customer_exists', message, id ? { customer_id: id } : undefined);
 }
 
 async function findByExternalRef(db: Queryable, tenantId: string, externalRef: string) {

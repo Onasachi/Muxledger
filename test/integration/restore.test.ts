@@ -1,4 +1,4 @@
-import { checkInvariants, Database } from '@muxledger/core';
+import { checkInvariants, Database, restoreCustomer } from '@muxledger/core';
 import { simulateRead, sleep } from '@muxledger/stellar';
 import { Address, scValToNative } from '@stellar/stellar-sdk';
 import pg from 'pg';
@@ -95,6 +95,13 @@ it('a database restored from an old backup does not pay again', async () => {
   const { status, tx_hash: lostHash } = await acme.mux.withdrawals.waitFor(lostId, { pollMs: 200 });
   expect(status).toBe('confirmed');
   expect(await received()).toBe(75n);
+  // And a customer, who is paid at their address.
+  const late = await acme.mux.customers.create({ external_ref: 'user_3' });
+  await chain.transfer(sender, usd.contract, late.address_w, 25n);
+  await eventually(
+    async () => (await acme.mux.customers.balances(late.customer_id))[0]!.balance === '25',
+    'deposit',
+  );
   await original.destroy();
   const paidBefore = await chain.rpc.getLatestLedger();
   await eventually(
@@ -125,6 +132,21 @@ it('a database restored from an old backup does not pay again', async () => {
     held: '0',
   });
   await acme.mux.withdrawals.resume();
+
+  // Nobody else gets the address of the customer that was lost, or their money. And they can
+  // be brought back.
+  const stranger = await acme.mux.customers.create({ external_ref: 'user_4' });
+  expect(BigInt(stranger.muxed_id) / 1_000_000_000n).toBe(BigInt(late.muxed_id) / 1_000_000_000n);
+  expect(stranger.address_w).not.toBe(late.address_w);
+  expect((await acme.mux.customers.balances(stranger.customer_id))[0]!.balance).toBe('0');
+  const { credited } = await restored.db.tx((tx) =>
+    restoreCustomer(tx, acme.tenant.id, {
+      externalRef: 'user_3',
+      address: late.address_w,
+      actor: 'cli:ops',
+    }),
+  );
+  expect(credited).toMatchObject([{ amount: 25n, reason: 'unknown_id' }]);
 
   // The business asks again, with the key it used. The database has never heard of it, but
   // the chain has.
