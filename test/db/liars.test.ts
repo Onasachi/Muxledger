@@ -665,6 +665,26 @@ describe('whoever took over the ingestor', () => {
     await expectStopped(s, [{ what: 'not_on_chain' }]);
   });
 
+  it('cannot have old payouts signed while what was proven is read again', async () => {
+    const s = await scene();
+    const { b, victim, liar, honest } = s;
+    const w = await b.withdraw(victim, 40n);
+    await verdict(s);
+    expect(await isBacked(db, w)).toBe(true);
+    const move = (ledger: number) =>
+      as('ingestor').query(
+        `UPDATE ingest_cursor SET ledger_seq = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+        [b.tenant.id, ledger],
+      );
+    await move(b.ledger - 1);
+    expect(await isBacked(db, w)).toBe(false);
+    const { worker, signed } = payouts(db, liar, { proof: honest });
+    await worker.processOnce();
+    expect(signed).toEqual([]);
+    await move(b.ledger);
+    expect(await isBacked(db, w)).toBe(true);
+  });
+
   it('cannot book an event as what it is not', async () => {
     const s = await scene();
     const { b, victim, thief } = s;
