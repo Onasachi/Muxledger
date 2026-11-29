@@ -16,8 +16,8 @@ out. That is what this does.
 - **Transfers** between customers are instant and free.
 - **Payouts** to any `G`, `M`, `C` or `W` address, under limits enforced on-chain. A stolen server can
   spend up to the limit in each window, and any one guardian can freeze the account.
-- **Reconciliation** of books against chain, as of the same ledger. Nothing is paid out before the books
-  were found to match, and a mismatch stops payouts.
+- **Reconciliation** of books against chain, as of the same ledger: totals, and every event against what a
+  second RPC says. Nothing is paid out before both were found to match, and a mismatch stops payouts.
 - **Webhooks**, signed and retried. A dashboard. A hosted pay page for wallets that do not know
   `W...` yet.
 
