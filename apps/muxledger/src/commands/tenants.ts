@@ -36,22 +36,30 @@ import { checkWebhookUrl } from '@muxledger/webhooks';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
 import { headers, read, required } from '../config.js';
+import type { RpcUse } from '../services.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 
-export function chain(use: 'live' | 'reconcile' | 'backfill' = 'live') {
-  const prefix = use === 'live' ? 'STELLAR' : use.toUpperCase();
-  const own = read(process.env, `${prefix}_RPC_URL`) !== undefined ? prefix : 'STELLAR';
+export function chain(use: RpcUse = 'live') {
+  const env = process.env;
+  const own = read(env, `${PREFIX[use]}_RPC_URL`) !== undefined ? PREFIX[use] : 'STELLAR';
   return {
     rpc: new RpcClient({
-      url: required(process.env, `${own}_RPC_URL`),
-      headers: headers(process.env, `${own}_RPC_HEADERS`),
+      url: required(env, `${own}_RPC_URL`),
+      headers: headers(env, `${own}_RPC_HEADERS`),
     }),
-    networkPassphrase: required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
+    networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
   };
 }
 
+const PREFIX: Record<RpcUse, string> = {
+  live: 'STELLAR',
+  reconcile: 'RECONCILE',
+  backfill: 'BACKFILL',
+  reconcileBackfill: 'RECONCILE_BACKFILL',
+};
+
 /** Before taking an RPC's word for what did not happen: on another network, nothing did. */
-export async function connect(use: 'live' | 'reconcile' | 'backfill' = 'live') {
+export async function connect(use: RpcUse = 'live') {
   const { rpc, networkPassphrase } = chain(use);
   const { passphrase } = await rpc.getNetwork();
   if (passphrase !== networkPassphrase) {
@@ -359,11 +367,34 @@ export const withdrawalsPause: Command = async (argv) => {
 };
 
 export const withdrawalsResume: Command = async (argv) => {
-  const { options, args } = parse(argv, { 'despite-mismatch': { default: 'no' } }, ['tenant']);
-  const despiteMismatch = options['despite-mismatch'] === 'yes';
+  const { options, args } = parse(
+    argv,
+    {
+      seen: { optional: true },
+      'despite-mismatch': { default: 'no' },
+      'despite-shortfall': { default: 'no' },
+    },
+    ['tenant'],
+  );
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    await db.tx((tx) => resumeWithdrawals(tx, tenant.id, operator(), { despiteMismatch }));
+    if (!tenant.withdrawalsPausedAt) return print('not paused');
+    const since = tenant.withdrawalsPausedAt.toISOString();
+    if (!options.seen) {
+      // Whoever starts payouts again should know why they were stopped, and all of it.
+      throw new UsageError(
+        `paused since ${since}: ${tenant.withdrawalsPausedReason}\n` +
+          `If that has been looked into: --seen ${since}`,
+      );
+    }
+    const seen = new Date(options.seen);
+    if (Number.isNaN(seen.getTime())) throw new UsageError('--seen must be a time');
+    await db.tx((tx) =>
+      resumeWithdrawals(tx, tenant.id, operator(), seen, {
+        despiteMismatch: options['despite-mismatch'] === 'yes',
+        despiteShortfall: options['despite-shortfall'] === 'yes',
+      }),
+    );
     print('resumed');
   });
 };

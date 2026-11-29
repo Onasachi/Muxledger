@@ -18,6 +18,7 @@ export * from './migrate.js';
 export * from './money.js';
 export * from './outbox.js';
 export * from './reconciliation.js';
+export * from './repayments.js';
 export * from './suspense.js';
 export * from './tenants.js';
 export * from './transfers.js';

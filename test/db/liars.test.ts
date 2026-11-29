@@ -14,14 +14,12 @@ import {
   type Database,
   type EventDifference,
   getTenant,
-  isBacked,
   latestReconciliations,
   ledgerTotalAt,
   listSuspense,
   type Movement,
   movements,
   type PoolEvent,
-  resumeWithdrawals,
   rewindCursor,
   voidEvent,
 } from '@muxledger/core';
@@ -238,7 +236,7 @@ describe('an RPC that serves events', () => {
     const { worker, signed } = payouts(db, liar, { proof: honest });
     await worker.processOnce();
     expect(signed).toEqual([]);
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     liar.ledger = tip;
     await ingest.pollOnce();
     await verdict(s);
@@ -281,7 +279,6 @@ describe('an RPC that serves events', () => {
     expect(await alerts()).toBe(2);
 
     // The way out: undo it, use another RPC, read again.
-    expect(await b.fail(w, 'cancelled')).toBe('failed');
     for (const { id } of [real, second]) {
       await db.tx((tx) =>
         voidEvent(tx, b.tenant.id, {
@@ -292,14 +289,17 @@ describe('an RPC that serves events', () => {
         }),
       );
     }
-    expect(await balanceOf(b, thief)).toBe(0n);
     liar.events = [...honest.events];
     await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1));
     passes(s, b.ledger);
     await ingest.pollOnce();
     expect(await balanceOf(b, victim)).toBe(1_705n);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
-    expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'))).toBe(true);
+    // What the thief asked for is not paid, but it still holds the money.
+    await expect(b.resume()).rejects.toMatchObject({ code: 'books_short' });
+    expect(await b.fail(w, 'cancelled')).toBe('failed');
+    expect(await balanceOf(b, thief)).toBe(0n);
+    expect(await b.resume()).toBe(true);
     const paid = await b.withdraw(victim, 1_700n);
     const { worker, signed } = payouts(db, liar, { proof: honest });
     await worker.processOnce();
@@ -344,7 +344,7 @@ describe('an RPC that serves events', () => {
     // As the payout worker has it done: in a hurry, and not for the record.
     const [result] = await reconcile.reconcileTenant(b.tenant.id, new Set([b.asset.id]));
     expect(result).toMatchObject({ status: 'mismatch', difference: 0n });
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     await expectStopped(s, [{ what: 'not_on_chain' }, { what: 'not_in_books' }]);
   });
 
@@ -529,7 +529,7 @@ describe('the reconciler', () => {
       status: 'stale',
       reason: expect.stringContaining('cannot be compared'),
     });
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     expect((await getTenant(db, b.tenant.id)).withdrawalsPausedAt).toBeNull();
 
     // Another source has them,
@@ -538,7 +538,7 @@ describe('the reconciler', () => {
     archive.events = [...honest.events];
     const helped = reconciler(db, honest, { archive });
     expect((await helped.reconcileTenant(b.tenant.id))[0]).toMatchObject({ status: 'ok' });
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
   });
 
   it('can be told that events are right which nobody can look up any more', async () => {
@@ -823,19 +823,19 @@ describe('whoever took over the ingestor', () => {
     const { b, victim, liar, honest } = s;
     const w = await b.withdraw(victim, 40n);
     await verdict(s);
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
     const move = (ledger: number) =>
       as('ingestor').query(
         `UPDATE ingest_cursor SET ledger_seq = $2 WHERE tenant_id = $1 AND stream = 'main'`,
         [b.tenant.id, ledger],
       );
     await move(b.ledger - 1);
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     const { worker, signed } = payouts(db, liar, { proof: honest });
     await worker.processOnce();
     expect(signed).toEqual([]);
     await move(b.ledger);
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
   });
 
   it('cannot book an event as what it is not', async () => {
@@ -885,9 +885,9 @@ describe('whoever took over the ingestor', () => {
       [out, { status: 'unexpected', nonces: [w.nonce] }],
       [{ ...incoming, toMuxedId: null }, { status: 'suspense' }],
     ] as const) {
-      await expect(
-        attempt('ingestor', (tx) => insertEvent(tx, b, event, { ...what } as never)),
-      ).rejects.toThrow('it went through');
+      const alone = attempt('ingestor', (tx) => insertEvent(tx, b, event, { ...what } as never));
+      // As far as the event itself goes. But what follows from it has to follow.
+      await expect(alone).rejects.toThrow(/was not entered|has not settled its payout/);
     }
   });
 
@@ -1021,7 +1021,8 @@ describe('whoever took over the ingestor', () => {
       ),
     ];
     for (const [how, work] of bad) {
-      await expect(attempt('ingestor', work), how).rejects.toThrow('nothing happened that');
+      const tried = attempt('ingestor', work);
+      await expect(tried, how).rejects.toThrow(/nothing happened that|cannot be ignored/);
     }
     await expect(attempt('ingestor', (tx) => deposit(tx, good))).rejects.toThrow('it went through');
   });

@@ -12,7 +12,8 @@ export type EntryReason =
   | 'outflow'
   | 'opening'
   | 'adjust'
-  | 'void';
+  | 'void'
+  | 'repayment';
 
 export interface AccountRef {
   tenantId: string;

@@ -110,6 +110,7 @@ export default async function Withdrawals({
             confirm="Only resume once you understand why payouts were paused. Resume?"
             className="grid max-w-xl justify-items-start gap-3"
           >
+            <input type="hidden" name="since" value={state.withdrawals.since ?? ''} />
             <p className="text-soft">
               {state.withdrawals.reason}
               {state.withdrawals.since && <> · since {formatTime(state.withdrawals.since)}</>}

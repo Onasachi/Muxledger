@@ -3,19 +3,42 @@
  * forgot may be a signature, and whatever it was signed for may have happened, or may yet.
  */
 import {
+  beginAttempt,
   type Customer,
   checkInvariants,
   customerBalances,
-  type Database,
+  Database,
+  failWithdrawal,
+  getCursor,
   getTenant,
   ledgerSink,
+  MAX_APART,
+  noticeLineage,
+  PROVEN_WITHIN,
+  reinstateEvent,
+  requestWithdrawal,
+  rewindCursor,
+  spentElsewhere,
+  voidEvent,
 } from '@muxledger/core';
 import { Ingestor } from '@muxledger/ingestor';
 import { formatEventId, RpcEventSource } from '@muxledger/stellar';
+import pg from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc, payouts } from '../helpers/fake-rpc.js';
 import { accountAddress, Books } from '../helpers/fixtures.js';
+import {
+  follows,
+  happens,
+  isHonestAgain,
+  look as lookAt,
+  passes,
+  saysOf,
+  scene as twoRpcs,
+  verdict,
+  waited,
+} from '../helpers/two-rpcs.js';
 
 let db: Database;
 let owner: Database;
@@ -33,6 +56,7 @@ afterEach(async () => {
 afterAll(() => drop());
 
 const TTL = 60;
+const LAG = MAX_APART;
 
 /** A payout of 600 that was requested and proven. This is the last that the replica has heard. */
 async function scene() {
@@ -49,9 +73,9 @@ async function scene() {
 type Scene = Awaited<ReturnType<typeof scene>>;
 
 /** The worker looks at it, with the rights that it has. */
-async function look({ rpc, w }: Scene, catchUpMs = 0) {
+async function look({ rpc, w }: Scene) {
   await db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [w.id]);
-  const { worker, signed } = payouts(as('withdrawals'), rpc, { catchUpMs, authTtlLedgers: TTL });
+  const { worker, signed } = payouts(as('withdrawals'), rpc, { authTtlLedgers: TTL });
   await worker.processOnce();
   return signed;
 }
@@ -70,9 +94,10 @@ async function catchUp({ b, rpc }: Scene, ledger = rpc.ledger) {
   );
 }
 
-/** Ledgers close one after the other, and ingestion keeps up with them. */
+/** Ledgers close one after the other, and ingestion and the reconciler keep up with them. */
 async function follow(s: Scene, ledger: number) {
   while (s.b.ledger < ledger) await catchUp(s, Math.min(ledger, s.b.ledger + 20));
+  await s.b.reconcile();
 }
 
 /** The primary had signed it. It landed, and then the primary died with its last seconds. */
@@ -187,7 +212,7 @@ describe('a payout that was made', () => {
     expect(await available(b, s.c)).toBe(400n);
   });
 
-  it('fails if its nonce was spent on something else, once that ledger has been read', async () => {
+  it('fails if its nonce was spent on something else, and not only according to one RPC', async () => {
     const s = await scene();
     const { b, w, rpc } = s;
     await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
@@ -195,7 +220,49 @@ describe('a payout that was made', () => {
     rpc.spent.add(w.nonce);
     await catchUp(s, b.ledger);
     await look(s);
+    expect(await statusOf(s)).toBe('pending');
+    await b.compared();
+    await look(s);
     expect(await b.reload(w)).toMatchObject({ status: 'failed', errorCode: 'already_paid' });
+  });
+
+  it('does not fail if what its nonce was spent on is the payout', async () => {
+    const s = await scene();
+    const { b, rpc } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    // It is requested again at the moment at which what had been lost is read.
+    const w = await db.tx(async (tx) => {
+      const again = await requestWithdrawal(tx, b.tenant.id, {
+        customerId: s.c.id,
+        asset: b.asset.id,
+        amount: 50n,
+        destination: accountAddress(),
+        idempotencyKey: 'lost',
+      });
+      const event = b.payoutEvent(again, again.nonce);
+      rpc.events.push(event);
+      expect(await b.ingest([event])).toEqual(['unexpected']);
+      return again;
+    });
+    rpc.spent.add(w.nonce);
+    rpc.ledger = b.ledger;
+    await b.reconcile();
+    await db.query(`UPDATE withdrawals SET next_attempt_at = now() + interval '1 day'`);
+    const mine = { ...s, w };
+    expect(await look(mine)).toEqual([]);
+    expect(await statusOf(mine)).toBe('pending');
+    expect(await spentElsewhere(db, w)).toBe('fits');
+    expect(await b.fail(w)).toBe('unproven');
+
+    // What was booked as something else is booked as what it is.
+    const { id: eventId, ledger } = rpc.events.at(-1)!;
+    const which = { eventId, direction: 'out', reason: 'x', actor: 'cli:ops' } as const;
+    await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
+    await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, ledger - 1, b.ledger));
+    expect(await b.ingest([rpc.events.at(-1)!])).toEqual(['settled']);
+    expect(await statusOf(mine)).toBe('confirmed');
+    expect(await available(b, s.c)).toBe(350n);
   });
 });
 
@@ -220,7 +287,7 @@ describe('a signature that was forgotten', () => {
     expect(rows).toEqual([
       { detail: expect.objectContaining({ before: 'another/00000001', ledger: noticed }) },
     ]);
-    for (const later of [1, TTL - 1]) {
+    for (const later of [1, TTL, TTL + LAG - 1]) {
       await follow(s, noticed + later);
       await look(s);
       expect(await statusOf(s)).toBe('pending');
@@ -228,7 +295,7 @@ describe('a signature that was forgotten', () => {
     // It lands in the last ledger in which it can.
     landed(s, 1);
     await catchUp(s);
-    expect(s.rpc.ledger).toBe(noticed + TTL);
+    expect(s.rpc.ledger).toBe(noticed + TTL + LAG);
     expect(await statusOf(s)).toBe('confirmed');
   });
 
@@ -238,10 +305,10 @@ describe('a signature that was forgotten', () => {
     await replaceDatabase();
     const noticed = s.rpc.ledger;
     await look(s);
-    await follow(s, noticed + TTL - 1);
+    await follow(s, noticed + TTL + LAG - 1);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
-    await follow(s, noticed + TTL);
+    await follow(s, noticed + TTL + LAG);
     await look(s);
     expect(await s.b.reload(s.w)).toMatchObject({
       status: 'failed',
@@ -259,10 +326,10 @@ describe('a signature that was forgotten', () => {
     await replaceDatabase();
     const noticed = s.rpc.ledger;
     await look(s);
-    await follow(s, noticed + 199);
+    await follow(s, noticed + 199 + LAG);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
-    await follow(s, noticed + 200);
+    await follow(s, noticed + 200 + LAG);
     await look(s);
     expect(await statusOf(s)).toBe('failed');
   });
@@ -274,10 +341,10 @@ describe('a signature that was forgotten', () => {
     await catchUp(s, noticed);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
-    await follow(s, noticed + TTL - 1);
+    await follow(s, noticed + TTL + LAG - 1);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
-    await follow(s, noticed + TTL);
+    await follow(s, noticed + TTL + LAG);
     await look(s);
     expect(await statusOf(s)).toBe('failed');
   });
@@ -305,17 +372,33 @@ describe('a database that has forgotten nothing', () => {
     expect(await s.b.reload(s.w)).toMatchObject({ status: 'failed', errorCode: code });
   });
 
-  it('waits for ingestion to reach the ledger at which the chain was asked', async () => {
+  it('does not wait for ingestion, which may wait for something else', async () => {
     const s = await scene();
     s.rpc.transferError = 'HostError: Error(Contract, #13)';
     s.rpc.ledger += 2;
+    const started = Date.now();
     await look(s);
-    expect(await statusOf(s)).toBe('pending');
-    const looking = look(s, 5_000);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await catchUp(s);
-    await looking;
     expect(await statusOf(s)).toBe('failed');
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('lets a payout fail only if the books were found right lately', async () => {
+    const s = await scene();
+    const { b, rpc } = s;
+    const proven = b.ledger;
+    rpc.transferError = 'HostError: Error(Contract, #13)';
+    const ask = (unspentAt: number) =>
+      db.tx((tx) =>
+        failWithdrawal(
+          tx,
+          s.w.id,
+          { code: 'x', message: 'x' },
+          { unspentAt, signatureLedgers: TTL },
+        ),
+      );
+    expect(await ask(proven + PROVEN_WITHIN + 1)).toBe('unproven');
+    expect(await statusOf(s)).toBe('pending');
+    expect(await ask(proven + PROVEN_WITHIN)).toBe('failed');
   });
 
   it('signs nothing while any RPC says that ingestion is behind', async () => {
@@ -341,6 +424,206 @@ describe('a database that has forgotten nothing', () => {
       );
       asked.add(rows[0]!.lineage);
     }
-    expect([...asked]).toEqual([expect.stringMatching(/^\d+\/[0-9A-F]{8}$/)]);
+    expect([...asked]).toEqual([expect.stringMatching(/^\d+\/[0-9A-F]{8}\/\d+\/\d+$/)]);
+  });
+});
+
+describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
+  /** A payout of 600 that was requested and proven, when the backup was taken. */
+  async function followed() {
+    const s = await twoRpcs(db);
+    happens(s, s.b.event({ amount: 5_000n, toMuxedId: s.thief.muxedId }));
+    await s.ingest.pollOnce();
+    const w = await s.b.withdraw(s.victim, 600n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    return { ...s, w };
+  }
+  type Followed = Awaited<ReturnType<typeof followed>>;
+  const replaceDatabase = () => owner.query(`UPDATE deployment SET lineage = 'another/00000001'`);
+  const sees = (s: Followed) => lookAt(as('withdrawals'), s, s.w.id, { authTtlLedgers: TTL });
+  const status = async ({ b, w }: Followed) => (await b.reload(w)).status;
+  const refuse = ({ liar }: Followed) => {
+    liar.transferError = 'HostError: Error(Contract, #13)';
+  };
+  /** The database that was lost has paid it, so long ago that the chain has forgotten the nonce. */
+  async function paidLongAgo(s: Followed) {
+    const { b, w, honest } = s;
+    const before = honest.balance;
+    honest.events.push(b.payoutEvent(w, w.nonce));
+    honest.balance = () => before() - w.amount;
+    await replaceDatabase();
+    passes(s, b.ledger + 2 * 17_280);
+    await waited(s, '2 days');
+    // The reconciler has looked when it started. Ingestion was behind.
+    expect(await verdict(s)).toMatchObject({ status: 'lagging' });
+    await s.ingest.pollOnce();
+    expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(honest.ledger);
+  }
+
+  it('does not pay again what the chain has forgotten, whoever is faster', async () => {
+    const s = await followed();
+    await paidLongAgo(s);
+    expect(s.honest.spent.has(s.w.nonce)).toBe(false); // it would let this pass
+    expect(await sees(s)).toBe(0);
+    expect(await verdict(s)).toMatchObject({ status: 'mismatch' });
+    expect(await sees(s)).toBe(0);
+  });
+
+  it('does not refund it either', async () => {
+    const s = await followed();
+    refuse(s);
+    await paidLongAgo(s);
+    await sees(s);
+    // So long is between two looks of the reconciler, too.
+    for (let i = 0; i < 10; i++) {
+      await follows(s, 15);
+      await sees(s);
+      expect(await status(s)).toBe('pending');
+    }
+    // Once it was read from an RPC that has it, it is what it was.
+    expect(await verdict(s)).toMatchObject({ status: 'mismatch' });
+    isHonestAgain(s);
+    await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, 1_000, s.honest.ledger));
+    await s.ingest.pollOnce();
+    expect(await status(s)).toBe('confirmed');
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('waits for what may be signed, although the second RPC was behind at that moment', async () => {
+    const s = await followed();
+    const start = s.b.ledger;
+    await follows(s, 50);
+    // Signed at the tip, by a primary that then died with its last seconds.
+    const validUntil = s.b.ledger + TTL;
+    await replaceDatabase();
+    refuse(s);
+    s.honest.ledger = start + 2;
+    await sees(s);
+    s.honest.ledger = s.b.ledger;
+    while (s.b.ledger + 10 < validUntil) {
+      await follows(s, 10);
+      await verdict(s);
+      await sees(s);
+      expect(await status(s), `ledger ${s.b.ledger}, valid until ${validUntil}`).toBe('pending');
+    }
+    await follows(s, 100);
+    await verdict(s);
+    await sees(s);
+    expect(await status(s)).toBe('failed');
+  });
+
+  it('nor does a rewind shorten that', async () => {
+    const s = await followed();
+    const start = s.b.ledger;
+    await follows(s, 50);
+    const validUntil = s.b.ledger + TTL;
+    await replaceDatabase();
+    await noticeLineage(as('withdrawals'), s.b.ledger);
+    // As far back as two healthy RPCs can be apart.
+    await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, start, start + 2));
+    refuse(s);
+    while (s.b.ledger + 10 < validUntil) {
+      await follows(s, 10);
+      await verdict(s);
+      await sees(s);
+      expect(await status(s), `ledger ${s.b.ledger}, valid until ${validUntil}`).toBe('pending');
+    }
+  });
+
+  it('knows how far anybody has seen the chain, when it notices', async () => {
+    const s = await followed();
+    await follows(s, 50);
+    await replaceDatabase();
+    expect(await noticeLineage(as('withdrawals'), s.b.ledger - 48)).toBe(true);
+    const { rows } = await db.query<{ behind_ledger: string }>(
+      `SELECT behind_ledger FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
+      [s.b.tenant.id],
+    );
+    expect(Number(rows[0]!.behind_ledger)).toBe(s.b.ledger);
+  });
+
+  it('does not believe one RPC about the amount of a payout that it has forgotten', async () => {
+    const s = await followed();
+    const { b, w, liar, honest } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const payout = b.payoutEvent(w, w.nonce);
+    happens(s, payout);
+    saysOf(liar, payout, { amount: 599n });
+    await s.ingest.pollOnce();
+    for (let i = 0; i < 3; i++) {
+      await sees(s);
+      await verdict(s);
+      expect(await status(s)).toBe('pending');
+    }
+    expect(honest.spent.has(w.nonce)).toBe(true);
+    // Undone and read again, it is the payout.
+    isHonestAgain(s);
+    const which = { eventId: payout.id, direction: 'out', reason: 'x', actor: 'cli:ops' } as const;
+    await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, payout.ledger - 1, honest.ledger));
+    await s.ingest.pollOnce();
+    expect(await status(s)).toBe('confirmed');
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('is committed for good before a signature is shown to anybody', async () => {
+    const s = await followed();
+    // A server that is set up to lose its last moments. (As the one that tests run on.)
+    const { rows } = await db.query<{ now: string }>(
+      `SELECT current_setting('synchronous_commit') AS now`,
+    );
+    expect(rows[0]!.now).toBe('off');
+    let inside = '';
+    await db.tx(async (tx) => {
+      await beginAttempt(tx, {
+        withdrawal: await s.b.reload(s.w),
+        tip: s.b.ledger,
+        signedLedger: s.b.ledger,
+        expirationLedger: s.b.ledger + TTL,
+        func: 'f',
+        auth: 'a',
+      });
+      const set = await tx.query<{ now: string }>(
+        `SELECT current_setting('synchronous_commit') AS now`,
+      );
+      inside = set.rows[0]!.now;
+    });
+    expect(inside).toBe('on');
+    expect(await status(s)).toBe('submitted');
+  });
+});
+
+describe('a restore into the same server', () => {
+  it('is noticed as well: it is another database', async () => {
+    const created = await createDatabase(inject('databaseUrl'));
+    const name = new URL(created.url).pathname.slice(1);
+    const copy = `${name}_copy`;
+    const admin = async (sql: string) => {
+      const client = new pg.Client({ connectionString: inject('databaseUrl') });
+      await client.connect();
+      await client.query(sql);
+      await client.end();
+    };
+    await created.owner.query(`INSERT INTO deployment (network_passphrase) VALUES ('test')`);
+    const known = (q: Database) =>
+      q
+        .query<{ known: boolean }>('SELECT lineage_is_known() AS known')
+        .then(({ rows }) => rows[0]!.known);
+    expect(await known(created.owner)).toBe(true);
+    await Promise.all([created.db.close(), created.owner.close()]);
+    await admin(`CREATE DATABASE ${copy} TEMPLATE ${name}`);
+    const url = new URL(created.url);
+    url.pathname = `/${copy}`;
+    const restored = new Database(url.href);
+    expect(await known(restored)).toBe(false);
+    await restored.query(`SELECT notice_lineage(1)`);
+    expect(await known(restored)).toBe(true);
+    // Or the tables are dropped, and loaded again.
+    await restored.query(`ALTER TABLE deployment RENAME TO deployment_before`);
+    await restored.query(`CREATE TABLE deployment AS SELECT * FROM deployment_before`);
+    expect(await known(restored)).toBe(false);
+    await restored.close();
+    await admin(`DROP DATABASE ${copy} WITH (FORCE)`);
+    await admin(`DROP DATABASE ${name} WITH (FORCE)`);
   });
 });

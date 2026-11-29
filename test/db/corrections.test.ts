@@ -12,14 +12,12 @@ import {
   customerBalances,
   type Database,
   failWithdrawal,
-  isBacked,
   leaseWithdrawals,
   ledgerTotalAt,
   listSuspense,
   recordReconciliation,
   reinstateEvent,
   requestWithdrawal,
-  resumeWithdrawals,
   rewindCursor,
   SUSPENSE,
   sendingStopped,
@@ -50,9 +48,21 @@ const balanceOf = async (b: Books, id: string) =>
 const totals = (b: Books) => assetTotals(db, b.tenant.id, b.asset.id);
 const move = (b: Books, from: string, to: string, amount: bigint) =>
   db.tx((tx) => transfer(tx, b.tenant.id, { from, to, asset: b.asset.id, amount }));
-const undo = (b: Books, eventId: string, direction: 'in' | 'out' = 'in') =>
+/** The chain, at its tip, has not seen the nonce of a payout. */
+const undo = (
+  b: Books,
+  eventId: string,
+  direction: 'in' | 'out' = 'in',
+  payout: { spent: boolean; ledger: number } | null = { spent: false, ledger: b.ledger },
+) =>
   db.tx((tx) =>
-    voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-20', actor: 'cli:ops' }),
+    voidEvent(tx, b.tenant.id, {
+      eventId,
+      direction,
+      reason: 'INC-20',
+      actor: 'cli:ops',
+      ...(payout && { payout }),
+    }),
   );
 const mismatch = async (b: Books, onChain: bigint) =>
   (await recordReconciliation(db, b.asset, { onChain, ledgerSeq: b.ledger })).status;
@@ -127,18 +137,16 @@ describe('an event that never happened', () => {
     await move(b, c.id, friend.id, 60n);
     const signed = await b.withdraw(c, 10n);
     await b.attempt(signed); // nothing can be done about it, so it is not there either
-    const queued = await b.withdraw(c, 5n);
     // This one would go out as soon as the books match.
-    await expect(undo(b, invented.id)).rejects.toMatchObject({
-      code: 'invalid_request',
-      details: { withdrawals: [queued.id] },
-    });
-    await b.fail(queued, 'cancelled', 'INC-20');
+    const queued = await b.withdraw(c, 5n);
     expect(await undo(b, invented.id)).toEqual({
-      fromCustomer: 30n,
-      suspense: -70n,
-      unfunded: [signed.id],
+      fromCustomer: 25n,
+      suspense: -75n,
+      unfunded: [queued.id, signed.id],
     });
+    expect(await balances(b, c)).toMatchObject({ balance: 15n, held: 15n, available: 0n });
+    await expect(b.attempt(queued)).rejects.toThrow('attempt refused');
+    await b.fail(queued, 'cancelled', 'INC-20');
     expect(await balances(b, c)).toMatchObject({ balance: 10n, held: 10n, available: 0n });
     expect(await totals(b)).toMatchObject({ suspense: -70n, world: 0n, customers: 70n });
     expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
@@ -168,21 +176,19 @@ describe('an event that never happened', () => {
     expect(await undo(b, outflow.id, 'out')).toMatchObject({ fromCustomer: 0n, suspense: 5n });
     expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
 
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    await b.resume();
     const w = await b.withdraw(c, 40n, { fee: 2n });
     const attempt = await b.attempt(w);
     const lie = b.payoutEvent(w, attempt.nonce);
     await b.ingest([lie]);
-    // It may happen yet, as long as its signature is valid.
+    // It may happen yet, as long as its signature is valid. Ingestion does not decide that.
+    await expect(undo(b, lie.id, 'out', null)).rejects.toThrow('was not asked');
     await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
     b.ledger = attempt.expirationLedger - 1;
-    await b.ingest([], b.ledger);
     await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
     b.ledger = lie.ledger + 59;
-    await b.ingest([], b.ledger);
     await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
     b.ledger += 1;
-    await b.ingest([], b.ledger);
     // The payout was booked. The money turns up in suspense, for whoever makes it good.
     expect(await undo(b, lie.id, 'out')).toMatchObject({ fromCustomer: 0n, suspense: 40n });
     expect(await mismatch(b, 100n)).toBe('ok');
@@ -325,7 +331,7 @@ describe('an event that never happened', () => {
     await b.ingest([], b.ledger);
     const w = await b.withdraw(c, 1n);
     await b.reconcile();
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
     expect(await b.fail(w)).toBe('failed');
     expect(await comparedThrough(db, b.asset)).toBe(b.ledger);
 
@@ -408,19 +414,23 @@ describe('an event that never happened', () => {
     const c = await b.customer();
     const invented = await b.deposit(c, 100n);
     let voided: Promise<unknown> = Promise.resolve();
-    await db.tx(async (tx) => {
-      await requestWithdrawal(tx, b.tenant.id, {
+    const w = await db.tx(async (tx) => {
+      const requested = await requestWithdrawal(tx, b.tenant.id, {
         customerId: c.id,
         asset: b.asset.id,
         amount: 100n,
         destination: accountAddress(),
         idempotencyKey: 'x',
       });
-      voided = undo(b, invented.id).catch((error: unknown) => error);
+      voided = undo(b, invented.id);
       await new Promise((resolve) => setTimeout(resolve, 300)); // it is about to commit
+      return requested;
     });
-    expect(await voided).toMatchObject({ message: expect.stringContaining('cancel them first') });
-    expect(await balanceOf(b, c.id)).toBe(100n);
+    expect(await voided).toEqual({ fromCustomer: 0n, suspense: -100n, unfunded: [w.id] });
+    await expect(b.attempt(w)).rejects.toThrow('attempt refused');
+    expect(await b.fail(w)).toBe('failed');
+    expect(await balanceOf(b, c.id)).toBe(0n);
+    expect(await totals(b)).toMatchObject({ suspense: 0n, world: 0n });
   });
 
   it('does not pay again a payout that was signed on the strength of it', async () => {
@@ -435,7 +445,7 @@ describe('an event that never happened', () => {
     expect(await undo(b, invented.id)).toEqual({
       fromCustomer: 10n,
       suspense: -90n,
-      unfunded: [w.id, second.id],
+      unfunded: [second.id, w.id],
     });
     // Its signature dies, and the books are right again.
     b.ledger = attempt.expirationLedger;
@@ -447,6 +457,7 @@ describe('an event that never happened', () => {
     const again = db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal: w,
+        tip: b.ledger,
         signedLedger: b.ledger,
         expirationLedger: b.ledger + 60,
         func: 'f',

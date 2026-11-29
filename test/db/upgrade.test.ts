@@ -277,6 +277,7 @@ it('a database from before comes through all migrations with everything it had',
   const attempt = await db.tx((tx) =>
     beginAttempt(tx, {
       withdrawal: w,
+      tip: 950,
       signedLedger: 950,
       expirationLedger: 1_010,
       func: 'f',
@@ -413,5 +414,42 @@ it('entries that were numbered out of order before there was an order are no vio
   expect(Number(ordered[0]!.first)).toBeGreaterThan(1);
   await db.close();
   await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+  await admin.end();
+});
+
+it('a database does not take itself for another one, because it says differently who it is', async () => {
+  const admin = new pg.Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  const same = `${name}_same`;
+  await admin.query(`CREATE DATABASE ${same}`);
+  const url = new URL(inject('databaseUrl'));
+  url.pathname = `/${same}`;
+  const db = new Database(url.href);
+  const known = async () =>
+    (await db.query<{ known: boolean }>('SELECT lineage_is_known() AS known')).rows[0]!.known;
+  await migrate(db, await only(17));
+  await db.query(`INSERT INTO deployment (network_passphrase) VALUES ('test')`);
+  const { rows } = await db.query<{ lineage: string }>('SELECT lineage FROM deployment');
+  expect(rows[0]!.lineage).toMatch(/^\d+\/[0-9A-F]{8}$/);
+  expect(await known()).toBe(true);
+  await migrate(db, await only(18));
+  await migrate(db, MIGRATIONS);
+  expect(await known()).toBe(true);
+  // One that was another one before, still is.
+  await db.query(`UPDATE deployment SET lineage = 'another/00000001'`);
+  await db.query(`DELETE FROM schema_migrations WHERE name LIKE '0019%'`);
+  for (const what of [
+    'TRIGGER ingest_cursor_guard ON ingest_cursor',
+    'FUNCTION ingest_cursor_guard()',
+    'FUNCTION shortfalls(uuid)',
+    'FUNCTION last_movement(uuid)',
+    'INDEX chain_events_moved',
+  ]) {
+    await db.query(`DROP ${what}`);
+  }
+  await migrate(db, MIGRATIONS);
+  expect(await known()).toBe(false);
+  await db.close();
+  await admin.query(`DROP DATABASE ${same} WITH (FORCE)`);
   await admin.end();
 });

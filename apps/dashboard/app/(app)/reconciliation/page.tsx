@@ -108,6 +108,10 @@ export default async function Reconciliation() {
                       cell: (e) => <Amount units={e.amount} decimals={decimals} />,
                     },
                     { head: 'ID', cell: (e) => e.muxed_id ?? 'none' },
+                    {
+                      head: 'Spent',
+                      cell: (e) => (e.spent_nonces ? e.spent_nonces.join(', ') || 'nothing' : ''),
+                    },
                     { head: 'Transaction', cell: (e) => <Mono text={e.tx_hash} /> },
                     {
                       head: 'Ledger',

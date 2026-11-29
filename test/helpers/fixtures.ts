@@ -15,11 +15,13 @@ import {
   getCursor,
   getTenant,
   getWithdrawal,
+  isBacked,
   ledgerTotalAt,
   type PoolEvent,
   recordReconciliation,
   requestWithdrawal,
   resolveAsset,
+  resumeWithdrawals,
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
@@ -157,6 +159,7 @@ export class Books {
     const attempt = await this.db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal,
+        tip: this.ledger,
         signedLedger: this.ledger,
         expirationLedger: this.ledger + ttl,
         func: 'func',
@@ -176,17 +179,31 @@ export class Books {
   }
 
   /** Records a reconciliation at the tip. The chain agrees, or is off by `difference`. */
-  async reconcile(difference = 0n) {
+  async reconcile(difference = 0n, options: { forTheRecord?: boolean } = {}) {
     await this.compared();
     const total = await ledgerTotalAt(this.db, this.tenant.id, this.asset.id, this.ledger);
-    return recordReconciliation(this.db, this.asset, {
-      ledgerSeq: this.ledger,
-      onChain: total + difference,
+    const reading = { ledgerSeq: this.ledger, onChain: total + difference };
+    return recordReconciliation(this.db, this.asset, reading, options);
+  }
+
+  /** Whether a payout may be signed, as far as proofs go. */
+  backed(withdrawal: Withdrawal): Promise<boolean> {
+    return isBacked(this.db, withdrawal, this.ledger);
+  }
+
+  /** Somebody has seen why payouts are stopped, and starts them again. */
+  resume(
+    options: { despiteMismatch?: boolean; despiteShortfall?: boolean } = {},
+  ): Promise<boolean> {
+    return this.db.tx(async (tx) => {
+      const { withdrawalsPausedAt: seen } = await getTenant(tx, this.tenant.id);
+      return resumeWithdrawals(tx, this.tenant.id, 'cli:ops', seen ?? new Date(), options);
     });
   }
 
-  /** Gives up on a payout that the chain, at its tip, has not seen. */
-  fail(withdrawal: { id: string }, code = 'x', message = code): Promise<Failing> {
+  /** Gives up on a payout that the chain, at its tip, has not seen. The books are right. */
+  async fail(withdrawal: { id: string }, code = 'x', message = code): Promise<Failing> {
+    await this.reconcile(0n, { forTheRecord: false });
     return this.db.tx((tx) =>
       failWithdrawal(
         tx,

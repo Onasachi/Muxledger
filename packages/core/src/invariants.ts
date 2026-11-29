@@ -40,6 +40,14 @@ export async function checkInvariants(
        FROM ledger_entries GROUP BY tenant_id, txn_id HAVING count(*) < 2`,
   );
   await check(
+    'every transaction is about one thing',
+    `SELECT tenant_id, txn_id AS subject, min(reason) || ', ' || max(reason) AS detail
+       FROM ledger_entries GROUP BY tenant_id, txn_id
+     HAVING min(reason) <> max(reason) OR min(ref_type) <> max(ref_type)
+         OR min(ref_id) <> max(ref_id)
+         OR count(ref_type) NOT IN (0, count(*)) OR count(ref_id) NOT IN (0, count(*))`,
+  );
+  await check(
     'cached balance equals the sum of entries',
     `SELECT a.tenant_id, a.id AS subject,
             'cached ' || a.balance || ', entries ' || COALESCE(sum(e.amount), 0) AS detail
@@ -161,8 +169,48 @@ export async function checkInvariants(
               WHEN 'fee' THEN (a.kind = 'fees' AND e.amount = w.fee)
                            OR (a.id = w.account_id AND e.amount = -w.fee)
               WHEN 'opening' THEN a.kind IN ('world','suspense')
+              WHEN 'void' THEN a.kind IN ('world','suspense')
+                            OR a.customer_id = c.customer_id OR a.id = w.account_id
+              WHEN 'repayment' THEN c.direction = 'in' AND c.status = 'void' AND CASE a.kind
+                WHEN 'suspense' THEN e.amount > 0
+                WHEN 'customer' THEN e.amount < 0 AND a.customer_id = c.customer_id
+                ELSE false END
               ELSE true
             END, false)`,
+  );
+  await check(
+    'nobody paid back more than they owed',
+    `SELECT c.tenant_id, c.id AS subject, sum(e.amount) || ' too much' AS detail
+       FROM ledger_entries e
+       JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'suspense'
+       JOIN chain_events c ON c.id::text = e.ref_id AND c.direction = 'in' AND c.status = 'void'
+      WHERE e.ref_type = 'chain_event' AND e.reason IN ('void','repayment')
+        AND c.customer_id IS NOT NULL
+      GROUP BY c.id HAVING sum(e.amount) > 0`,
+  );
+  await check(
+    'what was ignored moved nothing',
+    `SELECT c.tenant_id, c.id AS subject, c.direction || ' ' || c.amount AS detail
+       FROM chain_events c JOIN assets s ON s.id = c.asset_id
+      WHERE c.status = 'ignored' AND c.amount > 0 AND c.ledger_seq > s.opening_ledger`,
+  );
+  await check(
+    'an opening balance is the one that was found',
+    `SELECT s.tenant_id, s.id AS subject,
+            'found ' || found.amount || ', booked ' || booked.amount AS detail
+       FROM assets s
+      CROSS JOIN LATERAL (
+        SELECT sum(CASE l.action WHEN 'asset.added' THEN l.detail ->> 'opening_balance'
+                                 ELSE l.detail ->> 'difference' END::numeric) AS amount
+          FROM audit_log l
+         WHERE l.tenant_id = s.tenant_id AND l.target = s.id::text
+           AND l.action IN ('asset.added','asset.opening_corrected')) found
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(-sum(e.amount), 0) AS amount
+          FROM ledger_entries e
+          JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'world'
+         WHERE e.ref_type = 'asset' AND e.ref_id = s.id::text AND e.reason = 'opening') booked
+      WHERE found.amount IS NOT NULL AND found.amount <> booked.amount`,
   );
   await check(
     'what happened once is booked once, on two accounts',

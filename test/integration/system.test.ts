@@ -1,8 +1,8 @@
 import {
+  adjust,
   checkInvariants,
   failWithdrawal,
   getCursor,
-  resumeWithdrawals,
   rewindCursor,
   voidEvent,
 } from '@muxledger/core';
@@ -29,7 +29,7 @@ import {
 import pino from 'pino';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import type { TestAsset } from '../helpers/chain.js';
-import { type Business, eventually, System } from '../helpers/system.js';
+import { type Business, eventually, insist, resume, System } from '../helpers/system.js';
 
 let system: System;
 let usd: TestAsset;
@@ -391,13 +391,22 @@ async function withSubmitter(
   }
 }
 
-/** As the command line does. */
-async function cancel(id: string, b: Business) {
-  const unspentAt = await system.chain.rpc.getLatestLedger();
-  await eventually(
-    async () => (await getCursor(system.db, b.tenant.id, 'main')).ledgerSeq >= unspentAt,
-    'ingestion',
+/** Somebody decides who bears what suspense is short of. */
+const charge = (c: Customer, amount: bigint) =>
+  system.db.tx((tx) =>
+    adjust(tx, acme.tenant.id, {
+      asset: 'USDX',
+      from: c.customer_id,
+      to: 'suspense',
+      amount,
+      reason: 'test',
+      actor: 'cli:ops',
+    }),
   );
+
+/** As the command line does, once the books match. */
+async function cancel(id: string) {
+  const unspentAt = await system.chain.rpc.getLatestLedger();
   const unmade = { unspentAt, signatureLedgers: 60 };
   const failure = { code: 'cancelled', message: 'test' };
   expect(await system.db.tx((tx) => failWithdrawal(tx, id, failure, unmade))).toBe('failed');
@@ -693,7 +702,7 @@ describe('attacks and crashes', () => {
         expect(done.status).toBe('confirmed');
         expect(await balance(c)).toMatchObject({ balance: '40', held: '0' });
         await reconciled(acme);
-        await acme.mux.withdrawals.resume();
+        await resume(acme);
       },
       { authTtlLedgers: 6 },
     );
@@ -755,7 +764,7 @@ describe('attacks and crashes', () => {
         expect(done.status).toBe('confirmed');
         await balanceIs(c, 100n);
         await reconciled(acme);
-        await acme.mux.withdrawals.resume();
+        await resume(acme);
       },
       { authTtlLedgers: 6 },
     );
@@ -786,28 +795,31 @@ describe('attacks and crashes', () => {
     }
     expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
     expect(await tokenBalance(recipient.publicKey())).toBe(0n);
-    await expect(b.mux.withdrawals.resume()).rejects.toMatchObject({ code: 'books_mismatch' });
+    await expect(resume(b)).rejects.toMatchObject({ code: 'books_mismatch' });
 
     // Undone, and read again from an RPC that tells the truth.
     system.rpc.swapIds = null;
-    await cancel(id, b);
     const { rows } = await system.db.query<{ event_id: string }>(
       `SELECT event_id FROM chain_events WHERE tenant_id = $1 AND customer_id = $2`,
       [b.tenant.id, thief.customer_id],
     );
     await system.db.tx(async (tx) => {
-      await voidEvent(tx, b.tenant.id, {
+      const undone = await voidEvent(tx, b.tenant.id, {
         eventId: rows[0]!.event_id,
         direction: 'in',
         reason: 'test',
         actor: 'cli:ops',
       });
+      expect(undone).toEqual({ fromCustomer: 0n, suspense: -300n, unfunded: [id] });
       await rewindCursor(tx, b.tenant.id, before);
     });
     await balanceIs(victim, 300n, b);
-    await balanceIs(thief, 0n, b);
     await reconciled(b);
-    await b.mux.withdrawals.resume();
+    // The payout that it was for still holds the money.
+    await expect(resume(b)).rejects.toMatchObject({ code: 'books_short' });
+    await cancel(id);
+    await balanceIs(thief, 0n, b);
+    await resume(b);
     const honestly = await withdraw(victim, 300n, recipient.publicKey(), b);
     expect((await b.mux.withdrawals.waitFor(honestly.withdrawal_id, { pollMs: 200 })).status).toBe(
       'confirmed',
@@ -842,10 +854,8 @@ describe('attacks and crashes', () => {
     expect((await b.mux.withdrawals.get(id)).status).toBe('pending');
     expect(await tokenBalance(recipient.publicKey())).toBe(10n);
     // Resuming does not help either: the books still do not match.
-    await expect(b.mux.withdrawals.resume()).rejects.toMatchObject({ code: 'books_mismatch' });
-    await system.db.tx((tx) =>
-      resumeWithdrawals(tx, b.tenant.id, 'cli:ops', { despiteMismatch: true }),
-    );
+    await expect(resume(b)).rejects.toMatchObject({ code: 'books_mismatch' });
+    await insist(system, b);
     for (let i = 0; i < 10; i++) {
       await system.db.query('UPDATE withdrawals SET next_attempt_at = now() WHERE id = $1', [id]);
       await sleep(300);
@@ -878,13 +888,11 @@ describe('attacks and crashes', () => {
           actor: 'cli:ops',
         }),
       );
-    await expect(undo()).rejects.toThrow('cancel them first');
-    await cancel(id, b);
-    expect(await undo()).toEqual({ fromCustomer: 100n, suspense: 0n, unfunded: [] });
+    expect(await undo()).toEqual({ fromCustomer: 0n, suspense: -100n, unfunded: [id] });
+    await reconciled(b);
+    await cancel(id);
     await balanceIs(thief, 100n, b);
-    await system.db.tx((tx) =>
-      resumeWithdrawals(tx, b.tenant.id, 'cli:ops', { despiteMismatch: true }),
-    );
+    await resume(b);
     const honestly = await withdraw(thief, 100n, recipient.publicKey(), b);
     expect((await b.mux.withdrawals.waitFor(honestly.withdrawal_id, { pollMs: 200 })).status).toBe(
       'confirmed',
@@ -919,7 +927,7 @@ describe('attacks and crashes', () => {
         expect(submissions).toBe(1);
         expect(await tokenBalance(recipient.publicKey())).toBe(0n);
 
-        await acme.mux.withdrawals.resume();
+        await resume(acme);
         await system.db.query('UPDATE withdrawals SET next_attempt_at = now()');
         expect((await drive(worker, w.withdrawal_id)).status).toBe('confirmed');
         expect(await tokenBalance(recipient.publicKey())).toBe(60n);
@@ -1068,7 +1076,12 @@ describe('circuit breaker', () => {
     await expect(withdraw(c, 1n, recipient.publicKey())).rejects.toMatchObject({
       code: 'withdrawals_paused',
     });
-    await acme.mux.withdrawals.resume();
+    await expect(resume(acme)).rejects.toMatchObject({
+      code: 'books_short',
+      details: { short: [{ asset: 'USDX', amount: '30' }] },
+    });
+    await charge(c, 30n);
+    await resume(acme);
     const w = await withdraw(c, 1n, recipient.publicKey());
     expect(await acme.mux.withdrawals.waitFor(w.withdrawal_id, { pollMs: 200 })).toMatchObject({
       status: 'confirmed',
@@ -1076,7 +1089,7 @@ describe('circuit breaker', () => {
   });
 
   it('trips when the operator key is used behind our back', async () => {
-    await funded(100n);
+    const c = await funded(100n);
     const thief = await system.chain.holder(usd, 0n);
     // Someone with the stolen operator key pays themselves, within the on-chain cap.
     const { transferCall, hostFunction, signAuthEntry, unsignedAuthEntry, randomNonce } =
@@ -1111,6 +1124,7 @@ describe('circuit breaker', () => {
       (e) => e.data.kind === 'transfer' && e.data.to === thief.publicKey(),
     );
     expect(alert.data).toMatchObject({ amount: '9', withdrawals_paused: true });
-    await acme.mux.withdrawals.resume();
+    await charge(c, 9n);
+    await resume(acme);
   });
 });

@@ -370,7 +370,7 @@ describe('setting up a business from the command line', () => {
       run('event', 'reinstate', 'Acme', event.event_id, '--direction', 'in', '--reason', 'r');
 
     expect((await undo()).err).toContain('the chain has this event');
-    expect((await reinstate()).err).toContain('it was not undone');
+    expect((await reinstate()).err).toContain('booked as credited');
     // Somebody insists, and is wrong.
     expect(JSON.parse((await undo('--unverified', 'yes')).out)).toMatchObject({
       taken_from_customer: '50',
@@ -384,7 +384,18 @@ describe('setting up a business from the command line', () => {
         detail: { events: [{ what: 'not_in_books', event_id: event.event_id, amount: '50' }] },
       },
     });
-    expect((await run('withdrawals', 'resume', 'Acme')).err).toContain('do not match the chain');
+    /** Whoever wants payouts to go on is told why they were stopped, and has to say so. */
+    const resume = async (...more: string[]) => {
+      const told = await run('withdrawals', 'resume', 'Acme');
+      expect(told).toMatchObject({ code: 1, err: expect.stringContaining('paused since') });
+      const seen = /--seen (\S+)/.exec(told.err)![1]!;
+      return run('withdrawals', 'resume', 'Acme', '--seen', seen, ...more);
+    };
+    const longAgo = ['--seen', '2026-01-01T00:00:00Z', '--despite-mismatch', 'yes'];
+    expect((await run('withdrawals', 'resume', 'Acme', ...longAgo)).err).toContain(
+      'stopped again meanwhile',
+    );
+    expect((await resume()).err).toContain('do not match the chain');
     expect((await run('asset', 'correct-opening', 'Acme', 'USDX', '--reason', 'r')).err).toContain(
       'it is not the opening balance that is wrong',
     );
@@ -399,7 +410,8 @@ describe('setting up a business from the command line', () => {
     expect(back.note).toContain(`rewind to ledger ${Number(event.ledger_seq) - 1}`);
     expect((await rewind(Number(event.ledger_seq) - 1)).code).toBe(0);
     expect(await reconciled()).toMatchObject({ code: 0, asset: { status: 'ok' } });
-    expect((await run('withdrawals', 'resume', 'Acme')).code).toBe(0);
+    expect(await resume()).toMatchObject({ code: 0, out: expect.stringContaining('resumed') });
+    expect((await run('withdrawals', 'resume', 'Acme')).out).toContain('not paused');
     expect((await run('asset', 'correct-opening', 'Acme', 'USDX', '--reason', 'r')).out).toContain(
       'nothing to correct',
     );

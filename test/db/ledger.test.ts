@@ -27,7 +27,6 @@ import {
   fittingOutflow,
   getCursor,
   idempotent,
-  isBacked,
   latestReconciliations,
   leaseOutbox,
   leaseWithdrawals,
@@ -41,11 +40,11 @@ import {
   markDelivered,
   migrate,
   type PoolEvent,
+  PROVEN_WITHIN,
   parseAmount,
   pauseWithdrawals,
   pinNetwork,
   post,
-  type Queryable,
   ROLES,
   recordOutcome,
   recordReconciliation,
@@ -101,6 +100,7 @@ describe('with many customers', () => {
     const b = await Books.create(db);
     const c = await b.customer();
     await b.deposit(c, 100n);
+    await b.reconcile(); // which does read all of them, the first time
     // Enough that the planner prefers an index, and that reading all of them shows.
     await owner.query(
       `WITH many AS (
@@ -1304,6 +1304,7 @@ describe('withdrawals', () => {
       db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal: w,
+          tip: b.ledger,
           signedLedger: b.ledger,
           expirationLedger: b.ledger + 60,
           func: 'f',
@@ -1312,7 +1313,7 @@ describe('withdrawals', () => {
       );
 
     // Proof from before the request says nothing about what came after.
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     expect(await sign()).toBeNull();
     // Nor does a look that finds the hole.
     expect((await b.reconcile(-500n)).status).toBe('mismatch');
@@ -1345,14 +1346,14 @@ describe('withdrawals', () => {
     // Good news moves the proof and leaves no row; the latest result says so.
     await b.deposit(c, 50n);
     const w = await b.withdraw(c, 150n);
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     const quick = (onChain: bigint) =>
       recordReconciliation(db, b.asset, { ledgerSeq: b.ledger, onChain }, { forTheRecord: false });
     expect(await quick(150n)).toMatchObject({ status: 'ok', ledgerSeq: b.ledger, onChain: 150n });
     // That the total is right is not enough.
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     await b.compared();
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
     expect(await rows()).toBe(1);
     expect((await latestReconciliations(db, b.tenant.id))[0]).toMatchObject({
       status: 'ok',
@@ -1402,7 +1403,8 @@ describe('withdrawals', () => {
 
       await db.tx(async (tx) => {
         await setAssetEnabled(tx, b.tenant.id, b.asset.id, true);
-        await resumeWithdrawals(tx, b.tenant.id, 'test');
+        const { withdrawalsPausedAt: seen } = await b.tenantNow();
+        await resumeWithdrawals(tx, b.tenant.id, 'test', seen!);
         await setCustomerStatus(tx, b.tenant.id, c.id, 'active', 'test');
       });
       expect(await sendingStopped(db, queued.id)).toBeNull();
@@ -1418,6 +1420,7 @@ describe('withdrawals', () => {
     await b.reconcile();
     const params = {
       withdrawal: w,
+      tip: b.ledger,
       signedLedger: b.ledger,
       expirationLedger: b.ledger + 60,
       func: 'func',
@@ -1577,7 +1580,7 @@ describe('withdrawals', () => {
     await b.ingest([b.payoutEvent(w, 12345n)]);
     b.ledger += 10;
     await b.ingest([], b.ledger);
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    await b.resume({ despiteShortfall: true });
     const attempt = await b.attempt(w, 10);
     expect(await fittingOutflow(db, w, attempt)).toBeNull();
     b.ledger = attempt.expirationLedger;
@@ -1612,7 +1615,7 @@ describe('withdrawals', () => {
       spentNonces: [nonce],
     });
     expect(await restored.ingest([event])).toEqual(['unexpected']);
-    await db.tx((tx) => resumeWithdrawals(tx, restored.tenant.id, 'cli:ops'));
+    await restored.resume({ despiteShortfall: true });
 
     // With the same terms or with others: this key has paid.
     for (const amount of [40n, 41n]) {
@@ -1637,7 +1640,7 @@ describe('withdrawals', () => {
       type: 'outflow.unexpected',
       data: { withdrawal_id: w.id, event_id: event.id },
     });
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'));
+    await b.resume({ despiteShortfall: true });
     await expect(b.attempt(w)).rejects.toThrow('attempt refused');
   });
 
@@ -1669,6 +1672,7 @@ describe('withdrawals', () => {
     await db.tx(async (tx) => {
       await beginAttempt(tx, {
         withdrawal: w,
+        tip: b.ledger,
         signedLedger: b.ledger,
         expirationLedger: b.ledger + 60,
         func: 'func',
@@ -1703,7 +1707,7 @@ describe('withdrawals', () => {
     await b.attempt(w);
     expect(await b.fail(w)).toBe('not_pending');
     expect((await b.reload(w)).status).toBe('submitted');
-    // Nor before ingestion has got to the ledger at which the chain was asked.
+    // Nor unless the books were found to match the chain not long before it was asked.
     const queued = await b.withdraw(c, 1n);
     const ask = (unspentAt: number) =>
       db.tx((tx) =>
@@ -1717,9 +1721,9 @@ describe('withdrawals', () => {
           },
         ),
       );
-    expect(await ask(b.ledger + 1)).toBe('behind');
+    expect(await ask(b.ledger + PROVEN_WITHIN + 1)).toBe('unproven');
     expect((await b.reload(queued)).status).toBe('pending');
-    expect(await ask(b.ledger)).toBe('failed');
+    expect(await ask(b.ledger + PROVEN_WITHIN)).toBe('failed');
     expect(await balanceOf(b, c.id)).toMatchObject({ held: 40n, available: 60n });
   });
 
@@ -1878,7 +1882,7 @@ describe('withdrawals', () => {
     expect(leased).toContain(signed.id);
     expect(leased).not.toContain(queued.id);
 
-    expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops'))).toBe(true);
+    expect(await b.resume()).toBe(true);
     await b.attempt(queued);
   });
 
@@ -1889,33 +1893,36 @@ describe('withdrawals', () => {
     const theft = () =>
       b.event({ from: b.tenant.account, to: accountAddress(), amount: 5n, spentNonces: [] });
     await b.ingest([theft()]);
-    const resume = (meanwhile?: () => Promise<unknown>) =>
-      db.tx(async (tx) => {
-        // As `resumeWithdrawals` does: first it looks.
-        const seen = await b.tenantNow();
-        expect(seen.withdrawalsPausedAt).not.toBeNull();
-        const query: Queryable['query'] = async (text, values) => {
-          if (String(text).startsWith('UPDATE tenants')) await meanwhile?.();
-          return tx.query(text, values);
-        };
-        return resumeWithdrawals({ query } as never, b.tenant.id, 'ops');
-      });
-    await expect(resume(() => b.ingest([theft()]))).rejects.toMatchObject({
+    // What is covered, so that only the alerts are in the way.
+    await b.deposit(null, 100n);
+    const shown = (await b.tenantNow()).withdrawalsPausedAt!;
+    const resume = (seen: Date) =>
+      db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops', seen, { despiteShortfall: true }));
+    await b.ingest([theft()]);
+    const paused = await b.tenantNow();
+    await expect(resume(shown)).rejects.toMatchObject({
       code: 'withdrawals_paused',
       message: 'payouts were stopped again meanwhile',
+      details: {
+        reason: paused.withdrawalsPausedReason,
+        since: paused.withdrawalsPausedAt!.toISOString(),
+      },
     });
-    const paused = await b.tenantNow();
     expect(paused.withdrawalsPausedReason!.match(/unexpected transfer/g)).toHaveLength(2);
+    const pause = (reason: string, actor: string) =>
+      db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, reason, actor));
     // The same alert again says nothing new.
-    await db.tx((tx) =>
-      pauseWithdrawals(tx, b.tenant.id, paused.withdrawalsPausedReason!.split('; ')[0]!, 'system'),
-    );
+    expect(await pause(paused.withdrawalsPausedReason!.split('; ')[0]!, 'system')).toBe(false);
     expect(await b.tenantNow()).toEqual(paused);
-    // Nor does a human who stops what is stopped.
-    expect(await db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, 'drill', 'ops'))).toBe(false);
-    expect(await resume()).toBe(true);
+    // A human who stops what is stopped has a reason of their own.
+    expect(await pause('drill', 'ops')).toBe(true);
+    expect(await pause('drill', 'ops')).toBe(false);
+    await expect(resume(paused.withdrawalsPausedAt!)).rejects.toThrow('stopped again meanwhile');
+    const drill = await b.tenantNow();
+    expect(drill.withdrawalsPausedReason).toBe(`${paused.withdrawalsPausedReason}; drill`);
+    expect(await resume(drill.withdrawalsPausedAt!)).toBe(true);
     expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
-    expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'ops'))).toBe(false);
+    expect(await resume(drill.withdrawalsPausedAt!)).toBe(false);
   });
 });
 
@@ -2148,15 +2155,14 @@ describe('reconciliation', () => {
     await b.deposit(c, 100n);
     const w = await b.withdraw(c, 40n);
     await b.reconcile();
-    expect(await isBacked(db, w)).toBe(true);
+    expect(await b.backed(w)).toBe(true);
     b.ledger += 5;
     await b.ingest([], b.ledger);
     expect((await b.reconcile(-1n)).status).toBe('mismatch');
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
 
     // Resuming does not help, nor does proof from before.
-    const resume = (options?: { despiteMismatch: boolean }) =>
-      db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops', options));
+    const resume = (options?: { despiteMismatch: boolean }) => b.resume(options);
     await expect(resume()).rejects.toMatchObject({
       code: 'books_mismatch',
       details: { assets: ['USDC'] },
@@ -2166,6 +2172,7 @@ describe('reconciliation', () => {
       db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal: w,
+          tip: b.ledger,
           signedLedger: b.ledger,
           expirationLedger: b.ledger + 60,
           func: 'func',
@@ -2174,7 +2181,7 @@ describe('reconciliation', () => {
       );
     expect(await sign()).toBeNull();
     expect(await run(b, 100n, b.ledger - 1)).toMatchObject({ status: 'mismatch' });
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
     expect(await sign()).toBeNull();
 
     b.ledger += 1;
@@ -2198,10 +2205,9 @@ describe('reconciliation', () => {
     const c = await b.customer();
     await b.deposit(c, 100n);
     expect((await b.reconcile(-1n)).status).toBe('mismatch');
-    const despiteMismatch = { despiteMismatch: true };
-    await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops', despiteMismatch));
+    await b.resume({ despiteMismatch: true });
     const w = await b.withdraw(c, 40n);
-    expect(await isBacked(db, w)).toBe(false);
+    expect(await b.backed(w)).toBe(false);
   });
 
   describe('by the reconciler', () => {
@@ -2536,18 +2542,16 @@ describe('ingestion', () => {
       // What was proven about a time that has not come proves nothing.
       const w = await b.withdraw(c, 10n);
       expect(w.requestedLedger).toBe(tip);
-      expect(await isBacked(db, w)).toBe(true); // through `tip`, which was looked at
+      expect(await b.backed(w)).toBe(true); // through `tip`, which was looked at
       b.ledger += 1;
       await poll(b, b.ledger);
       const later = await b.withdraw(c, 10n);
-      expect(await isBacked(db, later)).toBe(false);
+      expect(await b.backed(later)).toBe(false);
       expect((await b.reconcile()).status).toBe('ok');
-      expect(await isBacked(db, later)).toBe(true);
+      expect(await b.backed(later)).toBe(true);
       expect((await b.reconcile(-1n)).status).toBe('mismatch');
-      expect(await isBacked(db, later)).toBe(false);
-      await expect(
-        db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops')),
-      ).rejects.toMatchObject({ code: 'books_mismatch' });
+      expect(await b.backed(later)).toBe(false);
+      await expect(b.resume()).rejects.toMatchObject({ code: 'books_mismatch' });
 
       await inTheFuture('mismatch');
       // Nor does it refute anything that is found from now on.
@@ -2556,8 +2560,8 @@ describe('ingestion', () => {
         await poll(b, b.ledger);
         expect(await b.reconcile()).toMatchObject({ status: 'ok', ledgerSeq: b.ledger });
       }
-      expect(await isBacked(db, later)).toBe(true);
-      expect(await db.tx((tx) => resumeWithdrawals(tx, b.tenant.id, 'cli:ops'))).toBe(true);
+      expect(await b.backed(later)).toBe(true);
+      expect(await b.resume()).toBe(true);
       // And nobody can claim the future again.
       await expect(poll(b, 50_000)).rejects.toThrow('cannot have closed yet');
     });

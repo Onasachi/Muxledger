@@ -56,7 +56,8 @@ describe('MuxLedger', () => {
 
   it('uses the key it is given', async () => {
     const { mux, header } = client({ body: {} });
-    await mux.withdrawals.resume({ idempotencyKey: 'order-7' });
+    const since = '2026-11-29T22:00:00.000Z';
+    await mux.withdrawals.resume({ since }, { idempotencyKey: 'order-7' });
     expect(header(0, 'idempotency-key')).toBe('order-7');
   });
 

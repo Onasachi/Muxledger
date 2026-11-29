@@ -4,11 +4,13 @@ import {
   compareEvents,
   type Database,
   type EventDifference,
+  eventsToCome,
   getCursor,
   getTenant,
   ledgerTotalAt,
   listAssets,
   listTenants,
+  MAX_APART,
   type Movement,
   movements,
   parseReconciliationRequest,
@@ -67,8 +69,6 @@ export type ReconcileResult =
 
 /** A chain that has not moved for so long is an RPC that is stuck. */
 const MAX_AGE_MS = 120_000;
-/** Ledgers that two healthy RPCs can be apart. */
-const MAX_APART = 60;
 
 /** More than a ledger can have. */
 const MANY_EVENTS = 50_000;
@@ -274,7 +274,14 @@ export class Reconciler {
       }
       // (An RPC that repeats itself says nothing new about ledgers that were compared.)
       const fresh = page.events.filter((event) => event.ledger > from);
-      seen.push(...fresh.flatMap((event) => understand(account, asset, event)));
+      for (const event of fresh) {
+        const understood = await this.#understand(account, asset, event, source, deadline, signal);
+        if (!understood) {
+          const unknown = `the RPC does not have transaction ${event.txHash} of ledger ${event.ledger}, so what it spent cannot be compared`;
+          return { differences: [], unknown };
+        }
+        seen.push(...understood);
+      }
       cursor = page.cursor;
       const upTo = Math.min(page.scannedThrough, through);
       if (upTo <= from) {
@@ -302,7 +309,43 @@ export class Reconciler {
       from = upTo;
       seen = seen.filter((m) => m.ledger > upTo);
     }
-    return { differences: [] };
+    return { differences: await eventsToCome(db, asset, through + MAX_APART) };
+  }
+
+  /**
+   * What an event did to the pool. An event that cannot be understood is like no event in the
+   * books. One that took something out also spent something: that says which payout it was.
+   */
+  async #understand(
+    account: string,
+    asset: Asset,
+    event: ContractEvent,
+    source: EventSource,
+    deadline: number,
+    signal?: AbortSignal,
+  ): Promise<Movement[] | null> {
+    if (event.contractId !== asset.contract) return [];
+    const decoded = decodeTokenEvent(event.topics, event.data);
+    if (!decoded.ok) {
+      const { id: eventId, ledger, txHash } = event;
+      const nothing = { from: null, to: account, amount: 0n, muxedId: null, spentNonces: null };
+      return [{ eventId, ledger, txHash, direction: 'in', type: decoded.reason, ...nothing }];
+    }
+    let spentNonces: bigint[] | null = null;
+    if (decoded.event.from === account) {
+      for (;;) {
+        spentNonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
+        // (Events can be there a little before their transactions.)
+        if (spentNonces || Date.now() >= deadline) break;
+        await sleep(200, signal);
+      }
+      spentNonces ??=
+        (await this.#o.archive
+          ?.spentNonces(event.txHash, event.ledger, account, signal)
+          .catch(() => null)) ?? null;
+      if (!spentNonces) return null;
+    }
+    return movements(account, { ...event, ...decoded.event, spentNonces });
   }
 
   /** Why a balance of this ledger is too old to prove anything, if it is. */
@@ -334,24 +377,4 @@ export class Reconciler {
       await sleep(100, signal);
     }
   }
-}
-
-/** An event that cannot be understood is like no event in the books. */
-function understand(account: string, asset: Asset, event: ContractEvent): Movement[] {
-  if (event.contractId !== asset.contract) return [];
-  const decoded = decodeTokenEvent(event.topics, event.data);
-  if (decoded.ok) return movements(account, { ...event, ...decoded.event });
-  return [
-    {
-      eventId: event.id,
-      ledger: event.ledger,
-      txHash: event.txHash,
-      direction: 'in',
-      type: decoded.reason,
-      from: null,
-      to: account,
-      amount: 0n,
-      muxedId: null,
-    },
-  ];
 }

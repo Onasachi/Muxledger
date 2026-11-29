@@ -43,7 +43,11 @@ export interface Entry {
     | 'assignment'
     | 'outflow'
     | 'opening'
-    | 'adjust';
+    | 'adjust'
+    /** A deposit that never happened, as far as the customer could pay it back. */
+    | 'void'
+    /** The rest of it, since. */
+    | 'repayment';
   ref_type: string | null;
   ref_id: string | null;
   ledger: number | null;
@@ -231,6 +235,8 @@ export interface EventDifference {
   to: string | null;
   amount: Amount;
   muxed_id: string | null;
+  /** Of what went out: the nonces that its transaction spent, which say which payout it was. */
+  spent_nonces: string[] | null;
 }
 
 export type WebhookEvent =
@@ -298,7 +304,7 @@ export type WebhookEvent =
         /** Taken back from the customer, and what they could not pay back. */
         from_customer: Amount;
         suspense: Amount;
-        /** Payouts that were signed, and that the customer could not have afforded. */
+        /** Payouts that the customer could not have afforded. They are not signed any more. */
         unfunded_payouts?: string[];
         reason: string;
       }

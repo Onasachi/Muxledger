@@ -53,7 +53,7 @@ Operate
   customer restore <tenant> --ref R --address W..
                                       bring back a customer that the database has lost
   withdrawals pause <tenant> --reason R
-  withdrawals resume <tenant> [--despite-mismatch yes]
+  withdrawals resume <tenant> --seen TIME [--despite-mismatch yes] [--despite-shortfall yes]
   withdrawal fail <tenant> <id> --reason R
   withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
                                       an expired signature was never used (when the chain has forgotten)

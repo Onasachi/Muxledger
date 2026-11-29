@@ -18,6 +18,8 @@ const REASONS: Record<string, string> = {
   outflow: 'Outflow',
   opening: 'Opening balance',
   adjust: 'Correction',
+  void: 'Deposit undone',
+  repayment: 'Paid back',
 };
 
 export default async function CustomerPage({

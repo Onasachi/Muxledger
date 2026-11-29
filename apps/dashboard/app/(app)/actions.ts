@@ -95,7 +95,7 @@ export async function pauseWithdrawals(_: ActionState, form: FormData): Promise<
 
 export async function resumeWithdrawals(_: ActionState, form: FormData): Promise<ActionState> {
   const result = await attempt(form, async (mux) => {
-    await mux.withdrawals.resume(once(form));
+    await mux.withdrawals.resume({ since: text(form, 'since') }, once(form));
     return 'Payouts are running again';
   });
   revalidatePath('/', 'layout');

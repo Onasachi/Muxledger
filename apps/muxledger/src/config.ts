@@ -15,6 +15,8 @@ export interface Config {
   backfillRpcHeaders: Record<string, string>;
   reconcileRpcUrl: string | null;
   reconcileRpcHeaders: Record<string, string>;
+  reconcileBackfillRpcUrl: string | null;
+  reconcileBackfillRpcHeaders: Record<string, string>;
   networkPassphrase: string;
   /** Only for services that send webhooks, and commands that set them up. */
   encryptionKey: string | null;
@@ -88,6 +90,8 @@ export function loadConfig(env: Env = process.env): Config {
     backfillRpcHeaders: headers(env, 'BACKFILL_RPC_HEADERS'),
     reconcileRpcUrl: read(env, 'RECONCILE_RPC_URL') ?? null,
     reconcileRpcHeaders: headers(env, 'RECONCILE_RPC_HEADERS'),
+    reconcileBackfillRpcUrl: read(env, 'RECONCILE_BACKFILL_RPC_URL') ?? null,
+    reconcileBackfillRpcHeaders: headers(env, 'RECONCILE_BACKFILL_RPC_HEADERS'),
     networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
     encryptionKey: read(env, 'MUXLEDGER_ENCRYPTION_KEY') ?? null,
     host: read(env, 'HOST') ?? '0.0.0.0',

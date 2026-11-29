@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { type ApiServer, buildServer } from '@muxledger/api';
 import {
+  adjust,
   checkInvariants,
   createApiKey,
   createAsset,
@@ -152,7 +153,7 @@ describe('idempotency', () => {
         { customer_id: id, asset: 'USDC', amount: '1', destination: accountAddress() },
       ],
       ['POST', '/v1/withdrawals/pause', { reason: 'x' }],
-      ['POST', '/v1/withdrawals/resume', undefined],
+      ['POST', '/v1/withdrawals/resume', { since: '2026-11-29T00:00:00Z' }],
       ['POST', '/v1/suspense/1/assign', { customer_id: id }],
       ['POST', '/v1/reconciliation/run', undefined],
       ['POST', '/v1/webhooks/deliveries/evt_1/redeliver', undefined],
@@ -444,15 +445,38 @@ describe('withdrawals', () => {
       status: 409,
       body: { error: { code: 'withdrawals_paused', details: { reason: 'drill' } } },
     });
-    expect((await call('GET', '/v1/status')).body.withdrawals.paused).toBe(true);
-    const resumed = await call('POST', '/v1/withdrawals/resume');
+    expect((await call('GET', '/v1/status')).body.withdrawals).toEqual(paused.body);
+    // Whoever starts them again has seen why they were stopped, and all of it.
+    for (const bad of [undefined, {}, { since: 'yesterday' }, { since: 5 }]) {
+      expect(await call('POST', '/v1/withdrawals/resume', { body: bad })).toMatchObject({
+        status: 400,
+        body: { error: { code: 'invalid_request' } },
+      });
+    }
+    const again = await call('POST', '/v1/withdrawals/pause', { body: { reason: 'INC-2' } });
+    expect(again.body.reason).toBe('drill; INC-2');
+    const resume = (since: string) => call('POST', '/v1/withdrawals/resume', { body: { since } });
+    expect(await resume(paused.body.since)).toMatchObject({
+      status: 409,
+      body: {
+        error: {
+          code: 'withdrawals_paused',
+          details: { reason: 'drill; INC-2', since: again.body.since },
+        },
+      },
+    });
+    const resumed = await resume(again.body.since);
     expect(resumed.body).toEqual({ paused: false, reason: null, since: null });
     expect((await call('POST', '/v1/withdrawals', { body })).status).toBe(202);
     const { rows } = await db.query(
       `SELECT action, actor FROM audit_log WHERE tenant_id = $1 AND action LIKE 'withdrawals.%' ORDER BY id`,
       [books.tenant.id],
     );
-    expect(rows.map((r) => r.action)).toEqual(['withdrawals.paused', 'withdrawals.resumed']);
+    expect(rows.map((r) => r.action)).toEqual([
+      'withdrawals.paused',
+      'withdrawals.paused',
+      'withdrawals.resumed',
+    ]);
     expect(rows[0]!.actor).toMatch(/^api_key:/);
   });
 });
@@ -583,13 +607,45 @@ describe('operations', () => {
     await fund(c.customer_id, 100n);
     const check = (onChain: bigint) =>
       recordReconciliation(db, books.asset, { onChain, ledgerSeq: ++books.ledger });
+    const resume = async () => {
+      const { since } = (await call('GET', '/v1/status')).body.withdrawals;
+      return call('POST', '/v1/withdrawals/resume', { body: { since } });
+    };
     await check(90n);
-    expect(await call('POST', '/v1/withdrawals/resume')).toMatchObject({
+    expect(await resume()).toMatchObject({
       status: 409,
       body: { error: { code: 'books_mismatch', details: { assets: ['USDC'] } } },
     });
+    // Nor while more is promised to customers than there is.
+    const theft = books.event({
+      from: books.tenant.account,
+      to: accountAddress(),
+      amount: 10n,
+      spentNonces: [],
+    });
+    await books.ingest([theft]);
+    await check(90n);
+    expect(await resume()).toMatchObject({
+      status: 409,
+      body: {
+        error: { code: 'books_short', details: { short: [{ asset: 'USDC', amount: '10' }] } },
+      },
+    });
+    await books.ingest([books.event({ amount: 10n })]);
+    // (What was sent to nobody belongs to somebody.)
+    expect((await resume()).body.error.code).toBe('books_short');
+    await db.tx((tx) =>
+      adjust(tx, books.tenant.id, {
+        asset: 'USDC',
+        from: c.customer_id,
+        to: 'suspense',
+        amount: 10n,
+        reason: 'INC-3',
+        actor: 'cli:ops',
+      }),
+    );
     await check(100n);
-    expect((await call('POST', '/v1/withdrawals/resume')).status).toBe(200);
+    expect((await resume()).status).toBe(200);
   });
 
   it('report status, assets and deliveries', async () => {
@@ -909,12 +965,14 @@ describe('pausing', () => {
     const pause = () =>
       call('POST', '/v1/withdrawals/pause', { body: { reason: 'INC-1' }, idem: 'panic' });
     expect(await pause()).toMatchObject({ status: 200, body: { paused: true } });
-    await call('POST', '/v1/withdrawals/resume', { idem: 'calm' });
+    const since = (await books.tenantNow()).withdrawalsPausedAt!.toISOString();
+    const calm = () => call('POST', '/v1/withdrawals/resume', { body: { since }, idem: 'calm' });
+    await calm();
     expect((await books.tenantNow()).withdrawalsPausedAt).toBeNull();
     expect(await pause()).toMatchObject({ status: 200, body: { paused: true } });
     expect((await books.tenantNow()).withdrawalsPausedAt).not.toBeNull();
     // But an old request to resume, repeated by a network, does not.
-    expect((await call('POST', '/v1/withdrawals/resume', { idem: 'calm' })).status).toBe(200);
+    expect((await calm()).status).toBe(200);
     expect((await books.tenantNow()).withdrawalsPausedAt).not.toBeNull();
     // And it still wants a key, like everything that changes something.
     const r = await call('POST', '/v1/withdrawals/pause', { body: { reason: 'x' }, idem: null });

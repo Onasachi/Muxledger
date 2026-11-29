@@ -1,12 +1,14 @@
 import { InvalidAddressError, parseAddress, payoutNonce } from '@muxledger/stellar';
 import { assertEnabled, resolveAsset } from './assets.js';
 import { type Actor, audit } from './audit.js';
+import { MAX_APART } from './chain.js';
 import { getCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
 import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
+import { repay } from './repayments.js';
 import { getTenant, type Tenant } from './tenants.js';
 import { insufficient } from './transfers.js';
 
@@ -210,6 +212,41 @@ export async function spentBy(
   return r ? { tx_hash: r.tx_hash, ledger: Number(r.ledger_seq), event_id: r.event_id } : null;
 }
 
+export type Elsewhere =
+  | 'no'
+  /** On the terms of this payout, so it was the payout, whatever it was booked as. */
+  | 'fits'
+  /** So somebody says. Nobody else has been asked. */
+  | 'unproven'
+  | { tx_hash: string };
+
+/** Whether the nonce of a payout was spent on something else. Then it cannot be made any more. */
+export async function spentElsewhere(
+  db: Queryable,
+  withdrawal: Pick<Withdrawal, 'tenantId' | 'assetId' | 'nonce' | 'amount' | 'destinationBase'>,
+): Promise<Elsewhere> {
+  const { rows } = await db.query<{ tx_hash: string; fits: boolean; compared: boolean }>(
+    `SELECT e.tx_hash,
+            e.asset_id = $3 AND e.amount = $4
+              AND (e.event_type = 'burn' OR e.to_addr = $5) AS fits,
+            e.ledger_seq <= a.ledger_seq AS compared
+       FROM chain_events e
+       JOIN event_audits a ON a.tenant_id = e.tenant_id AND a.asset_id = e.asset_id
+      WHERE e.tenant_id = $1 AND e.status = 'unexpected' AND $2::bigint = ANY(e.spent_nonces)
+      ORDER BY e.id`,
+    [
+      withdrawal.tenantId,
+      withdrawal.nonce.toString(),
+      withdrawal.assetId,
+      withdrawal.amount.toString(),
+      withdrawal.destinationBase,
+    ],
+  );
+  if (!rows[0]) return 'no';
+  if (rows.some((r) => r.fits)) return 'fits';
+  return rows.every((r) => r.compared) ? { tx_hash: rows[0].tx_hash } : 'unproven';
+}
+
 function checkDestination(destination: string, pool: string, token: string): string {
   let base: string;
   try {
@@ -273,6 +310,10 @@ export async function listWithdrawals(
 
 // ---------------------------------------------------------------- processing
 
+/** Its money turned out never to have arrived, and has not arrived since. */
+const UNFUNDED = (w: string) =>
+  `CASE WHEN ${w}.unfunded > 0 THEN owed(${w}.account_id) > 0 ELSE false END`;
+
 /**
  * Why nothing may be sent for a withdrawal at the moment, not even again: payouts are
  * paused, or its asset or customer was disabled after it was requested.
@@ -282,7 +323,7 @@ export async function sendingStopped(db: Queryable, withdrawalId: string): Promi
     `SELECT CASE WHEN t.withdrawals_paused_at IS NOT NULL THEN 'payouts are paused'
                  WHEN NOT a.enabled THEN 'the asset is disabled'
                  WHEN c.status <> 'active' THEN 'the customer is disabled'
-                 WHEN w.unfunded > 0 THEN 'its money never arrived' END AS reason
+                 WHEN ${UNFUNDED('w')} THEN 'its money never arrived' END AS reason
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -319,7 +360,7 @@ export async function leaseWithdrawals(
                  AND (x.lease_until IS NULL OR x.lease_until < now())
                  AND (x.status = 'submitted'
                       OR (t.withdrawals_paused_at IS NULL AND a.enabled
-                          AND c.status = 'active' AND x.unfunded = 0))
+                          AND c.status = 'active' AND NOT ${UNFUNDED('x')}))
                ORDER BY x.next_attempt_at, x.id
                LIMIT $1
                  FOR UPDATE OF x SKIP LOCKED
@@ -362,13 +403,37 @@ export async function releaseWithdrawal(
 }
 
 /**
- * Whether the money for a payout has been shown to exist: the books equalled the chain at
- * or after the ledger that ingestion had reached when the payout was requested.
+ * How old a proof may be, in ledgers, before something is done that cannot be undone. Less
+ * than what the chain remembers: what was paid by a database that has forgotten it is either
+ * in the events that were compared, or the chain says that its nonce was spent.
+ *
+ * (More than `MAX_APART`, or nothing would ever be proven. The chain remembers for a day, and
+ * a local network for some minutes.)
  */
-export async function isBacked(db: Queryable, withdrawal: Withdrawal): Promise<boolean> {
+export const PROVEN_WITHIN = 100;
+
+/**
+ * Whether the money for a payout has been shown to exist: the books equalled the chain at
+ * or after the ledger that ingestion had reached when the payout was requested, and lately.
+ *
+ * @param tip where the chain is
+ */
+export async function isBacked(
+  db: Queryable,
+  withdrawal: Pick<Withdrawal, 'tenantId' | 'assetId' | 'requestedLedger'>,
+  tip: number,
+): Promise<boolean> {
+  return booksProven(db, withdrawal, Math.max(withdrawal.requestedLedger, tip - PROVEN_WITHIN));
+}
+
+async function booksProven(
+  db: Queryable,
+  { tenantId, assetId }: Pick<Withdrawal, 'tenantId' | 'assetId'>,
+  since: number,
+): Promise<boolean> {
   const { rows } = await db.query<{ proven: boolean }>(
     'SELECT books_proven($1, $2, $3) AS proven',
-    [withdrawal.tenantId, withdrawal.assetId, withdrawal.requestedLedger],
+    [tenantId, assetId, since],
   );
   return rows[0]!.proven;
 }
@@ -434,17 +499,24 @@ export async function beginAttempt(
   tx: Tx,
   params: {
     withdrawal: Withdrawal;
+    /** Where the chain is, according to whoever says that it is furthest. */
+    tip: number;
     signedLedger: number;
     expirationLedger: number;
     func: string;
     auth: string;
   },
 ): Promise<Attempt | null> {
+  // A server that is set to lose its last moments must not lose this one.
+  await tx.query(
+    `SELECT set_config('synchronous_commit', 'on', true)
+      WHERE current_setting('synchronous_commit') = 'off'`,
+  );
   const { rows: current } = await tx.query<{ status: WithdrawalStatus; stopped: boolean }>(
     // The shared locks make whoever pauses or disables wait for signatures under way, so
     // that afterwards there are none.
     `SELECT w.status, t.withdrawals_paused_at IS NOT NULL
-              OR NOT a.enabled OR c.status <> 'active' OR w.unfunded > 0 AS stopped
+              OR NOT a.enabled OR c.status <> 'active' OR ${UNFUNDED('w')} AS stopped
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -454,7 +526,7 @@ export async function beginAttempt(
   );
   // The breaker may have tripped since the withdrawal was leased.
   if (current[0]?.status !== 'pending' || current[0].stopped) return null;
-  if (!(await isBacked(tx, params.withdrawal))) return null;
+  if (!(await isBacked(tx, params.withdrawal, params.tip))) return null;
   if (await spentBy(tx, params.withdrawal.tenantId, params.withdrawal.nonce)) return null;
 
   const { rows } = await tx.query<AttemptRow>(
@@ -627,8 +699,8 @@ export type Failing =
   | 'failed'
   /** It is signed, or over. */
   | 'not_pending'
-  /** Ingestion has not got to the ledger at which the chain was asked. */
-  | 'behind'
+  /** The books have not been found to match the chain lately. */
+  | 'unproven'
   /** This database is not the one it was: see `noticeLineage`. */
   | 'replaced'
   /** A signature that it has forgotten can be valid until this ledger. */
@@ -645,13 +717,10 @@ export async function failWithdrawal(
   failure: { code: string; message: string },
   unmade: Unmade,
 ): Promise<Failing> {
-  // Progress is read before the row is locked, so that what it implies is seen below.
-  const { rows: before } = await tx.query<{ tenant_id: string; nonce: string }>(
-    'SELECT tenant_id, nonce FROM withdrawals WHERE id = $1',
-    [id],
-  );
+  // Proofs are read before the row is locked, so that what they imply is seen below.
+  const { rows: before } = await tx.query<WithdrawalRow>(`${SELECT} WHERE w.id = $1`, [id]);
   if (!before[0]) return 'not_pending';
-  const refusal = await mayHaveBeenMade(tx, before[0].tenant_id, BigInt(before[0].nonce), unmade);
+  const refusal = await mayHaveBeenMade(tx, fromRow(before[0]), unmade);
   const { rows } = await tx.query<{
     status: WithdrawalStatus;
     tenant_id: string;
@@ -684,39 +753,41 @@ export async function failWithdrawal(
 /** Of a hold that was released, what had never arrived goes to where its loss was booked. */
 async function takeBack(tx: Tx, withdrawal: Withdrawal, unfunded: bigint): Promise<void> {
   if (unfunded === 0n) return;
-  const { tenantId, assetId, accountId: account } = withdrawal;
+  const { tenantId, assetId, customerId, accountId: account } = withdrawal;
   const available = await lockAvailable(tx, account);
-  const amount = available < unfunded ? available : unfunded;
-  if (amount <= 0n) return;
-  await post(tx, {
+  await repay(tx, {
     tenantId,
-    reason: 'void',
-    refType: 'withdrawal',
-    refId: withdrawal.id,
-    legs: [
-      { account, amount: -amount },
-      { account: await accountId(tx, { tenantId, assetId, kind: 'suspense' }), amount },
-    ],
+    assetId,
+    customerId,
+    account,
+    suspense: await accountId(tx, { tenantId, assetId, kind: 'suspense' }),
+    most: available < unfunded ? available : unfunded,
   });
 }
 
 /**
- * Why a payout may have been made after all, if it may. What progress implies was committed no
- * later than the progress, so the locked read that follows is sure to see a settlement.
+ * Why a payout may have been made after all, if it may, although this database does not know
+ * that it was signed.
+ *
+ * It was not made: what was paid long ago is among the events, which were compared with the
+ * chain lately, and of what was paid since then the chain would say that its nonce is spent.
+ * And it will not be made: if this database has forgotten something, whatever was signed
+ * before that has expired.
  */
 async function mayHaveBeenMade(
   tx: Tx,
-  tenantId: string,
-  nonce: bigint,
+  withdrawal: Withdrawal,
   unmade: Unmade,
 ): Promise<Failing | null> {
+  if (unmade === 'spent_elsewhere') {
+    return typeof (await spentElsewhere(tx, withdrawal)) === 'object' ? null : 'unproven';
+  }
   const { rows } = await tx.query<{
-    ledger_seq: string;
     behind_ledger: string | null;
     known: boolean;
     longest: number;
   }>(
-    `SELECT c.ledger_seq, c.behind_ledger, lineage_is_known() AS known,
+    `SELECT c.behind_ledger, lineage_is_known() AS known,
             -- Of the latest, so that it does not become slower with time.
             (SELECT COALESCE(max(a.expiration_ledger - a.signed_ledger), 0)::int
                FROM (SELECT id FROM withdrawals WHERE tenant_id = $1
@@ -724,19 +795,16 @@ async function mayHaveBeenMade(
                JOIN withdrawal_attempts a ON a.withdrawal_id = w.id AND a.signed_ledger > 0
             ) AS longest
        FROM ingest_cursor c WHERE c.tenant_id = $1 AND c.stream = 'main'`,
-    [tenantId],
+    [withdrawal.tenantId],
   );
-  const { ledger_seq: reached, behind_ledger: behind, known, longest } = rows[0]!;
-  if (unmade === 'spent_elsewhere') {
-    const paid = await spentBy(tx, tenantId, nonce);
-    // Its own event may come later in the same transaction.
-    return paid && paid.ledger <= Number(reached) ? null : 'behind';
-  }
+  const { behind_ledger: behind, known, longest } = rows[0]!;
   if (!known) return 'replaced';
-  if (Number(reached) < unmade.unspentAt) return 'behind';
-  if (behind === null) return null;
-  const until = Number(behind) + Math.max(longest, unmade.signatureLedgers);
-  return unmade.unspentAt < until ? { until } : null;
+  if ((await spentElsewhere(tx, withdrawal)) !== 'no') return 'unproven';
+  const until =
+    behind === null ? 0 : Number(behind) + Math.max(longest, unmade.signatureLedgers) + MAX_APART;
+  if (unmade.unspentAt < until) return { until };
+  const proven = await booksProven(tx, withdrawal, unmade.unspentAt - PROVEN_WITHIN);
+  return proven ? null : 'unproven';
 }
 
 /** Notices that this database was restored, or took over, when the chain was at a ledger. */

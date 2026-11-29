@@ -80,6 +80,7 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION last_settled_entry()',
     'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
     'EXECUTE ON FUNCTION notice_lineage(bigint)',
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
   ],
   api: [
     START,
@@ -117,12 +118,13 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (state, tx_hash, closed_at) ON withdrawal_attempts',
     ...lock('ledger_accounts'),
     'DELETE ON ignored_events',
+    'EXECUTE ON FUNCTION short_of(bigint)',
   ],
   withdrawals: [
     START,
     ...ALARM,
     ...GAUGES,
-    'EXECUTE ON FUNCTION notice_lineage(bigint)',
+    'EXECUTE ON FUNCTION notice_lineage(bigint), owed(uuid)',
     'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
@@ -160,7 +162,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('notice_lineage(bigint)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('owed(uuid)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.
@@ -171,6 +173,8 @@ export async function applyGrants(db: Database): Promise<string[]> {
               EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
             END $$`)
     .catch(() => {});
+  // (Nor may anybody else create anything: before Postgres 15, everybody could.)
+  await db.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC').catch(() => {});
   for (const [service, role] of Object.entries(ROLES) as [Role, string][]) {
     if (!(await exists(db, role))) continue;
     await db.tx(async (tx) => {

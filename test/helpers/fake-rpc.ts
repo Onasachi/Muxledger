@@ -53,6 +53,8 @@ export class FakeRpc {
   /** Nonces that the chain remembers. */
   readonly spent = new Set<bigint>();
   rememberedFor = 17_280;
+  /** Hashes of transactions that it does not have any more. */
+  readonly forgotten = new Set<string>();
   operator = Keypair.random();
   /** The error that a transfer fails with when it is simulated. */
   transferError: string | null = null;
@@ -147,7 +149,7 @@ export class FakeRpc {
 
   #getTransaction(hash: string): object {
     const event = this.events.find((e) => e.txHash === hash && e.from === this.account);
-    if (!event) return { status: 'NOT_FOUND' };
+    if (!event || this.forgotten.has(hash)) return { status: 'NOT_FOUND' };
     return { status: 'SUCCESS', resultMetaXdr: meta(this.account, event.spentNonces ?? []) };
   }
 

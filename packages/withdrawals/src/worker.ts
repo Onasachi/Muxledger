@@ -16,6 +16,7 @@ import {
   lastAttempt,
   leaseWithdrawals,
   liveAttempt,
+  MAX_APART,
   noticeLineage,
   raiseAlert,
   recordOutcome,
@@ -23,7 +24,7 @@ import {
   releaseWithdrawal,
   requestReconciliation,
   sendingStopped,
-  spentBy,
+  spentElsewhere,
   type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
@@ -45,7 +46,6 @@ import {
   type Submitter,
   signAuthEntry,
   simulateCall,
-  sleep,
   transferCall,
   unsignedAuthEntry,
 } from '@muxledger/stellar';
@@ -78,8 +78,6 @@ export interface WithdrawalWorkerOptions {
    */
   maxAttempts?: number;
   pollMs?: number;
-  /** How long to wait for ingestion to reach the ledger at which the chain was asked. */
-  catchUpMs?: number;
   /** Withdrawals in hand at once. Defaults to what the submitter can take. */
   concurrency?: number;
   onOutcome?: (outcome: string) => void;
@@ -201,10 +199,8 @@ export class WithdrawalWorker {
 
     // Whoever serves the events does not decide alone how far the chain is.
     const latestLedger = await rpc.getLatestLedger(signal);
-    const tip =
-      proofRpc === rpc
-        ? latestLedger
-        : Math.max(latestLedger, await proofRpc.getLatestLedger(signal));
+    const otherLedger = proofRpc === rpc ? latestLedger : await proofRpc.getLatestLedger(signal);
+    const tip = Math.max(latestLedger, otherLedger);
     const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
     if (tip - ledgerSeq > MAX_UNSEEN_LEDGERS) {
       const log = { tenant: tenant.id, unseen: tip - ledgerSeq };
@@ -217,9 +213,20 @@ export class WithdrawalWorker {
       return releaseWithdrawal(db, withdrawal.id, 5);
     }
 
-    const paid = await spentBy(db, tenant.id, withdrawal.nonce);
-    if (paid) {
-      const message = `a payout with this key was already made in ${paid.tx_hash}`;
+    const elsewhere = await spentElsewhere(db, withdrawal);
+    if (elsewhere === 'fits') {
+      logger.error(
+        { withdrawal: withdrawal.id },
+        'money left on terms that fit this payout; a human has to decide',
+      );
+      return releaseWithdrawal(db, withdrawal.id, 60);
+    }
+    if (elsewhere === 'unproven') {
+      await requestReconciliation(db, tenant.id);
+      return releaseWithdrawal(db, withdrawal.id, 15);
+    }
+    if (elsewhere !== 'no') {
+      const message = `a payout with this key was already made in ${elsewhere.tx_hash}`;
       return this.#fail(withdrawal, 'already_paid', message, 'spent_elsewhere');
     }
     const attempts = await countAttempts(db, withdrawal.id);
@@ -228,9 +235,9 @@ export class WithdrawalWorker {
       return this.#fail(withdrawal, code, message);
     }
 
-    if (!(await isBacked(db, withdrawal))) {
+    if (!(await isBacked(db, withdrawal, tip))) {
       await requestReconciliation(db, tenant.id, withdrawal.assetId);
-      return releaseWithdrawal(db, withdrawal.id, 1);
+      return releaseWithdrawal(db, withdrawal.id, unprovenFor(withdrawal));
     }
 
     const signer = await this.#o.signerFor(tenant);
@@ -262,7 +269,8 @@ export class WithdrawalWorker {
       to: withdrawal.destination,
       amount: withdrawal.amount,
     });
-    const expirationLedger = latestLedger + this.#ttl;
+    // However far one of them says that the chain is.
+    const expirationLedger = Math.min(latestLedger, otherLedger + MAX_APART) + this.#ttl;
     const entry = await signAuthEntry({
       // The nonce belongs to the payout, so the chain lets only one of its signatures pass.
       entry: unsignedAuthEntry({
@@ -282,6 +290,7 @@ export class WithdrawalWorker {
     const attempt = await db.tx((tx) =>
       beginAttempt(tx, {
         withdrawal,
+        tip,
         signedLedger: Math.min(latestLedger, ledgerSeq),
         expirationLedger,
         func: hostFunction(call).toXdr('base64'),
@@ -610,8 +619,10 @@ export class WithdrawalWorker {
       return onOutcome?.('failed');
     }
     if (result === 'replaced') {
-      await noticeLineage(db, ledger);
+      await noticeLineage(db, Math.max(ledger, await this.#o.rpc.getLatestLedger()));
       logger.error({ ledger }, 'this database was restored, or has taken over from another');
+    } else if (result === 'unproven') {
+      await requestReconciliation(db, withdrawal.tenantId, withdrawal.assetId);
     } else if (typeof result === 'object') {
       logger.warn(
         { ...log, until: result.until },
@@ -621,21 +632,18 @@ export class WithdrawalWorker {
     await releaseWithdrawal(db, withdrawal.id, 5);
   }
 
-  /** A ledger at which the chain had not seen a payout, and that ingestion has reached. */
+  /** A ledger at which the chain had not seen a payout. */
   async #unspentAt(withdrawal: Withdrawal): Promise<number | null> {
     const { db, rpc, proofRpc = rpc } = this.#o;
     const tenant = await getTenant(db, withdrawal.tenantId);
     const { spent, ledger } = await readNonce(proofRpc, tenant.account, withdrawal.nonce);
-    const deadline = Date.now() + (this.#o.catchUpMs ?? 20_000);
-    for (;;) {
-      const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
-      if (ledgerSeq >= ledger) break;
-      if (Date.now() >= deadline) return null;
-      await sleep(200);
-    }
     if (!spent) return ledger;
+    // Ingestion has had its chance to see it, if it has got there. Otherwise it will.
+    const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
     const now = await getWithdrawal(db, tenant.id, withdrawal.id);
-    if (now.status === 'pending') await this.#unreported(tenant, now, { ledger, txHash: null });
+    if (ledgerSeq >= ledger && now.status === 'pending') {
+      await this.#unreported(tenant, now, { ledger, txHash: null });
+    }
     return null;
   }
 
@@ -683,6 +691,12 @@ export function rememberedUntil(
   rememberedFor: number,
 ): number {
   return Math.max(attempt.expirationLedger, attempt.signedLedger + rememberedFor - 1);
+}
+
+/** Seconds until a payout that waits for proof asks for it again: less often the older it is. */
+export function unprovenFor({ createdAt }: Pick<Withdrawal, 'createdAt'>): number {
+  const waited = (Date.now() - createdAt.getTime()) / 1_000;
+  return Math.min(15, Math.max(1, Math.round(waited / 20)));
 }
 
 function nextLook(outcome: SubmitOutcome): number {

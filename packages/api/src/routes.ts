@@ -418,15 +418,19 @@ export function registerRoutes(app: App, options: ApiOptions): void {
       config: requires('withdraw'),
       schema: {
         summary: 'Allow payouts again, e.g. after a reconciliation mismatch was understood',
+        description:
+          'Wants to hear since when they were stopped, as GET /v1/status says: if they were ' +
+          'stopped for another reason meanwhile, nobody has looked into that yet.',
         tags: ['withdrawals'],
         headers: idempotencyHeader,
+        body: s.Resume,
         response: { 200: s.PauseState, ...errors },
       },
     },
     (request, reply) =>
       mutate(request, reply, async (tx) => {
         const { tenantId } = request.apiKey;
-        await resumeWithdrawals(tx, tenantId, actor(request));
+        await resumeWithdrawals(tx, tenantId, actor(request), new Date(request.body.since));
         return { status: 200, body: present.pauseState(await getTenant(tx, tenantId)) };
       }),
   );

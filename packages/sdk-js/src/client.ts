@@ -163,8 +163,9 @@ export class MuxLedger {
     pause: (params: { reason: string }, options?: MutationOptions): Promise<PauseState> =>
       this.#mutate('POST', '/v1/withdrawals/pause', params, options),
 
-    resume: (options?: MutationOptions): Promise<PauseState> =>
-      this.#mutate('POST', '/v1/withdrawals/resume', undefined, options),
+    /** @param params.since as `status()` says it, so that nothing is started that was stopped since */
+    resume: (params: { since: string }, options?: MutationOptions): Promise<PauseState> =>
+      this.#mutate('POST', '/v1/withdrawals/resume', params, options),
   };
 
   readonly suspense = {

@@ -1,9 +1,9 @@
-import { checkInvariants, Database, restoreCustomer } from '@muxledger/core';
+import { adjust, checkInvariants, Database, restoreCustomer } from '@muxledger/core';
 import { simulateRead, sleep } from '@muxledger/stellar';
 import { Address, scValToNative } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { expect, inject, it } from 'vitest';
-import { eventually, System } from '../helpers/system.js';
+import { eventually, resume, System } from '../helpers/system.js';
 
 async function admin(sql: string): Promise<void> {
   const client = new pg.Client({ connectionString: inject('databaseUrl') });
@@ -131,7 +131,20 @@ it('a database restored from an old backup does not pay again', async () => {
     balance: '40',
     held: '0',
   });
-  await acme.mux.withdrawals.resume();
+  // They have it on the books, and have received it.
+  await expect(resume(acme)).rejects.toMatchObject({ code: 'books_short' });
+  await restored.db.tx((tx) =>
+    adjust(tx, acme.tenant.id, {
+      asset: 'USDX',
+      from: c.customer_id,
+      to: 'suspense',
+      amount: 15n,
+      reason: lostHash!,
+      actor: 'cli:ops',
+      key: lostHash!,
+    }),
+  );
+  await resume(acme);
 
   // Nobody else gets the address of the customer that was lost, or their money. And they can
   // be brought back.

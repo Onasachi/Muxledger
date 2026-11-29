@@ -49,11 +49,12 @@ export type Service = (ctx: Context, signal: AbortSignal) => Promise<void>;
  */
 async function assertNetwork(
   { config, logger }: Context,
-  uses: readonly ('live' | 'backfill' | 'reconcile')[],
+  uses: readonly RpcUse[],
   signal: AbortSignal,
 ): Promise<void> {
   for (const use of uses) {
     if (use === 'backfill' && !config.backfillRpcUrl) continue;
+    if (use === 'reconcileBackfill' && !config.reconcileBackfillRpcUrl) continue;
     const rpc = rpcFor(config, use);
     for (;;) {
       try {
@@ -71,8 +72,29 @@ async function assertNetwork(
   }
 }
 
+export type RpcUse = 'live' | 'backfill' | 'reconcile' | 'reconcileBackfill';
+
+/**
+ * Where the reconciler reads events that its RPC has no more. Not where ingestion has read
+ * them: that would be asking the same one twice. Unless there is only one opinion anyway.
+ */
+export function archiveOf(urls: {
+  reconcile: string | null | undefined;
+  backfill: string | null | undefined;
+  reconcileBackfill: string | null | undefined;
+}): 'backfill' | 'reconcileBackfill' | null {
+  if (urls.reconcileBackfill) return 'reconcileBackfill';
+  return urls.backfill && !urls.reconcile ? 'backfill' : null;
+}
+
 /** Each endpoint gets its own credentials and nobody else's. */
-export function rpcFor(config: Config, use: 'live' | 'backfill' | 'reconcile' = 'live'): RpcClient {
+export function rpcFor(config: Config, use: RpcUse = 'live'): RpcClient {
+  if (use === 'reconcileBackfill' && config.reconcileBackfillRpcUrl) {
+    return new RpcClient({
+      url: config.reconcileBackfillRpcUrl,
+      headers: config.reconcileBackfillRpcHeaders,
+    });
+  }
   if (use === 'backfill' && config.backfillRpcUrl) {
     return new RpcClient({ url: config.backfillRpcUrl, headers: config.backfillRpcHeaders });
   }
@@ -233,7 +255,12 @@ const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
 
 const reconciler: Service = async (ctx, signal) => {
   const { config, db, logger, metrics } = ctx;
-  await assertNetwork(ctx, ['reconcile'], signal);
+  const older = archiveOf({
+    reconcile: config.reconcileRpcUrl,
+    backfill: config.backfillRpcUrl,
+    reconcileBackfill: config.reconcileBackfillRpcUrl,
+  });
+  await assertNetwork(ctx, ['reconcile', ...(older ? [older] : [])], signal);
   // Where logs go, the database cannot follow: rewriting the books would not go unnoticed.
   const digest = () =>
     booksDigest(db).then(
@@ -248,9 +275,7 @@ const reconciler: Service = async (ctx, signal) => {
   await new Reconciler({
     db,
     rpc: rpcFor(config, 'reconcile'),
-    ...(config.backfillRpcUrl && {
-      archive: new LedgerMetaSource({ rpc: rpcFor(config, 'backfill') }),
-    }),
+    ...(older && { archive: new LedgerMetaSource({ rpc: rpcFor(config, older) }) }),
     networkPassphrase: config.networkPassphrase,
     logger,
     intervalMs: config.reconcileIntervalMs,

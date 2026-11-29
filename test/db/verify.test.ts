@@ -11,6 +11,7 @@ import {
   type Database,
   recordReconciliation,
   transfer,
+  voidEvent,
 } from '@muxledger/core';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase } from '../helpers/db.js';
@@ -176,6 +177,7 @@ describe('verify finds', () => {
 
   it('a deposit in suspense that went to a customer', async () => {
     const { b, thief } = await scene();
+    await owner.query('ALTER TABLE chain_events DISABLE TRIGGER chain_event_whole');
     const { rows } = await owner.query<{ id: string }>(
       `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
          op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, closed_at, status,
@@ -184,6 +186,7 @@ describe('verify finds', () => {
                'no_id') RETURNING id`,
       [b.tenant.id, b.ledger, b.asset.contract, b.asset.id, b.tenant.account],
     );
+    await owner.query('ALTER TABLE chain_events ENABLE TRIGGER chain_event_whole');
     await write(
       b,
       'deposit',
@@ -312,6 +315,166 @@ describe('verify finds', () => {
     expect(violations).toEqual([
       'every confirmed withdrawal has exactly one settling event and one landed attempt',
     ]);
+  });
+
+  it('a transaction that is about two things', async () => {
+    const { b, victim, thief } = await scene();
+    const [from, to] = [await account(b, victim), await account(b, thief)];
+    const violations = await owner
+      .tx(async (tx) => {
+        await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER ledger_txn_balanced');
+        for (const [id, amount, reason] of [
+          [from, '-5', 'transfer'],
+          [to, '5', 'adjust'],
+        ] as const) {
+          await tx.query(
+            `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason)
+             VALUES ($1, '01a22486-e85e-78ea-bf5f-3e22ded88d29', $2, $3, 0, $4)`,
+            [b.tenant.id, id, amount, reason],
+          );
+        }
+        throw new Found(await checkInvariants(tx, b.tenant.id));
+      })
+      .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+    expect(violations).toContain('every transaction is about one thing');
+  });
+
+  describe('of a deposit that was undone,', () => {
+    /** Of 1000, 400 had been spent. */
+    async function undone() {
+      const s = await scene();
+      const { b, victim, thief, deposit } = s;
+      await db.tx((tx) =>
+        transfer(tx, b.tenant.id, {
+          from: victim.id,
+          to: thief.id,
+          asset: b.asset.id,
+          amount: 400n,
+        }),
+      );
+      await db.tx((tx) =>
+        voidEvent(tx, b.tenant.id, {
+          eventId: deposit.id,
+          direction: 'in',
+          reason: 'x',
+          actor: 'cli:ops',
+        }),
+      );
+      expect(await found(b)).toEqual([]);
+      const ref = { type: 'chain_event', id: await eventRow(b, deposit.id) };
+      const suspense = await account(b, 'suspense');
+      const of = { victim: await account(b, victim), thief: await account(b, thief) };
+      return { ...s, ref, suspense, of };
+    }
+
+    it('what somebody else pays back', async () => {
+      const { b, ref, suspense, of } = await undone();
+      const back = (from: string) =>
+        write(
+          b,
+          'repayment',
+          [
+            [from, -100n],
+            [suspense, 100n],
+          ],
+          ref,
+        );
+      await back(of.thief);
+      expect(await found(b)).toEqual([PLACE]);
+    });
+
+    it('what is paid back that was not owed', async () => {
+      const { b, ref, suspense, of, victim } = await undone();
+      await b.deposit(victim, 500n);
+      const back = (amount: bigint) =>
+        write(
+          b,
+          'repayment',
+          [
+            [of.victim, -amount],
+            [suspense, amount],
+          ],
+          ref,
+        );
+      await back(400n);
+      expect(await found(b)).toEqual([]);
+      await back(1n);
+      expect(await found(b)).toEqual(['nobody paid back more than they owed']);
+    });
+
+    it('what is paid back the wrong way round, or of something else', async () => {
+      const { b, ref, suspense, of } = await undone();
+      await write(
+        b,
+        'repayment',
+        [
+          [of.victim, 5n],
+          [suspense, -5n],
+        ],
+        ref,
+      );
+      expect(await found(b)).toEqual([PLACE]);
+      const other = await scene();
+      await write(
+        other.b,
+        'repayment',
+        [
+          [await account(other.b, other.victim), -5n],
+          [await account(other.b, 'suspense'), 5n],
+        ],
+        { type: 'chain_event', id: await eventRow(other.b, other.deposit.id) },
+      );
+      expect(await found(other.b)).toContain(PLACE);
+    });
+
+    it('what was taken from a customer whose it was not', async () => {
+      const { b, ref, of } = await undone();
+      await write(
+        b,
+        'void',
+        [
+          [of.thief, -7n],
+          [await account(b, 'suspense'), 7n],
+        ],
+        ref,
+      );
+      expect(await found(b)).toContain(PLACE);
+    });
+  });
+
+  it('something that was ignored although it moved something', async () => {
+    const { b } = await scene();
+    const ignored = (ledger: number, amount: number, id: string) =>
+      owner.query(
+        `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
+           op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, closed_at, status)
+         VALUES ($1, $6, 'in', 'transfer', $2, $6, 0, 0, $3, $4, 'G', $5, $7, now(), 'ignored')`,
+        [b.tenant.id, ledger, b.asset.contract, b.asset.id, b.tenant.account, id, amount],
+      );
+    await ignored(1_000, 5, 'a');
+    await ignored(1_001, 0, 'b');
+    expect(await found(b)).toEqual([]);
+    await ignored(1_001, 5, 'c');
+    expect(await found(b)).toEqual(['what was ignored moved nothing']);
+  });
+
+  it('an opening balance that nobody found', async () => {
+    const b = await Books.create(db, { openingBalance: 500n });
+    expect(await found(b)).toEqual([]);
+    const open = async (amount: bigint) =>
+      write(
+        b,
+        'opening',
+        [
+          [await account(b, 'world'), -amount],
+          [await account(b, 'suspense'), amount],
+        ],
+        { type: 'asset', id: b.asset.id, ledger: 1_000 },
+      );
+    await open(1n);
+    expect(await found(b)).toEqual(['an opening balance is the one that was found']);
+    await open(-1n);
+    expect(await found(b)).toEqual([]);
   });
 
   it('the order of entries that were written since there is one', async () => {

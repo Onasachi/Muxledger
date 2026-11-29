@@ -1,5 +1,5 @@
 import { type Actor, audit } from './audit.js';
-import { depositData } from './chain.js';
+import { depositData, newsOf } from './chain.js';
 import { type Customer, getCustomer, recreateCustomer } from './customers.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
@@ -188,7 +188,16 @@ export async function assignSuspense(
       ),
       suspense_id: item.event_id,
     },
-    item.event_id,
+    newsOf(item.event_id, await timesUndone(tx, tenantId, item.event_id)),
   );
   return fromRow((await load(false))!);
+}
+
+async function timesUndone(tx: Tx, tenantId: string, eventId: string): Promise<number> {
+  const { rows } = await tx.query<{ n: string }>(
+    `SELECT count(*) AS n FROM chain_events
+      WHERE tenant_id = $1 AND event_id = $2 AND direction = 'in' AND status = 'void'`,
+    [tenantId, eventId],
+  );
+  return Number(rows[0]!.n);
 }

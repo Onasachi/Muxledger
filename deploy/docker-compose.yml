@@ -202,6 +202,8 @@ services:
       DATABASE_URL: postgres://muxledger_reconciler:${RECONCILER_DB_PASSWORD}@postgres:5432/muxledger
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
+      RECONCILE_BACKFILL_RPC_URL: ${RECONCILE_BACKFILL_RPC_URL:-}
+      RECONCILE_BACKFILL_RPC_HEADERS: ${RECONCILE_BACKFILL_RPC_HEADERS:-}
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
     networks: [data, out]
     depends_on: *after-migration
@@ -245,6 +247,8 @@ services:
       DATABASE_URL: postgres://muxledger_app:${APP_DB_PASSWORD}@postgres:5432/muxledger
       BACKFILL_RPC_URL: ${BACKFILL_RPC_URL:-}
       BACKFILL_RPC_HEADERS: ${BACKFILL_RPC_HEADERS:-}
+      RECONCILE_BACKFILL_RPC_URL: ${RECONCILE_BACKFILL_RPC_URL:-}
+      RECONCILE_BACKFILL_RPC_HEADERS: ${RECONCILE_BACKFILL_RPC_HEADERS:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
     networks: [data, out]
     depends_on: *after-migration

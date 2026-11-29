@@ -6,7 +6,9 @@ import {
   createAsset,
   createTenant,
   Database,
+  getTenant,
   ROLES,
+  resumeWithdrawals,
   SecretBox,
   setWebhook,
   type Tenant,
@@ -258,6 +260,8 @@ export class System {
       // Of another provider.
       reconcileRpcUrl: chain.rpcUrl,
       reconcileRpcHeaders: {},
+      reconcileBackfillRpcUrl: chain.rpcUrl,
+      reconcileBackfillRpcHeaders: {},
       networkPassphrase: chain.networkPassphrase,
       encryptionKey: randomBytes(32).toString('hex'),
       host: '127.0.0.1',
@@ -476,4 +480,21 @@ export async function eventually<T>(
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await sleep(200);
   }
+}
+
+/** Somebody has seen why payouts are stopped, and starts them again. */
+export async function resume({ mux }: Pick<Business, 'mux'>): Promise<void> {
+  const { since } = (await mux.status()).withdrawals;
+  await mux.withdrawals.resume({ since: since ?? new Date().toISOString() });
+}
+
+/** And if the books are wrong, so be it. */
+export async function insist(system: System, { tenant }: Pick<Business, 'tenant'>): Promise<void> {
+  await system.db.tx(async (tx) => {
+    const { withdrawalsPausedAt: seen } = await getTenant(tx, tenant.id);
+    await resumeWithdrawals(tx, tenant.id, 'cli:ops', seen!, {
+      despiteMismatch: true,
+      despiteShortfall: true,
+    });
+  });
 }

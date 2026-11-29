@@ -5,6 +5,7 @@ import type { Queryable, Tx } from './db.js';
 import { compareAgain } from './event-audit.js';
 import { accountId, customerAccounts, post } from './ledger.js';
 import { enqueue } from './outbox.js';
+import { repay } from './repayments.js';
 import { raiseAlert, type Tenant } from './tenants.js';
 import { settleWithdrawal } from './withdrawals.js';
 
@@ -143,7 +144,7 @@ async function bookInflow(
   });
   if (!recorded) return 'duplicate';
   if (status === 'ignored') return 'ignored';
-  const { row: rowId, subject } = recorded;
+  const { row: rowId, undone, subject } = recorded;
 
   const account = (owner: string) => prepared.accounts.get(accountKey(asset.id, owner))!;
   await post(tx, {
@@ -157,6 +158,18 @@ async function bookInflow(
       { account: account(customer?.id ?? 'suspense'), amount: event.amount },
     ],
   });
+  if (customer && undone > 0) {
+    // They may have spent it when it was booked before.
+    await repay(tx, {
+      tenantId: tenant.id,
+      assetId: asset.id,
+      customerId: customer.id,
+      account: account(customer.id),
+      suspense: account('suspense'),
+      most: event.amount,
+      eventId: event.id,
+    });
+  }
 
   const data = depositData(asset, event);
   if (customer) {
@@ -328,13 +341,15 @@ async function record(
     customerId?: string | null;
     withdrawalId?: string | null;
   },
-): Promise<{ row: string; subject: string } | null> {
+): Promise<{ row: string; undone: number; subject: string } | null> {
+  // In order, so that two lists of the same nonces are the same list.
+  const spent = direction === 'out' ? nonceList(event.spentNonces ?? []) : null;
   const { rows } = await tx.query<{ id: string; undone: string }>(
     `INSERT INTO chain_events
        (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
         token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail,
         customer_id, withdrawal_id, spent_nonces)
-     SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
+     SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::bigint[]
       -- What was found never to have happened does not happen when it is told again.
       WHERE NOT EXISTS (
         SELECT 1 FROM chain_events v
@@ -342,7 +357,8 @@ async function record(
            AND NOT v.void_lifted AND v.event_type = $4 AND v.tx_hash = $6 AND v.token_c = $9
            AND v.from_addr IS NOT DISTINCT FROM $11 AND v.to_addr IS NOT DISTINCT FROM $12
            AND v.amount = $13 AND v.to_muxed_id IS NOT DISTINCT FROM $14
-           AND v.spent_nonces IS NOT DISTINCT FROM $20)
+           AND (v.spent_nonces IS NOT DISTINCT FROM $20::bigint[]
+                OR (v.spent_nonces @> $20::bigint[] AND v.spent_nonces <@ $20::bigint[])))
      ON CONFLICT DO NOTHING
      RETURNING id, (SELECT count(*) FROM chain_events v
                      WHERE v.tenant_id = $1 AND v.event_id = $2 AND v.direction = $3
@@ -367,17 +383,22 @@ async function record(
       result.detail,
       result.customerId ?? null,
       result.withdrawalId ?? null,
-      direction === 'out' ? (event.spentNonces ?? []).map(String) : null,
+      spent,
     ],
   );
   if (!rows[0]) {
-    await assertSame(tx, tenant, event, direction);
+    await assertSame(tx, tenant, event, direction, spent);
     return null;
   }
-  // What is booked after it was undone is news.
   const { id, undone } = rows[0];
-  return { row: id, subject: undone === '0' ? event.id : `${event.id}/${undone}` };
+  return { row: id, undone: Number(undone), subject: newsOf(event.id, Number(undone)) };
 }
+
+const nonceList = (nonces: bigint[]): string[] => [...new Set(nonces.map(String))].sort();
+
+/** What a webhook about an event is about. What is booked after it was undone is news. */
+export const newsOf = (eventId: string, undone: number): string =>
+  undone === 0 ? eventId : `${eventId}/${undone}`;
 
 /** An event that is read again is the one that was booked, or somebody is wrong about it. */
 async function assertSame(
@@ -385,13 +406,20 @@ async function assertSame(
   tenant: Tenant,
   event: PoolEvent,
   direction: 'in' | 'out',
+  spent: string[] | null,
 ): Promise<void> {
-  const { rowCount } = await tx.query(
-    `SELECT 1 FROM chain_events
-      WHERE tenant_id = $1 AND event_id = $2 AND direction = $3 AND tx_hash = $4
-        AND op_index = $5 AND event_index = $6 AND token_c = $7 AND amount = $8
-        AND from_addr IS NOT DISTINCT FROM $9 AND to_addr IS NOT DISTINCT FROM $10
-        AND to_muxed_id IS NOT DISTINCT FROM $11`,
+  const { rows } = await tx.query<{ event_id: string; undone: boolean; same: boolean }>(
+    `SELECT event_id, status = 'void' AS undone,
+            (event_id = $2 AND event_type = $12 AND tx_hash = $4 AND op_index = $5
+             AND event_index = $6 AND token_c = $7 AND amount = $8
+             AND from_addr IS NOT DISTINCT FROM $9 AND to_addr IS NOT DISTINCT FROM $10
+             AND to_muxed_id IS NOT DISTINCT FROM $11
+             AND (spent_nonces IS NULL OR $13::bigint[] IS NULL
+                  OR (spent_nonces @> $13::bigint[] AND spent_nonces <@ $13::bigint[]))) AS same
+       FROM chain_events
+      WHERE tenant_id = $1 AND direction = $3
+        AND (event_id = $2 OR (tx_hash = $4 AND op_index = $5 AND event_index = $6
+                               AND status <> 'void'))`,
     [
       tenant.id,
       event.id,
@@ -404,9 +432,18 @@ async function assertSame(
       event.from,
       event.to,
       event.toMuxedId?.toString() ?? null,
+      event.type,
+      spent,
     ],
   );
-  if (!rowCount) throw new Error(`event ${event.id} is not what it was when it was booked`);
+  if (rows.some((r) => r.same)) return;
+  const other = rows.find((r) => !r.undone && r.event_id !== event.id);
+  // Named, because whoever undoes it has to say which one.
+  throw new Error(
+    other
+      ? `event ${event.id} is not what it was when it was booked, as ${other.event_id}`
+      : `event ${event.id} is not what it was when it was booked`,
+  );
 }
 
 // ---------------------------------------------------------------- cursor
@@ -463,6 +500,9 @@ const PASSED = `${MAX_LEDGERS_PER_SECOND} * GREATEST(0, EXTRACT(EPOCH FROM now()
 /** Ledgers that ingestion is behind when something is out of the ordinary. */
 export const FAR_BEHIND = 20;
 
+/** Ledgers that two healthy RPCs can be apart. */
+export const MAX_APART = 60;
+
 /**
  * Advances the cursor if nobody else moved it meanwhile. Moving it backwards (to pick
  * up a newly listed asset) must win over a page that was read before.
@@ -482,8 +522,8 @@ export async function advanceCursor(
   const { rowCount } = await tx.query(
     `UPDATE ingest_cursor
         SET cursor = $4, ledger_seq = $5, polled_at = now(), error = NULL,
-            behind_ledger = CASE WHEN $6 - ledger_seq > ${FAR_BEHIND} THEN $6
-                                 ELSE behind_ledger END,
+            behind_ledger = CASE WHEN $6 - ledger_seq > ${FAR_BEHIND}
+                                 THEN GREATEST(behind_ledger, $6) ELSE behind_ledger END,
             -- A source that is behind does not turn the clock back.
             advanced_at = CASE WHEN latest_ledger IS NULL OR latest_ledger < $6 THEN now()
                                ELSE advanced_at END,
@@ -540,7 +580,8 @@ export async function assertPlausible(
  * these ledgers are compared with the chain again, and what was found about them before, good
  * or bad, does not count any more.
  *
- * @param tip where the chain is, if it has to be said again: an RPC may have claimed too much
+ * @param tip where the chain is, if it has to be said again: an RPC may have claimed too much.
+ * Payouts that were requested meanwhile do not wait for ledgers that nobody knows.
  */
 export async function rewindCursor(
   tx: Tx,
@@ -553,8 +594,10 @@ export async function rewindCursor(
         SET cursor = $2, ledger_seq = $3,
             latest_ledger = COALESCE($4, latest_ledger),
             advanced_at = CASE WHEN $4 IS NULL THEN advanced_at ELSE now() END,
-            behind_ledger = LEAST(behind_ledger, COALESCE($4, behind_ledger))
-      WHERE tenant_id = $1 AND stream = 'main' AND ledger_seq > $3`,
+            slack = CASE WHEN $4 IS NULL THEN slack ELSE ${LEDGER_SLACK} END,
+            -- (LEAST passes over what is NULL.)
+            behind_ledger = CASE WHEN behind_ledger > $4 THEN $4 ELSE behind_ledger END
+      WHERE tenant_id = $1 AND stream = 'main' AND ledger_seq >= $3`,
     [tenantId, endOfLedgerCursor(toLedger), toLedger, tip ?? null],
   );
   if (!rowCount) return false;
@@ -565,7 +608,25 @@ export async function rewindCursor(
       WHERE tenant_id = $1 AND (ledger_seq > $2 OR refuted_ledger > $2)`,
     [tenantId, toLedger],
   );
+  await capRequestedLedgers(tx, tenantId);
   return true;
+}
+
+/**
+ * Open payouts wait for a proof at the ledger at which ingestion was, or the books were. If an
+ * RPC had claimed ledgers to come, and has been put right, they do not wait for those.
+ */
+export async function capRequestedLedgers(tx: Tx, tenantId: string): Promise<void> {
+  await tx.query(
+    `UPDATE withdrawals w SET requested_ledger = m.ledger
+       FROM (SELECT a.id, GREATEST(c.latest_ledger, a.opening_ledger, last_movement(a.id)) AS ledger
+               FROM assets a
+               JOIN ingest_cursor c ON c.tenant_id = a.tenant_id AND c.stream = 'main'
+              WHERE a.tenant_id = $1) m
+      WHERE w.tenant_id = $1 AND w.asset_id = m.id AND w.status IN ('pending','submitted')
+        AND w.requested_ledger > m.ledger`,
+    [tenantId],
+  );
 }
 
 export async function recordIngestError(

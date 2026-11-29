@@ -140,8 +140,10 @@ export class Ingestor {
   readonly #onError: ((error: unknown, retryInMs: number) => void) | undefined;
   /** Use the backfill source up to this ledger. */
   #backfillUntil = 0;
-  /** What transactions spent. The chain does not change its mind about that. */
+  /** What transactions spent, according to whoever was asked. */
   readonly #nonces = new Map<string, bigint[]>();
+  /** Where this reading got to. */
+  #position: string | null = null;
 
   constructor(options: IngestorOptions) {
     this.#source = options.source;
@@ -182,6 +184,9 @@ export class Ingestor {
       const nothing = { events: 0, ledger: 0, latestLedger: 0, backfilling: false };
       return { ...nothing, caughtUp: true, moved: false };
     }
+    // Somebody wants ledgers to be read again: perhaps because an answer was wrong.
+    if (target.cursor !== this.#position) this.#nonces.clear();
+    this.#position = target.cursor;
     const filters =
       this.#mode === 'balance'
         ? balanceEventFilters(target.account, target.tokens)
@@ -342,6 +347,7 @@ export class Ingestor {
       stored += events.length;
       seen = ledger;
       from = to;
+      this.#position = to;
     } while (read < page.events.length);
     return { events: stored, seen, complete: true };
   }

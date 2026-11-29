@@ -12,14 +12,15 @@ import {
   compareEvents,
   customerBalances,
   type Database,
+  FAR_BEHIND,
   failWithdrawal,
   getWithdrawal,
-  isBacked,
   LedgerError,
   latestReconciliations,
   ledgerTotalAt,
   listSuspense,
   liveAttempt,
+  MAX_APART,
   movements,
   type PoolEvent,
   recordReconciliation,
@@ -311,10 +312,11 @@ async function apply(w: World, s: Step): Promise<void> {
       );
       if (!withdrawal) return;
       // As the worker does: ask for a proof if there is none.
-      if (!(await isBacked(db, withdrawal))) await apply(w, { kind: 'reconcile' });
+      if (!(await books.backed(withdrawal))) await apply(w, { kind: 'reconcile' });
       const attempt = await db.tx((tx) =>
         beginAttempt(tx, {
           withdrawal,
+          tip: books.ledger,
           signedLedger: books.ledger,
           expirationLedger: books.ledger + s.ttl,
           func: 'f',
@@ -548,10 +550,13 @@ async function run(steps: Step[], rpc: World['rpc'], secondLook = false): Promis
   w.ingested = books.ledger;
   for (const kind of ['reconcile', 'sweep'] as const) await apply(w, { kind });
   // If it was far behind, then until nothing that was forgotten can be valid.
-  books.ledger += MAX_TTL;
-  w.balanceAt.set(books.ledger, w.balance);
-  await books.ingest([], books.ledger);
-  w.ingested = books.ledger;
+  for (const end = books.ledger + MAX_TTL + MAX_APART; books.ledger < end; ) {
+    books.ledger = Math.min(end, books.ledger + FAR_BEHIND);
+    w.balanceAt.set(books.ledger, w.balance);
+    await books.ingest([], books.ledger);
+    w.ingested = books.ledger;
+  }
+  await apply(w, { kind: 'reconcile' });
   await giveUp(w);
   return w;
 }

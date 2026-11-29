@@ -6,7 +6,6 @@ import {
   booksDigest,
   checkInvariants,
   comparedThrough,
-  type Database,
   declareUnpaid,
   failWithdrawal,
   getBookedEvent,
@@ -14,8 +13,10 @@ import {
   getWithdrawal,
   latestReconciliations,
   listAssets,
+  listBookings,
   listTenants,
   listUnexpectedOutflows,
+  MAX_APART,
   noticeLineage,
   parseAmount,
   pinNetwork,
@@ -24,11 +25,13 @@ import {
   rewindCursor,
   migrate as runMigrations,
   spentBy,
+  spentElsewhere,
   type Tenant,
   voidEvent,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
 import {
+  closeTime,
   decodeTokenEvent,
   findEvent,
   LedgerMetaSource,
@@ -39,13 +42,12 @@ import {
   readNonce,
   readPayoutStatus,
   SimulationError,
-  sleep,
 } from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
 import { loadConfig, migrationsDir, read, required } from '../config.js';
-import { rpcFor } from '../services.js';
+import { archiveOf, rpcFor } from '../services.js';
 import { resolveSigner } from '../signers.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 import { connect } from './tenants.js';
@@ -92,13 +94,18 @@ export const reconcile: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
   // The one that the service asks. Another opinion would overrule it.
   const { rpc, networkPassphrase } = await connect('reconcile');
-  const archive = read(process.env, 'BACKFILL_RPC_URL') ? (await connect('backfill')).rpc : null;
+  const older = archiveOf({
+    reconcile: read(process.env, 'RECONCILE_RPC_URL'),
+    backfill: read(process.env, 'BACKFILL_RPC_URL'),
+    reconcileBackfill: read(process.env, 'RECONCILE_BACKFILL_RPC_URL'),
+  });
+  const archive = older && new LedgerMetaSource({ rpc: (await connect(older)).rpc });
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const reconciler = new Reconciler({
       db,
       rpc,
-      ...(archive && { archive: new LedgerMetaSource({ rpc: archive }) }),
+      ...(archive && { archive }),
       networkPassphrase,
       logger: pino({ level: 'silent' }),
     });
@@ -157,7 +164,7 @@ export const rewind: Command = async (argv) => {
     }
     const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
     // Whatever has been claimed before, this is where the chain is.
-    const tip = await (await connect('reconcile')).rpc.getLatestLedger();
+    const tip = await chainTip();
     if (toLedger > tip) throw new UsageError(`the chain is at ledger ${tip}`);
     const moved = await db.tx(async (tx) => {
       const ok = await rewindCursor(tx, tenant.id, toLedger, tip);
@@ -175,12 +182,38 @@ export const rewind: Command = async (argv) => {
   });
 };
 
+/** A chain that has not moved for so long is an RPC that is stuck. */
+const MAX_AGE_MS = 120_000;
+
+/** Where the chain is, if those who are asked agree. */
+async function chainTip(): Promise<number> {
+  const [live, other] = await Promise.all([
+    connect().then(({ rpc }) => rpc.getLatestLedger()),
+    connect('reconcile').then(({ rpc }) => rpc.getLatestLedger()),
+  ]);
+  if (Math.abs(live - other) > MAX_APART) {
+    throw new UsageError(
+      `STELLAR_RPC_URL says that the chain is at ledger ${live}, and RECONCILE_RPC_URL says ` +
+        `${other}; replace the one that is wrong first`,
+    );
+  }
+  return Math.max(live, other);
+}
+
 /** What the chain has in the place of an event that was booked. */
 async function lookUp(
   tenant: Tenant,
   booked: BookedEvent,
 ): Promise<'same' | 'other' | 'other_nonces' | 'nothing'> {
   const { rpc } = await connect('reconcile');
+  const health = await rpc.getHealth();
+  if (booked.ledger > health.latestLedger + MAX_APART) {
+    const closed = closeTime(health.latestLedgerCloseTime);
+    if (closed && Date.now() - closed.getTime() > MAX_AGE_MS) {
+      throw new UsageError(`RECONCILE_RPC_URL is stuck at ledger ${health.latestLedger}`);
+    }
+    return 'nothing'; // that ledger has not come yet
+  }
   const found = await findEvent(rpc, tenant.account, {
     id: booked.eventId,
     token: booked.token,
@@ -227,15 +260,27 @@ export const eventVoid: Command = async (argv) => {
     const tenant = await findTenant(db, args.tenant);
     const booked = await getBookedEvent(db, tenant.id, eventId, direction);
     if (!booked) throw new UsageError('no such event');
-    let note = '';
+    const notes: string[] = [];
     if (options.unverified !== 'yes') {
       const found = await lookUp(tenant, booked);
       if (found === 'same') {
         throw new UsageError('the chain has this event, so it cannot be undone');
       }
       if (found !== 'nothing') {
-        note = `the chain has something else there; rewind to ledger ${booked.ledger - 1} to book it`;
+        notes.push(
+          `the chain has something else there; rewind to ledger ${booked.ledger - 1} to book it`,
+        );
       }
+    }
+    const payout = booked.withdrawalId
+      ? await readNonce(
+          (await connect('reconcile')).rpc,
+          tenant.account,
+          (await getWithdrawal(db, tenant.id, booked.withdrawalId)).nonce,
+        )
+      : undefined;
+    if (payout?.spent) {
+      notes.push('the chain says that this payout was made: do not give its amount back');
     }
     const moved = await db.tx((tx) =>
       voidEvent(tx, tenant.id, {
@@ -244,17 +289,21 @@ export const eventVoid: Command = async (argv) => {
         reason,
         actor: operator(),
         signatureLedgers: signatureLedgers(),
+        ...(payout && { payout }),
       }),
     );
+    if (moved.unfunded.length > 0) {
+      notes.push(
+        'these payouts are not made any more; cancel them with withdrawal fail, those that are ' +
+          'signed when their signatures have expired',
+      );
+    }
     print({
       event_id: eventId,
       taken_from_customer: moved.fromCustomer,
       moved_to_suspense: moved.suspense,
-      ...(moved.unfunded.length > 0 && {
-        payouts_without_money: moved.unfunded,
-        what_to_do: 'cancel them with withdrawal fail once their signatures have expired',
-      }),
-      ...(note && { note }),
+      ...(moved.unfunded.length > 0 && { payouts_without_money: moved.unfunded }),
+      ...(notes.length > 0 && { notes }),
     });
   });
 };
@@ -266,15 +315,20 @@ export const eventReinstate: Command = async (argv) => {
   const eventId = args['event-id'];
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    const booked = await getBookedEvent(db, tenant.id, eventId, direction);
-    if (!booked) throw new UsageError('no such event');
-    if ((await lookUp(tenant, booked)) !== 'same') {
-      throw new UsageError('the chain does not have this event as it was booked');
+    const bookings = await listBookings(db, tenant.id, eventId, direction);
+    if (bookings.length === 0) throw new UsageError('no such event');
+    // It may have been undone more than once, and only one of them was right.
+    let right: BookedEvent | undefined;
+    for (const booked of bookings) {
+      right ??= (await lookUp(tenant, booked)) === 'same' ? booked : undefined;
     }
+    if (!right) throw new UsageError('the chain does not have this event as it was booked');
+    const { row } = right;
     const { ledger } = await db.tx((tx) =>
       reinstateEvent(tx, tenant.id, {
         eventId,
         direction,
+        row,
         reason: options.reason,
         actor: operator(),
       }),
@@ -326,19 +380,26 @@ export const withdrawalFail: Command = async (argv) => {
     // This database may have forgotten that it was signed.
     const { rpc } = await connect('reconcile');
     const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
-    const elsewhere = await spentBy(db, tenant.id, withdrawal.nonce);
-    if (spent && !elsewhere && withdrawal.status === 'pending') {
+    const elsewhere = await spentElsewhere(db, withdrawal);
+    if (withdrawal.status === 'pending' && elsewhere === 'fits') {
+      const paid = await spentBy(db, tenant.id, withdrawal.nonce);
+      throw new UsageError(
+        `this payout was made, in ${paid?.tx_hash}, before it was known here; to book it as what ` +
+          `it is: event void ${paid?.event_id} --direction out --unverified yes, event reinstate, rewind`,
+      );
+    }
+    if (withdrawal.status === 'pending' && spent && elsewhere === 'no') {
       throw new UsageError(
         'the chain says that this payout was made; it settles when ingestion gets there, ' +
           'and if it does not, use another RPC and rewind',
       );
     }
-    await caughtUp(db, tenant.id, elsewhere ? elsewhere.ledger : ledger);
     const result = await db.tx(async (tx) => {
       const failure = { code: 'cancelled', message: options.reason };
-      const unmade = elsewhere
-        ? 'spent_elsewhere'
-        : { unspentAt: ledger, signatureLedgers: signatureLedgers() };
+      const unmade =
+        elsewhere === 'no'
+          ? { unspentAt: ledger, signatureLedgers: signatureLedgers() }
+          : 'spent_elsewhere';
       const outcome = await failWithdrawal(tx, id, failure, unmade);
       if (outcome === 'failed') {
         await audit(tx, tenant.id, {
@@ -351,7 +412,13 @@ export const withdrawalFail: Command = async (argv) => {
       return outcome;
     });
     if (result === 'failed') return print('cancelled');
-    if (result === 'replaced') await noticeLineage(db, ledger);
+    if (result === 'unproven') {
+      throw new UsageError(
+        'the books have not been found to match the chain lately, so it is not certain that ' +
+          'this payout was not made; see reconcile',
+      );
+    }
+    if (result === 'replaced') await noticeLineage(db, await chainTip());
     if (result === 'replaced' || typeof result === 'object') {
       const until = typeof result === 'object' ? result.until : ledger + signatureLedgers();
       throw new UsageError(
@@ -366,18 +433,6 @@ export const withdrawalFail: Command = async (argv) => {
     );
   });
 };
-
-async function caughtUp(db: Database, tenantId: string, ledger: number): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  for (;;) {
-    const { ledgerSeq } = await getCursor(db, tenantId, 'main');
-    if (ledgerSeq >= ledger) return;
-    if (Date.now() >= deadline) {
-      throw new UsageError(`ingestion is at ledger ${ledgerSeq}, and not at ${ledger} yet`);
-    }
-    await sleep(500);
-  }
-}
 
 /**
  * A human's word that a payout whose signature expired was never made. For when the chain
@@ -472,13 +527,18 @@ export const doctor: Command = async (argv) => {
     );
   }
 
+  if (config.reconcileRpcUrl && config.backfillRpcUrl && !config.reconcileBackfillRpcUrl) {
+    print(
+      '  note  reconcile backfill: RECONCILE_BACKFILL_RPC_URL is not set; events from before the window of RECONCILE_RPC_URL will have to be compared by hand',
+    );
+  }
   if (config.reconcileRpcUrl) {
     await report('reconcile rpc', async () => {
       const other = rpcFor(config, 'reconcile');
       const network = await other.getNetwork();
       assert(network.passphrase === networkPassphrase, `is on "${network.passphrase}"`);
       const [mine, theirs] = await Promise.all([rpc.getLatestLedger(), other.getLatestLedger()]);
-      assert(Math.abs(mine - theirs) < 60, `is at ledger ${theirs}, the other at ${mine}`);
+      assert(Math.abs(mine - theirs) <= MAX_APART, `is at ledger ${theirs}, the other at ${mine}`);
       return `ledger ${theirs}`;
     });
   } else {
@@ -505,7 +565,7 @@ export const doctor: Command = async (argv) => {
       const { rows: lineage } = await db.query<{ now: string; known: boolean }>(
         'SELECT current_lineage() AS now, lineage_is_known() AS known',
       );
-      if (lineage[0]?.now === 'unknown') {
+      if (lineage[0]?.now.includes('unknown')) {
         print(
           '  note  database: does not say whether it was restored or promoted; see operations.md',
         );

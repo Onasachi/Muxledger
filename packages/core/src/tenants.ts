@@ -195,7 +195,7 @@ export async function webhookSecrets(
 
 // ---------------------------------------------------------------- circuit breaker
 
-/** Stops payouts. Does nothing if they are already stopped. */
+/** Stops payouts. If they are stopped already, for another reason, then for this one as well. */
 export async function pauseWithdrawals(
   tx: Queryable,
   tenantId: string,
@@ -210,16 +210,33 @@ export async function pauseWithdrawals(
   return rows[0]!.paused;
 }
 
-/** Allows payouts again. Not while the books are known to be wrong, unless somebody insists. */
+/** Assets of which more was promised to customers than there is. */
+export async function shortfalls(
+  db: Queryable,
+  tenantId: string,
+): Promise<{ asset: string; contract: string; short: bigint }[]> {
+  const { rows } = await db.query<{ code: string; contract: string; short: string }>(
+    'SELECT code, contract, short FROM shortfalls($1)',
+    [tenantId],
+  );
+  return rows.map((r) => ({ asset: r.code, contract: r.contract, short: BigInt(r.short) }));
+}
+
+/**
+ * Allows payouts again. Not while the books are known to be wrong, or while more is promised
+ * than there is, unless somebody insists.
+ *
+ * @param seen when they were stopped, as it was shown to whoever wants them to go on. What has
+ * stopped them since, nobody has looked into.
+ */
 export async function resumeWithdrawals(
   tx: Queryable,
   tenantId: string,
   actor: Actor,
-  options: { despiteMismatch?: boolean } = {},
+  seen: Date,
+  options: { despiteMismatch?: boolean; despiteShortfall?: boolean } = {},
 ): Promise<boolean> {
-  // What stopped them may not be all there is, by the time they are started again.
-  const { withdrawalsPausedAt: seen } = await getTenant(tx, tenantId);
-  if (!seen) return false;
+  if (!(await getTenant(tx, tenantId)).withdrawalsPausedAt) return false;
   const { rows: wrong } = await tx.query<{ code: string }>(
     `SELECT a.code FROM assets a CROSS JOIN LATERAL (
        SELECT status FROM reconciliations r
@@ -236,19 +253,39 @@ export async function resumeWithdrawals(
       { assets },
     );
   }
+  const short = await shortfalls(tx, tenantId);
+  if (short.length > 0 && !options.despiteShortfall) {
+    throw new LedgerError(
+      'books_short',
+      `more ${short.map((s) => s.asset).join(', ')} is promised to customers than there is`,
+      {
+        short: short.map((s) => ({
+          asset: s.asset,
+          asset_contract: s.contract,
+          amount: s.short.toString(),
+        })),
+      },
+    );
+  }
   const { rowCount } = await tx.query(
     `UPDATE tenants SET withdrawals_paused_at = NULL, withdrawals_paused_reason = NULL
       WHERE id = $1 AND date_trunc('milliseconds', withdrawals_paused_at) = $2`,
     [tenantId, seen],
   );
   if (!rowCount) {
-    const { withdrawalsPausedReason: reason } = await getTenant(tx, tenantId);
-    throw new LedgerError('withdrawals_paused', 'payouts were stopped again meanwhile', { reason });
+    const now = await getTenant(tx, tenantId);
+    throw new LedgerError('withdrawals_paused', 'payouts were stopped again meanwhile', {
+      reason: now.withdrawalsPausedReason,
+      since: now.withdrawalsPausedAt?.toISOString() ?? null,
+    });
   }
   await audit(tx, tenantId, {
     actor,
     action: 'withdrawals.resumed',
-    ...(assets.length > 0 && { detail: { despite_mismatch_of: assets } }),
+    detail: {
+      ...(assets.length > 0 && { despite_mismatch_of: assets }),
+      ...(short.length > 0 && { despite_shortfall_of: short.map((s) => s.asset) }),
+    },
   });
   return true;
 }

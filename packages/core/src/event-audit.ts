@@ -15,6 +15,8 @@ export interface Movement {
   to: string | null;
   amount: bigint;
   muxedId: bigint | null;
+  /** What its transaction spent, if it took something out and that is known. */
+  spentNonces: bigint[] | null;
 }
 
 /** An event that only one side knows. One that they disagree about is there twice. */
@@ -29,15 +31,18 @@ export interface EventDifference {
   to: string | null;
   amount: string;
   muxed_id: string | null;
+  spent_nonces: string[] | null;
 }
 
 /** A transfer from the pool to itself is two. */
 export function movements(
   account: string,
-  event: { id: string; ledger: number; txHash: string } & Pick<
-    TokenEvent,
-    'type' | 'from' | 'to' | 'amount' | 'toMuxedId'
-  >,
+  event: {
+    id: string;
+    ledger: number;
+    txHash: string;
+    spentNonces: bigint[] | null;
+  } & Pick<TokenEvent, 'type' | 'from' | 'to' | 'amount' | 'toMuxedId'>,
 ): Movement[] {
   const movement = (direction: 'in' | 'out'): Movement => ({
     eventId: event.id,
@@ -49,6 +54,7 @@ export function movements(
     to: event.to,
     amount: event.amount,
     muxedId: event.toMuxedId,
+    spentNonces: direction === 'out' ? event.spentNonces : null,
   });
   return [
     ...(event.from === account ? [movement('out')] : []),
@@ -92,38 +98,13 @@ export async function compareEvents(
       [asset.tenantId, seen.through],
     );
     if (!reached) return 'behind';
-    const { rows } = await tx.query<{
-      event_id: string;
-      ledger_seq: string;
-      tx_hash: string;
-      direction: 'in' | 'out';
-      event_type: string;
-      from_addr: string | null;
-      to_addr: string | null;
-      amount: string;
-      to_muxed_id: string | null;
-    }>(
-      `SELECT event_id, ledger_seq, tx_hash, direction, event_type, from_addr, to_addr, amount,
-              to_muxed_id
-         FROM chain_events
+    const { rows } = await tx.query<BookedRow>(
+      `SELECT ${BOOKED} FROM chain_events
         WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void'
           AND event_id > $3 AND event_id <= $4`,
       [asset.tenantId, asset.id, endOfLedgerCursor(seen.from), endOfLedgerCursor(seen.through)],
     );
-    const booked = rows.map(
-      (r): Movement => ({
-        eventId: r.event_id,
-        ledger: Number(r.ledger_seq),
-        txHash: r.tx_hash,
-        direction: r.direction,
-        type: r.event_type,
-        from: r.from_addr,
-        to: r.to_addr,
-        amount: BigInt(r.amount),
-        muxedId: r.to_muxed_id === null ? null : BigInt(r.to_muxed_id),
-      }),
-    );
-    const differences = differ(booked, seen.movements);
+    const differences = differ(rows.map(fromBooked), seen.movements);
     if (differences.length === 0) {
       await tx.query(
         `UPDATE event_audits SET ledger_seq = $3, compared_at = now()
@@ -135,25 +116,94 @@ export async function compareEvents(
   });
 }
 
-/** By what they are, not by their IDs: how events are numbered is up to whoever serves them. */
+/**
+ * Events that are booked in ledgers which ingestion has not read. Comparing ledger by ledger
+ * would find them when those have come.
+ */
+export async function eventsToCome(
+  db: Queryable,
+  asset: Asset,
+  afterLedger: number,
+): Promise<EventDifference[]> {
+  const { rows } = await db.query<BookedRow>(
+    `SELECT ${BOOKED} FROM chain_events
+      WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void' AND event_id > $3
+        -- (What comes next may have been read in part.)
+        AND ledger_seq > 1 + (SELECT c.ledger_seq FROM ingest_cursor c
+                               WHERE c.tenant_id = $1 AND c.stream = 'main')
+      ORDER BY event_id LIMIT 100`,
+    [asset.tenantId, asset.id, endOfLedgerCursor(afterLedger)],
+  );
+  return rows.map(fromBooked).map(difference('not_on_chain'));
+}
+
+interface BookedRow {
+  event_id: string;
+  ledger_seq: string;
+  tx_hash: string;
+  direction: 'in' | 'out';
+  event_type: string;
+  from_addr: string | null;
+  to_addr: string | null;
+  amount: string;
+  to_muxed_id: string | null;
+  spent_nonces: string[] | null;
+}
+
+const BOOKED =
+  'event_id, ledger_seq, tx_hash, direction, event_type, from_addr, to_addr, amount, ' +
+  'to_muxed_id, spent_nonces';
+
+const fromBooked = (r: BookedRow): Movement => ({
+  eventId: r.event_id,
+  ledger: Number(r.ledger_seq),
+  txHash: r.tx_hash,
+  direction: r.direction,
+  type: r.event_type,
+  from: r.from_addr,
+  to: r.to_addr,
+  amount: BigInt(r.amount),
+  muxedId: r.to_muxed_id === null ? null : BigInt(r.to_muxed_id),
+  spentNonces: r.spent_nonces?.map(BigInt) ?? null,
+});
+
+const difference = (what: EventDifference['what']) => (m: Movement) => ({
+  what,
+  event_id: m.eventId,
+  ledger: m.ledger,
+  tx_hash: m.txHash,
+  direction: m.direction,
+  type: m.type,
+  from: m.from,
+  to: m.to,
+  amount: m.amount.toString(),
+  muxed_id: m.muxedId?.toString() ?? null,
+  spent_nonces: m.spentNonces?.map(String) ?? null,
+});
+
+/**
+ * By what they are, not by their IDs: how events are numbered is up to whoever serves them. (But
+ * of two that are the same otherwise, the one with the right ID is the right one.)
+ */
 function differ(booked: Movement[], seen: Movement[]): EventDifference[] {
   const key = (m: Movement) =>
     [m.ledger, m.txHash, m.direction, m.type, m.from, m.to, m.amount, m.muxedId].join('|');
+  const spent = (m: Movement) => m.spentNonces && [...new Set(m.spentNonces)].sort().join();
   const unmatched = new Map<string, Movement[]>();
   for (const m of booked) unmatched.set(key(m), [...(unmatched.get(key(m)) ?? []), m]);
-  const missing = seen.filter((m) => !unmatched.get(key(m))?.pop());
-  const difference = (what: EventDifference['what']) => (m: Movement) => ({
-    what,
-    event_id: m.eventId,
-    ledger: m.ledger,
-    tx_hash: m.txHash,
-    direction: m.direction,
-    type: m.type,
-    from: m.from,
-    to: m.to,
-    amount: m.amount.toString(),
-    muxed_id: m.muxedId?.toString() ?? null,
-  });
+  /** Takes the first that it can be, if there is one. */
+  const match = (m: Movement, sameId: boolean): boolean => {
+    const candidates = unmatched.get(key(m)) ?? [];
+    const at = candidates.findIndex(
+      (c) =>
+        (!sameId || c.eventId === m.eventId) &&
+        // (Not known of what was booked long ago.)
+        (c.spentNonces === null || m.spentNonces === null || spent(c) === spent(m)),
+    );
+    if (at >= 0) candidates.splice(at, 1);
+    return at >= 0;
+  };
+  const missing = seen.filter((m) => !match(m, true)).filter((m) => !match(m, false));
   return [
     ...[...unmatched.values()].flat().map(difference('not_on_chain')),
     ...missing.map(difference('not_in_books')),

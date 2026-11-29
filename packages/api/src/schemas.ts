@@ -153,6 +153,11 @@ export const Pause = Type.Object(
   { additionalProperties: false },
 );
 
+export const Resume = Type.Object(
+  { since: Type.String({ format: 'date-time' }) },
+  { additionalProperties: false },
+);
+
 export const PauseState = Type.Object({
   paused: Type.Boolean(),
   reason: Nullable(Type.String()),
