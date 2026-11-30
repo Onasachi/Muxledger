@@ -5,10 +5,12 @@
  */
 import {
   acceptEvents,
+  accountId,
   adjust,
   assignSuspense,
   type Customer,
   checkInvariants,
+  createAsset,
   type Database,
   getCursor,
   getWithdrawal,
@@ -31,7 +33,7 @@ import { unprovenFor } from '@muxledger/withdrawals';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc, payouts, reconciler } from '../helpers/fake-rpc.js';
-import { accountAddress, another } from '../helpers/fixtures.js';
+import { accountAddress, another, contractId } from '../helpers/fixtures.js';
 import {
   availableOf,
   balanceOf,
@@ -48,11 +50,12 @@ import {
 } from '../helpers/two-rpcs.js';
 
 let db: Database;
+let owner: Database;
 let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 
 beforeAll(async () => {
-  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterEach(async () => {
   expect(await checkInvariants(db)).toEqual([]);
@@ -387,6 +390,38 @@ describe('an event that an RPC got wrong', () => {
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
 
+  it('is not compared by what was not written down when it was booked', async () => {
+    const s = await scene(db);
+    const { b, victim, honest, ingest } = s;
+    const w = await b.withdraw(victim, 40n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const real = b.payoutEvent(await b.reload(w), w.nonce);
+    happens(s, real);
+    await ingest.pollOnce();
+    // As it was before there was a column for it.
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+      await tx.query('UPDATE chain_events SET spent_nonces = NULL WHERE event_id = $1', [real.id]);
+      await tx.query('ALTER TABLE chain_events ENABLE TRIGGER USER');
+    });
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    await back(s, real.ledger - 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // In whatever order an RPC says them.
+    const two = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 1n,
+      spentNonces: [9n, 8n],
+    });
+    happens(s, two);
+    saysOf(honest, two, { spentNonces: [8n, 9n] });
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
   it('is asked about again, also by the process that asked before', async () => {
     const s = await scene(db);
     const { b, victim, liar, ingest } = s;
@@ -569,6 +604,77 @@ describe('a deposit that was spent before it was undone', () => {
     await ingest.pollOnce();
     expect(await availableOf(s, thief)).toBe(100n);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('is paid back, and not what is owed for others', async () => {
+    const s = await scene(db);
+    const { b, thief, liar, honest, ingest } = s;
+    const friend = await b.customer();
+    const first = b.event({ amount: 100n, toMuxedId: thief.muxedId });
+    const second = b.event({ amount: 50n, toMuxedId: thief.muxedId });
+    happens(s, first);
+    liar.events.push(second);
+    await ingest.pollOnce();
+    await move(s, thief, friend, 150n);
+    // Only one of them is false. The other one is undone as well.
+    for (const { id } of [first, second]) await undo(s, id);
+    const { accountId: account } = await b.withdraw(friend, 1n).then(async (w) => {
+      expect(await owedBy(db, w.accountId)).toBe(0n);
+      const { rows } = await db.query<{ id: string }>(
+        'SELECT id FROM ledger_accounts WHERE customer_id = $1',
+        [thief.id],
+      );
+      return { accountId: rows[0]!.id };
+    });
+    expect(await owedBy(db, account)).toBe(150n);
+    isHonestAgain(s);
+    await reinstate(s, first);
+    await back(s, first.ledger - 1);
+    await ingest.pollOnce();
+    expect(await balanceOf(s, thief)).toBe(0n);
+    expect(await owedBy(db, account)).toBe(50n);
+    expect(honest.events).toContain(first);
+    // Nor in another asset.
+    const other = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: b.ledger,
+      }),
+    );
+    const theirs = await db.tx((tx) =>
+      accountId(tx, {
+        tenantId: b.tenant.id,
+        assetId: other.id,
+        kind: 'customer',
+        customerId: thief.id,
+      }),
+    );
+    expect(await owedBy(db, theirs)).toBe(0n);
+  });
+
+  it('is paid back with others, when the payout that they were for is cancelled', async () => {
+    const s = await scene(db);
+    const { b, thief, liar, ingest } = s;
+    const lies = [60n, 40n].map((amount) => b.event({ amount, toMuxedId: thief.muxedId }));
+    liar.events.push(...lies);
+    happens(s, b.event({ amount: 7n, toMuxedId: thief.muxedId }));
+    await ingest.pollOnce();
+    const w = await b.withdraw(thief, 100n, { fee: 5n });
+    isHonestAgain(s);
+    for (const { id } of lies) await undo(s, id);
+    expect(await owedBy(db, w.accountId)).toBe(98n);
+    expect(await b.fail(w)).toBe('failed');
+    expect(await owedBy(db, w.accountId)).toBe(0n);
+    expect(await availableOf(s, thief)).toBe(7n);
+    passes(s, b.ledger + 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    await expect(b.withdraw(thief, 8n)).rejects.toMatchObject({ code: 'insufficient_funds' });
   });
 
   it('does not make its customer pay for somebody else whom it was for', async () => {

@@ -451,6 +451,11 @@ describe('the database', () => {
       `status = 'ignored'`,
       `customer_id = '${other.id}'`,
       'to_muxed_id = 2',
+      'resolved_at = now()',
+      // Also when it is undone, and whoever owed something is who owes it.
+      `status = 'void', customer_id = '${other.id}'`,
+      `status = 'void', customer_id = NULL`,
+      `status = 'void', resolved_at = now()`,
     ]) {
       await refuses(`UPDATE chain_events SET ${change} ${of}`);
     }
@@ -459,7 +464,27 @@ describe('the database', () => {
     await expect(b.ingest([{ ...event, amount: 101n }])).rejects.toThrow('not what it was');
     await expect(b.ingest([{ ...event, txHash: 'cd' }])).rejects.toThrow('not what it was');
     await expect(b.ingest([{ ...event, toMuxedId: other.muxedId }])).rejects.toThrow('not what');
+    await expect(b.ingest([{ ...event, type: 'mint' }])).rejects.toThrow('not what it was');
+    await expect(b.ingest([{ ...event, from: accountAddress() }])).rejects.toThrow('not what');
     expect(await b.ingest([event])).toEqual(['duplicate']);
+    const out = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 1n,
+      spentNonces: [5n, 3n, 5n],
+    });
+    await b.ingest([out]);
+    for (const spentNonces of [[], [3n], [3n, 5n, 7n], [4n, 5n]]) {
+      await expect(b.ingest([{ ...out, spentNonces }])).rejects.toThrow('not what it was');
+    }
+    expect(await b.ingest([{ ...out, spentNonces: [3n, 5n] }])).toEqual(['duplicate']);
+    // Of what was booked long ago it is not known.
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+      await tx.query('UPDATE chain_events SET spent_nonces = NULL WHERE event_id = $1', [out.id]);
+      await tx.query('ALTER TABLE chain_events ENABLE TRIGGER USER');
+    });
+    expect(await b.ingest([out])).toEqual(['duplicate']);
   });
 
   it('keeps who is who', async () => {
