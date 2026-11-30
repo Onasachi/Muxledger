@@ -222,7 +222,7 @@ async function recordVerdict(
 function sameEvents(a: Reconciliation, b: Reconciliation): boolean {
   // (What is written there may have been written by anybody.)
   const ids = ({ detail }: Reconciliation) => {
-    const events: unknown = detail['events'] ?? [];
+    const events: unknown = (detail as Reconciliation['detail'] | null)?.['events'] ?? [];
     if (!Array.isArray(events)) return null;
     return events.map((e: EventDifference | null) => `${e?.what} ${e?.event_id}`).join();
   };

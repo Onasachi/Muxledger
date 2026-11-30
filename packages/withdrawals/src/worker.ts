@@ -16,10 +16,11 @@ import {
   isBacked,
   lastAttempt,
   leaseWithdrawals,
-  lineageIsKnown,
   liveAttempt,
   MAX_APART,
-  noticeLineage,
+  NEVER_ARRIVED,
+  nothingToNotice,
+  noticeGap,
   raiseAlert,
   recordOutcome,
   recordSigned,
@@ -106,6 +107,8 @@ const LEASE_SECONDS = 30;
 const RULES_TTL_MS = 30_000;
 /** How often the database is asked whether it is the one that it was. */
 const NOTICE_MS = 5_000;
+/** Seconds until a payout is looked at again that somebody has to do something about. */
+const STOPPED_FOR = 300;
 
 /**
  * Drives withdrawals to their end.
@@ -124,6 +127,7 @@ export class WithdrawalWorker {
   readonly #concurrency: number;
   readonly #rules = new Map<string, { at: number; rules: ContextRule[] }>();
   #noticed = 0;
+  #noticing: Promise<void> | null = null;
 
   constructor(options: WithdrawalWorkerOptions) {
     this.#o = options;
@@ -138,6 +142,7 @@ export class WithdrawalWorker {
     this.#o.db.listen('muxledger_withdrawals', () => alarm.ring(), signal);
     const running = new Set<Promise<void>>();
     while (!signal.aborted) {
+      void this.#notice(signal);
       const free = this.#concurrency - running.size;
       const leased = free > 0 ? await this.#lease(free) : [];
       for (const withdrawal of leased) {
@@ -151,33 +156,55 @@ export class WithdrawalWorker {
       if (leased.length === 0) await alarm.wait(this.#o.pollMs ?? 1_000, signal);
     }
     await Promise.all(running);
+    await this.#noticing;
   }
 
   /** Handles what is due and waits for it. Returns how many withdrawals were looked at. */
   async processOnce(signal?: AbortSignal): Promise<number> {
+    const noticing = this.#notice(signal);
     const leased = await this.#lease(this.#concurrency);
     await Promise.all(leased.map((withdrawal) => this.#guarded(withdrawal, signal)));
+    await noticing;
     return leased.length;
   }
 
+  /** Now and then. Nobody who has something to do waits for that: an RPC may not answer. */
+  #notice(signal?: AbortSignal): Promise<void> {
+    if (!this.#noticing && Date.now() - this.#noticed >= NOTICE_MS) {
+      this.#noticed = Date.now();
+      this.#noticing = this.#lookAround(signal)
+        .catch((error: unknown) => {
+          if (signal?.aborted) return;
+          this.#o.logger.error({ err: error }, 'cannot notice how far the chain is');
+        })
+        .finally(() => {
+          this.#noticing = null;
+        });
+    }
+    return this.#noticing ?? Promise.resolve();
+  }
+
   /**
-   * A database that was restored, or has taken over, is noticed soon. What it has forgotten was
-   * signed before that.
+   * A database that was restored, or has taken over, is noticed soon, and one that was not kept up
+   * to date. What it has forgotten was signed before that.
    */
-  async #notice(): Promise<void> {
+  async #lookAround(signal?: AbortSignal): Promise<void> {
     const { db, rpc, proofRpc = rpc, logger } = this.#o;
-    if (Date.now() - this.#noticed < NOTICE_MS) return;
-    this.#noticed = Date.now();
-    if (await lineageIsKnown(db)) return;
-    const [latest, ledger] = await Promise.all([rpc.getLatestLedger(), proofRpc.getLatestLedger()]);
-    if (await noticeLineage(db, Math.max(ledger, Math.min(latest, ledger + MAX_APART)))) {
+    if (await nothingToNotice(db)) return;
+    const [latest, ledger] = await Promise.all([
+      rpc.getLatestLedger(signal),
+      proofRpc.getLatestLedger(signal),
+    ]);
+    const noticed = await noticeGap(db, Math.max(ledger, Math.min(latest, ledger + MAX_APART)));
+    if (noticed.replaced) {
       logger.error({ ledger }, 'this database was restored, or has taken over from another');
+    } else if (noticed.interrupted) {
+      logger.warn({ ledger }, 'nobody was reading the chain for a while, and that goes on now');
     }
   }
 
   async #lease(limit: number): Promise<Withdrawal[]> {
     try {
-      await this.#notice();
       return await leaseWithdrawals(this.#o.db, { limit, leaseSeconds: LEASE_SECONDS });
     } catch (error) {
       this.#o.logger.error({ err: error }, 'cannot lease withdrawals');
@@ -216,7 +243,10 @@ export class WithdrawalWorker {
   async #start(withdrawal: Withdrawal, signal?: AbortSignal): Promise<void> {
     const { db, logger, rpc, proofRpc = rpc } = this.#o;
     const tenant = await getTenant(db, withdrawal.tenantId);
-    if (await sendingStopped(db, withdrawal.id)) return releaseWithdrawal(db, withdrawal.id, 5);
+    const stopped = await sendingStopped(db, withdrawal.id);
+    if (stopped) {
+      return releaseWithdrawal(db, withdrawal.id, stopped === NEVER_ARRIVED ? STOPPED_FOR : 5);
+    }
 
     // Whoever serves the events does not decide alone how far the chain is.
     const latestLedger = await rpc.getLatestLedger(signal);
@@ -646,7 +676,7 @@ export class WithdrawalWorker {
       return onOutcome?.('failed');
     }
     if (result === 'replaced' || result === 'unproven') {
-      // (Whoever compares notices that this database was replaced as well.)
+      // (Whoever compares has to notice as well.)
       await requestReconciliation(db, withdrawal.tenantId, withdrawal.assetId);
     } else if (typeof result === 'object') {
       logger.warn(

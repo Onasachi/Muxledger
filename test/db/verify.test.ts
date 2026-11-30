@@ -319,6 +319,42 @@ describe('verify finds', () => {
     ]);
   });
 
+  it.each(['covered_before', 'paid_before'])(
+    'what is said to have been settled before (%s)',
+    async (column) => {
+      const { b, victim, thief, deposit } = await scene();
+      await db.tx((tx) =>
+        transfer(tx, b.tenant.id, {
+          from: victim.id,
+          to: thief.id,
+          asset: b.asset.id,
+          amount: 400n,
+        }),
+      );
+      await db.tx((tx) =>
+        voidEvent(tx, b.tenant.id, {
+          eventId: deposit.id,
+          direction: 'in',
+          reason: 'x',
+          actor: 'cli:ops',
+        }),
+      );
+      expect(await found(b)).toEqual([]);
+      const violations = await owner
+        .tx(async (tx) => {
+          await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+          await tx.query(`UPDATE chain_events SET ${column} = 400 WHERE event_id = $1`, [
+            deposit.id,
+          ]);
+          throw new Found(await checkInvariants(tx, b.tenant.id));
+        })
+        .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+      expect(violations).toEqual([
+        'what was settled before there were names for it is what was found then',
+      ]);
+    },
+  );
+
   it('a transaction that is about two things', async () => {
     const { b, victim, thief } = await scene();
     const [from, to] = [await account(b, victim), await account(b, thief)];

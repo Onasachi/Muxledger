@@ -82,9 +82,13 @@ export async function createCustomer(
 export async function recreateCustomer(
   tx: Tx,
   tenantId: string,
-  params: { externalRef: string; address: string; actor: Actor },
+  params: { externalRef: string; address: string; id?: string; actor: Actor },
 ): Promise<Customer> {
   await assertNewRef(tx, tenantId, params.externalRef);
+  const { id = uuid() } = params;
+  if (!isUuid(id)) throw new LedgerError('invalid_request', 'not the ID of a customer');
+  const { rowCount: taken } = await tx.query('SELECT 1 FROM customers WHERE id = $1', [id]);
+  if (taken) throw new LedgerError('invalid_request', 'this ID belongs to another customer');
   const { account } = await getTenant(tx, tenantId);
   const { kind, base, muxedId } = parse(params.address);
   if (kind !== 'muxedContract' || base !== account || !muxedId) {
@@ -100,7 +104,7 @@ export async function recreateCustomer(
     [tenantId, (muxedId / TAILS).toString()],
   );
   if (!rowCount) throw new LedgerError('invalid_request', 'no such address was ever issued');
-  const customer = await insertCustomer(tx, tenantId, params.externalRef, muxedId);
+  const customer = await insertCustomer(tx, tenantId, params.externalRef, muxedId, id);
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'customer.restored',
@@ -131,13 +135,14 @@ async function insertCustomer(
   tenantId: string,
   externalRef: string,
   muxedId: bigint,
+  id = uuid(),
 ): Promise<Customer> {
   try {
     // (The address follows from that, and is for the database to say.)
     const { rows } = await tx.query<CustomerRow>(
       `INSERT INTO customers (id, tenant_id, external_ref, muxed_id)
        VALUES ($1, $2, $3, $4) RETURNING ${COLUMNS}`,
-      [uuid(), tenantId, externalRef, muxedId.toString()],
+      [id, tenantId, externalRef, muxedId.toString()],
     );
     return fromRow(rows[0]!);
   } catch (error) {

@@ -18,6 +18,7 @@ import {
   isBacked,
   ledgerTotalAt,
   type PoolEvent,
+  type Queryable,
   recordReconciliation,
   requestWithdrawal,
   resolveAsset,
@@ -30,6 +31,24 @@ import { hash, Keypair, StrKey } from '@stellar/stellar-sdk';
 
 export const contractId = () => StrKey.encodeContract(randomBytes(32));
 export const accountAddress = () => Keypair.random().publicKey();
+
+/** Somebody is reading the chain, and has been all the time. (Old schemas do not know of that.) */
+export async function isReading(db: Queryable, tenantId: string): Promise<void> {
+  const { rowCount: known } = await db.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_name = 'ingest_cursor' AND column_name = 'unnoticed_by_signer'`,
+  );
+  await db.query(
+    `UPDATE ingest_cursor SET polled_at = now() WHERE tenant_id = $1 AND stream = 'main'`,
+    [tenantId],
+  );
+  if (!known) return;
+  await db.query(
+    `UPDATE ingest_cursor SET unnoticed_by_signer = false, unnoticed_by_comparer = false
+      WHERE tenant_id = $1`,
+    [tenantId],
+  );
+}
 
 /** The next event of the same operation, otherwise the same. */
 export function another(event: PoolEvent): PoolEvent {
@@ -67,6 +86,7 @@ export class Books {
         openingBalance: options.openingBalance ?? 0n,
         openingLedger: 1_000,
       });
+      await isReading(tx, tenant.id);
       return new Books(db, tenant, asset);
     });
   }

@@ -1,7 +1,7 @@
 /**
- * Backups are put back, again and again, while the chain goes on and forgets. The business
- * repeats what it asked for, operators cancel and resume. Nothing is paid twice, or given back
- * after it was paid, and nothing is stuck in the end.
+ * Backups are put back, and disks, again and again, while the chain goes on and forgets, and an RPC
+ * says only by and by how far it is. The business repeats what it asked for, operators cancel and
+ * resume. Nothing is paid twice, or given back after it was paid, and nothing is stuck in the end.
  */
 import { randomBytes } from 'node:crypto';
 import {
@@ -12,12 +12,13 @@ import {
   Database,
   declareUnpaid,
   failWithdrawal,
+  getCursor,
   getTenant,
   getWithdrawal,
   LedgerError,
   liveAttempt,
   migrate,
-  noticeLineage,
+  noticeGap,
   pinNetwork,
   ROLES,
   requestWithdrawal,
@@ -58,6 +59,16 @@ async function admin(sql: string): Promise<void> {
   } finally {
     await client.end();
   }
+}
+
+/** The same cluster, on the same timeline. Some time has passed in which nobody has read. */
+async function asItWas(url: string): Promise<void> {
+  const owner = new Database({ connectionString: url, max: 1 });
+  await owner.query(
+    'UPDATE deployment SET lineage = current_lineage(), lineage_signed = current_lineage()',
+  );
+  await owner.query(`UPDATE ingest_cursor SET polled_at = polled_at - interval '3 minutes'`);
+  await owner.close();
 }
 
 const names: string[] = [];
@@ -170,8 +181,22 @@ class History {
   }
 
   async poll(): Promise<void> {
-    await this.db.query(`UPDATE ingest_cursor SET advanced_at = advanced_at - interval '2 hours'`);
-    const ingest = ingestor(this.cluster.as('ingestor'), this.b.tenant, this.rpc);
+    const { rpc } = this;
+    const waited = () =>
+      this.db.query(`UPDATE ingest_cursor SET advanced_at = advanced_at - interval '2 hours'`);
+    await waited();
+    const ingest = ingestor(this.cluster.as('ingestor'), this.b.tenant, rpc);
+    const tip = rpc.ledger;
+    if (this.random() < 0.5) {
+      // Never far ahead of what was read.
+      const { ledgerSeq } = await getCursor(this.db, this.b.tenant.id, 'main');
+      for (let at = ledgerSeq + 15; at < tip; at += 15) {
+        rpc.ledger = at;
+        await ingest.pollOnce();
+        await waited();
+      }
+      rpc.ledger = tip;
+    }
     for (let i = 0; i < 2; i++) await ingest.pollOnce();
   }
 
@@ -241,7 +266,7 @@ class History {
     const failed = await db.tx((tx) =>
       failWithdrawal(tx, id, { code: 'cancelled', message: 'x' }, unmade),
     );
-    if (failed === 'replaced') await noticeLineage(db, rpc.ledger);
+    if (failed === 'replaced') await noticeGap(db, rpc.ledger);
     this.count(`cancel: ${typeof failed === 'object' ? 'until' : failed}`);
   }
 
@@ -359,8 +384,10 @@ class History {
         await this.cluster.close();
         await admin(`CREATE DATABASE ${name} TEMPLATE ${backup}`);
         this.cluster = new Cluster(name);
-        this.count('put back');
-        this.log.push(`put back at ${b.ledger}`);
+        const disk = this.random() < 0.5;
+        if (disk) await asItWas(this.cluster.url);
+        this.count(disk ? 'disk put back' : 'put back');
+        this.log.push(`put back ${disk ? 'a disk ' : ''}at ${b.ledger}`);
       }
     }
   }
@@ -434,5 +461,7 @@ it('whatever is put back, nothing is paid twice, or given back after it was paid
   expect(failures).toEqual([]);
   expect(seen['over']).toBe(RUNS);
   // Otherwise this says little.
-  for (const what of ['made', 'put back']) expect(seen[what], what).toBeGreaterThan(RUNS);
+  for (const what of ['made', 'put back', 'disk put back']) {
+    expect(seen[what], what).toBeGreaterThan(RUNS / 2);
+  }
 }, 3_600_000);

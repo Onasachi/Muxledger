@@ -121,6 +121,9 @@ export class TransactionUnavailableError extends Error {
 // moving edge does not overtake us between two calls.
 const WINDOW_MARGIN = 100;
 
+/** Not much longer than nobody reads anyway, because others wonder whether anybody does. */
+const MAX_PAUSE_MS = 10_000;
+
 /**
  * Reads token events and hands them to a sink, exactly once and in order.
  *
@@ -170,7 +173,7 @@ export class Ingestor {
       } catch (error) {
         if (signal.aborted) return;
         failures += 1;
-        pause = Math.min(30_000, this.#pollMs * 2 ** Math.min(failures, 8));
+        pause = Math.min(MAX_PAUSE_MS, this.#pollMs * 2 ** Math.min(failures, 8));
         this.#onError?.(error, pause);
       }
       await sleep(pause, signal).catch(() => {});

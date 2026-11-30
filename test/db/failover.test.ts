@@ -8,6 +8,7 @@ import {
   type Customer,
   checkInvariants,
   createAsset,
+  createTenant,
   customerBalances,
   Database,
   declareUnpaid,
@@ -15,10 +16,13 @@ import {
   getCursor,
   getTenant,
   ledgerSink,
+  liveAttempt,
   MAX_APART,
-  noticeLineage,
+  nonceKeyOf,
+  noticeGap,
   PROVEN_WITHIN,
   requestWithdrawal,
+  restoreCustomer,
   rewindCursor,
   spentElsewhere,
   voidEvent,
@@ -29,13 +33,15 @@ import { Account, MuxedAccount } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
-import { FakeRpc, payouts, reconciler } from '../helpers/fake-rpc.js';
+import { FakeRpc, ingestor, payouts, reconciler } from '../helpers/fake-rpc.js';
 import { accountAddress, another, Books, contractId } from '../helpers/fixtures.js';
 import {
+  availableOf,
   follows,
   happens,
   isHonestAgain,
   look as lookAt,
+  notRead,
   passes,
   saysOf,
   scene as twoRpcs,
@@ -393,14 +399,14 @@ describe('a signature that was forgotten', () => {
     const tip = s.rpc.ledger + 1_000;
     for (let i = 0; i < 2; i++) await as(liar).query('SELECT notice_lineage(0)');
     expect(await behind()).toMatchObject({ known: false });
-    expect(await noticeLineage(as(other), tip)).toBe(true);
+    expect((await noticeGap(as(other), tip)).replaced).toBe(true);
     expect(await behind()).toEqual({ behind: String(tip), known: true });
     // Once it is known, nobody has to say it again.
-    expect(await noticeLineage(as(liar), 0)).toBe(false);
-    expect(await noticeLineage(as(other), tip + 1)).toBe(false);
+    expect((await noticeGap(as(liar), 0)).replaced).toBe(false);
+    expect((await noticeGap(as(other), tip + 1)).replaced).toBe(false);
     // Whoever does both, and has both roles, does it at once.
     await replaceDatabase();
-    expect(await noticeLineage(db, tip + 5)).toBe(true);
+    expect((await noticeGap(db, tip + 5)).replaced).toBe(true);
     expect(await behind()).toEqual({ behind: String(tip + 5), known: true });
   });
 
@@ -430,6 +436,407 @@ describe('a signature that was forgotten', () => {
         role,
       ).rejects.toThrow('permission denied');
     }
+  });
+});
+
+describe('a disk that was put back', () => {
+  const readingOf = async (tenant: string) => {
+    const { rows } = await db.query<{ behind: string | null; known: boolean }>(
+      `SELECT behind_ledger AS behind, reading_is_known(tenant_id) AS known FROM ingest_cursor
+        WHERE tenant_id = $1 AND stream = 'main'`,
+      [tenant],
+    );
+    return rows[0]!;
+  };
+
+  /**
+   * As it was 25 minutes ago. It is the same cluster, on the same timeline. Since then a payout was
+   * signed, and whoever was to send it has kept that. The RPC that serves events goes on so slowly
+   * that it is never far ahead of what was read. Another one is honest.
+   */
+  async function putBack() {
+    const s = await twoRpcs(db);
+    const { b, victim, honest, liar } = s;
+    s.ingest = ingestor(as('ingestor'), b.tenant, liar);
+    s.reconcile = reconciler(as('reconciler'), honest);
+    const w = await b.withdraw(victim, 600n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    honest.ledger = b.ledger + 300;
+    const signedUntil = honest.ledger + TTL;
+    await notRead(s, '25 minutes');
+    liar.transferError = 'HostError: Error(Contract, #13)';
+    for (let n = 0; liar.ledger < honest.ledger; n++) {
+      liar.ledger = Math.min(liar.ledger + 3, honest.ledger);
+      await waited(s, '1 second');
+      await s.ingest.pollOnce();
+      if (n % 5 === 4) honest.ledger += 1;
+    }
+    b.ledger = honest.ledger;
+    expect(b.ledger).toBeLessThan(signedUntil);
+    // Nobody has been told how far the chain was.
+    expect(await readingOf(b.tenant.id)).toEqual({ behind: null, known: false });
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const looks = async () => {
+      await lookAt(as('withdrawals'), s, w.id, { authTtlLedgers: TTL });
+      return (await b.reload(w)).status;
+    };
+    return { s, w, looks };
+  }
+
+  it('gives nothing back that a forgotten signature can still make', async () => {
+    const { s, w, looks } = await putBack();
+    const { b, victim } = s;
+    expect(await looks()).toBe('pending');
+    expect(await readingOf(b.tenant.id)).toEqual({ behind: String(b.ledger), known: true });
+    // It lands.
+    happens(s, b.payoutEvent(w, w.nonce, { ledger: b.ledger + 1 }));
+    await waited(s, '1 minute');
+    await s.ingest.pollOnce();
+    expect((await b.reload(w)).status).toBe('confirmed');
+    expect(await availableOf(s, victim)).toBe(400n);
+  });
+
+  it('gives back what was not made, when nothing can be valid any more', async () => {
+    const { s, looks, w } = await putBack();
+    const { b, victim } = s;
+    const noticed = b.ledger;
+    expect(await looks()).toBe('pending');
+    await follows(s, TTL + LAG - 1);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await looks()).toBe('pending');
+    await follows(s, 1);
+    expect(b.ledger).toBe(noticed + TTL + LAG);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await looks()).toBe('failed');
+    expect((await b.reload(w)).errorCode).toBe('destination_no_trustline');
+    expect(await availableOf(s, victim)).toBe(1_000n);
+  });
+
+  const ask = ({ rpc, w }: Scene, unspentAt = rpc.ledger) =>
+    db.tx((tx) =>
+      failWithdrawal(tx, w.id, { code: 'x', message: 'x' }, { unspentAt, signatureLedgers: TTL }),
+    );
+
+  it.each([
+    ['withdrawals', 'reconciler'],
+    ['reconciler', 'withdrawals'],
+  ] as const)('is not for the %s alone to date', async (liar, other) => {
+    const s = await scene();
+    // (Of other tests.)
+    await noticeGap(db, 0);
+    await notRead({ db, b: s.b }, '3 minutes');
+    await catchUp(s, s.rpc.ledger + 1);
+    const nothing = { replaced: false, interrupted: false };
+    const interrupted = { replaced: false, interrupted: true };
+    expect(await noticeGap(as(liar), 0)).toEqual(interrupted);
+    expect(await noticeGap(as(liar), 0)).toEqual(nothing);
+    expect(await ask(s)).toBe('replaced');
+    const tip = s.rpc.ledger + 10;
+    expect(await noticeGap(as(other), tip)).toEqual(interrupted);
+    expect(await readingOf(s.b.tenant.id)).toEqual({ behind: String(tip), known: true });
+    expect(await ask(s)).toEqual({ until: tip + TTL + LAG });
+    // Once it is known, nobody has to say it again.
+    expect(await noticeGap(as(liar), tip + 5)).toEqual(nothing);
+    expect(await noticeGap(as(other), tip + 5)).toEqual(nothing);
+    // Whoever does both, and has both roles, does it at once.
+    await notRead({ db, b: s.b }, '3 minutes');
+    await catchUp(s, s.rpc.ledger + 1);
+    expect(await noticeGap(db, tip + 7)).toEqual(interrupted);
+    expect(await readingOf(s.b.tenant.id)).toEqual({ behind: String(tip + 7), known: true });
+    // Nobody takes back what somebody else has said.
+    await notRead({ db, b: s.b }, '3 minutes');
+    await catchUp(s, s.rpc.ledger + 1);
+    expect(await noticeGap(as(other), tip + 9)).toEqual(interrupted);
+    expect(await noticeGap(as(liar), 0)).toEqual(interrupted);
+    expect(await readingOf(s.b.tenant.id)).toEqual({ behind: String(tip + 9), known: true });
+  });
+
+  it('is dated by whoever serves events, whatever the others say', async () => {
+    const s = await scene();
+    await noticeGap(db, 0);
+    await notRead({ db, b: s.b }, '3 minutes');
+    await catchUp(s, s.rpc.ledger + 5);
+    await noticeGap(as('withdrawals'), 0);
+    await noticeGap(as('reconciler'), 0);
+    expect(await readingOf(s.b.tenant.id)).toEqual({ behind: String(s.rpc.ledger), known: true });
+    expect(await ask(s)).toEqual({ until: s.rpc.ledger + TTL + LAG });
+  });
+
+  it('is noticed in spite of whoever claims that the chain is somewhere else, and that is written down', async () => {
+    const s = await scene();
+    await noticeGap(db, 0);
+    await notRead({ db, b: s.b }, '3 minutes');
+    await catchUp(s, s.rpc.ledger + 1);
+    await as('withdrawals').query('SELECT notice_reading($1)', [s.rpc.ledger + 60]);
+    await as('reconciler').query('SELECT notice_reading($1)', [s.rpc.ledger + 1_000]);
+    const { rows } = await db.query<{ actor: string; detail: object }>(
+      `SELECT actor, detail FROM audit_log WHERE tenant_id = $1 AND action = 'reading.noticed'`,
+      [s.b.tenant.id],
+    );
+    expect(rows).toEqual([
+      {
+        actor: 'system',
+        detail: {
+          ledger: s.rpc.ledger + 1_000,
+          read_from: s.rpc.ledger,
+          noticed_by: 'muxledger_reconciler',
+        },
+      },
+    ]);
+    // Whoever reads again says where it is.
+    expect(await ask(s)).toEqual({ until: s.rpc.ledger + 1_000 + TTL + LAG });
+    await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, s.rpc.ledger - 1, s.rpc.ledger));
+    expect(await ask(s)).toEqual({ until: s.rpc.ledger + TTL + LAG });
+  });
+
+  it('keeps nobody from reading, or from sending what is signed', async () => {
+    const s = await twoRpcs(db);
+    const { b, victim, honest, liar } = s;
+    await noticeGap(db, b.ledger);
+    // Whoever asks when there is nothing to notice holds nothing.
+    const client = await as('reconciler').pool.connect();
+    await client.query('BEGIN');
+    await client.query('SELECT notice_reading(0)');
+    await as('ingestor').tx(async (tx) => {
+      await tx.query(`SET LOCAL lock_timeout = '2s'`);
+      await tx.query(
+        `UPDATE ingest_cursor SET polled_at = now() WHERE tenant_id = $1 AND stream = 'main'`,
+        [b.tenant.id],
+      );
+    });
+    await client.query('ROLLBACK');
+    client.release();
+    // Whoever is asked where the chain is does not answer.
+    const w = await b.withdraw(victim, 600n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await lookAt(as('withdrawals'), s, w.id)).toBe(1);
+    await notRead(s, '3 minutes');
+    await s.ingest.pollOnce();
+    await owner.query(
+      `UPDATE withdrawal_attempts SET submitted_at = now() - interval '1 minute'
+        WHERE withdrawal_id = $1`,
+      [w.id],
+    );
+    await db.query(
+      'UPDATE withdrawals SET next_attempt_at = now(), lease_until = NULL WHERE id = $1',
+      [w.id],
+    );
+    const stop = new AbortController();
+    const hangs = new Proxy(honest.client, {
+      get: (target, name) =>
+        name === 'getLatestLedger'
+          ? (signal?: AbortSignal) =>
+              new Promise((_, reject) => {
+                signal?.addEventListener('abort', () => reject(new Error('aborted')));
+              })
+          : Reflect.get(target, name),
+    });
+    const { worker, signed } = payouts(as('withdrawals'), liar, { proofRpc: hangs });
+    const running = worker.run(stop.signal);
+    const { submissions: before } = (await liveAttempt(db, w.id))!;
+    for (let i = 0; i < 100 && signed.length === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(signed).toHaveLength(1);
+    stop.abort();
+    await running;
+    expect((await liveAttempt(db, w.id))!.submissions).toBeGreaterThan(before);
+    await noticeGap(db, b.ledger);
+  });
+
+  it('is noticed, if it is from before anything was read', async () => {
+    await noticeGap(db, 0);
+    // A business that was created yesterday, and has had nothing listed yet.
+    const tenant = await db.tx((tx) =>
+      createTenant(tx, { name: 'New', account: contractId(), startLedger: 900 }),
+    );
+    await owner.query(
+      `UPDATE ingest_cursor SET advanced_at = now() - interval '1 day' WHERE tenant_id = $1`,
+      [tenant.id],
+    );
+    await as('ingestor').query('UPDATE ingest_cursor SET polled_at = now() WHERE tenant_id = $1', [
+      tenant.id,
+    ]);
+    expect((await readingOf(tenant.id)).known).toBe(false);
+    await noticeGap(db, 950);
+    expect(await readingOf(tenant.id)).toEqual({ behind: '950', known: true });
+  });
+
+  it('is not given up on, as long as nobody reads', async () => {
+    const s = await scene();
+    await notRead({ db, b: s.b }, '121 seconds');
+    expect(await ask(s)).toBe('not_reading');
+    await expect(
+      as('withdrawals').query(`UPDATE withdrawals SET status = 'failed' WHERE id = $1`, [s.w.id]),
+    ).rejects.toThrow('may have been made');
+    // Nor by whoever has the role, when somebody does again.
+    await catchUp(s, s.rpc.ledger + 1);
+    await s.b.reconcile();
+    await as('withdrawals').query('SELECT notice_reading(0)');
+    expect(await ask(s)).toBe('replaced');
+    await expect(
+      as('withdrawals').query(`UPDATE withdrawals SET status = 'failed' WHERE id = $1`, [s.w.id]),
+    ).rejects.toThrow('may have been made');
+    await as('reconciler').query('SELECT notice_reading($1)', [s.rpc.ledger]);
+    await follow(s, s.rpc.ledger + TTL + LAG);
+    expect(await ask(s)).toBe('failed');
+  });
+
+  it('is not what a moment is in which nobody reads', async () => {
+    const s = await scene();
+    await notRead({ db, b: s.b }, '110 seconds');
+    await catchUp(s, s.rpc.ledger + 1);
+    await s.b.reconcile();
+    expect(await readingOf(s.b.tenant.id)).toEqual({ behind: null, known: true });
+    expect(await ask(s)).toBe('failed');
+  });
+
+  it('is noticed whatever the ingestor says, or the clock', async () => {
+    const s = await scene();
+    const { id } = s.b.tenant;
+    const set = (sql: string) =>
+      as('ingestor').query(`UPDATE ingest_cursor SET ${sql} WHERE tenant_id = $1`, [id]);
+    const polled = async () =>
+      (
+        await db.query<{ later: boolean }>(
+          `SELECT polled_at > clock_timestamp() AS later FROM ingest_cursor
+            WHERE tenant_id = $1 AND stream = 'main'`,
+          [id],
+        )
+      ).rows[0]!.later;
+    // Ahead of time, so that nothing would be missing later.
+    await set(`polled_at = now() + interval '1 hour'`);
+    expect(await polled()).toBe(false);
+    for (const said of ['polled_at = now()', `polled_at = now(), error = 'x'`]) {
+      await noticeGap(db, 0);
+      await notRead({ db, b: s.b }, '1 hour');
+      // That something went wrong does not say that anything was read.
+      await set(`error = 'x'`);
+      expect((await readingOf(id)).known).toBe(false);
+      await set(said);
+      await noticeGap(as('withdrawals'), s.rpc.ledger);
+      expect((await readingOf(id)).known, said).toBe(false);
+    }
+    for (const column of ['unnoticed_by_signer', 'unnoticed_by_comparer']) {
+      for (const role of ['api', 'ingestor', 'withdrawals', 'reconciler', 'webhooks'] as const) {
+        await expect(
+          as(role).query(`UPDATE ingest_cursor SET ${column} = false`),
+          role,
+        ).rejects.toThrow('permission denied');
+      }
+    }
+    // A clock was set back.
+    await noticeGap(db, 0);
+    expect((await readingOf(id)).known).toBe(true);
+    await owner.query(
+      `UPDATE ingest_cursor SET polled_at = now() + interval '1 hour' WHERE tenant_id = $1`,
+      [id],
+    );
+    expect((await readingOf(id)).known).toBe(false);
+    await catchUp(s, s.rpc.ledger + 1);
+    expect((await readingOf(id)).known).toBe(false);
+    await noticeGap(db, 0);
+    expect((await readingOf(id)).known).toBe(true);
+  });
+
+  it('is nothing that a service could talk this database out of', async () => {
+    for (const role of ['api', 'ingestor', 'webhooks'] as const) {
+      await expect(as(role).query('SELECT notice_reading(5)'), role).rejects.toThrow(
+        'permission denied',
+      );
+    }
+  });
+
+  it('is how a business starts that was there before', async () => {
+    const { b } = await scene();
+    await noticeGap(db, 0);
+    const create = async (nonceKey?: Buffer) => {
+      const tenant = await db.tx((tx) =>
+        createTenant(tx, {
+          name: 'Again',
+          account: contractId(),
+          startLedger: 500,
+          ...(nonceKey && { nonceKey }),
+        }),
+      );
+      expect(await readingOf(tenant.id)).toEqual({ behind: null, known: false });
+      await as('ingestor').query(
+        'UPDATE ingest_cursor SET polled_at = now() WHERE tenant_id = $1',
+        [tenant.id],
+      );
+      return tenant;
+    };
+    for (const bytes of [0, 31, 33]) {
+      await expect(create(Buffer.alloc(bytes, 7))).rejects.toThrow('a nonce key has 32 bytes');
+    }
+    const again = await create(Buffer.alloc(32, 7));
+    expect((await readingOf(again.id)).known).toBe(false);
+    expect((await noticeGap(as('reconciler'), 600)).interrupted).toBe(true);
+    expect((await noticeGap(as('withdrawals'), 601)).interrupted).toBe(true);
+    expect(await readingOf(again.id)).toEqual({ behind: '601', known: true });
+    // It is about that one.
+    expect((await readingOf(b.tenant.id)).behind).toBeNull();
+    // Nothing that was signed for another one is for one that is new.
+    const anew = await create();
+    expect(await readingOf(anew.id)).toEqual({ behind: null, known: true });
+    // That it has been read once is not taken back.
+    await as('ingestor').query('UPDATE ingest_cursor SET polled_at = NULL WHERE tenant_id = $1', [
+      anew.id,
+    ]);
+    expect((await readingOf(anew.id)).known).toBe(true);
+  });
+});
+
+describe('a business that a database has lost', () => {
+  it('is told the same by the same name, if it is created with the ID that it had', async () => {
+    const told = async (from: Database) =>
+      (
+        await from.query<{ event_id: string; payload: { event_id: string; customer_id: string } }>(
+          `SELECT event_id, payload FROM outbox WHERE event_type = 'deposit.credited' ORDER BY id`,
+        )
+      ).rows.map((r) => [r.event_id, r.payload.event_id, r.payload.customer_id]);
+    const before = await createDatabase(inject('databaseUrl'));
+    const after = await createDatabase(inject('databaseUrl'));
+    const b = await Books.create(before.db);
+    const customer = await b.customer('user_1');
+    const deposit = await b.deposit(customer, 500n);
+    const { key } = await nonceKeyOf(before.db, b.tenant.id);
+    // The database that is left has never heard of them. The runbook:
+    const tenant = await after.db.tx((tx) =>
+      createTenant(tx, {
+        name: 'Acme',
+        account: b.tenant.account,
+        startLedger: 5_000,
+        id: b.tenant.id,
+        nonceKey: key,
+      }),
+    );
+    const asset = await after.db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: tenant.id,
+        contract: b.asset.contract,
+        code: 'USDC',
+        issuer: b.asset.issuer,
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1_000,
+      }),
+    );
+    const again = new Books(after.db, await getTenant(after.db, tenant.id), asset);
+    again.ledger = b.ledger;
+    expect(await again.ingest([deposit])).toEqual(['suspense']);
+    await after.db.tx((tx) =>
+      restoreCustomer(tx, tenant.id, {
+        externalRef: 'user_1',
+        address: customer.address,
+        id: customer.id,
+        actor: 'cli:ops',
+      }),
+    );
+    expect(await told(after.db)).toEqual(await told(before.db));
+    expect(await told(after.db)).toHaveLength(1);
+    await before.drop();
+    await after.drop();
   });
 });
 
@@ -592,7 +999,7 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     const validUntil = s.b.ledger + TTL;
     await replaceDatabase();
     for (const role of ['reconciler', 'withdrawals'] as const) {
-      await noticeLineage(as(role), s.b.ledger);
+      await noticeGap(as(role), s.b.ledger);
     }
     // As far back as two healthy RPCs can be apart.
     await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, start, start + 2));
@@ -609,7 +1016,7 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     const s = await followed();
     await replaceDatabase();
     for (const role of ['reconciler', 'withdrawals'] as const) {
-      await noticeLineage(as(role), 4_000_000_000);
+      await noticeGap(as(role), 4_000_000_000);
     }
     const behind = async () => {
       const { rows } = await db.query<{ behind_ledger: string }>(
@@ -629,7 +1036,7 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     const s = await followed();
     await follows(s, 50);
     await replaceDatabase();
-    expect(await noticeLineage(as('reconciler'), s.b.ledger - 48)).toBe(true);
+    expect((await noticeGap(as('reconciler'), s.b.ledger - 48)).replaced).toBe(true);
     const { rows } = await db.query<{ behind_ledger: string }>(
       `SELECT behind_ledger FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
       [s.b.tenant.id],

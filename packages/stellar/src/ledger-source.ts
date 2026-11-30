@@ -1,5 +1,5 @@
 import { StrKey, xdr } from '@stellar/stellar-sdk';
-import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
+import { EventWindowExpiredError, RpcBehindError, RpcError, RpcTransportError } from './errors.js';
 import {
   cursorScannedThrough,
   endOfLedgerCursor,
@@ -44,24 +44,30 @@ export class LedgerMetaSource implements EventSource {
     const start = cursorScannedThrough(cursor) + 1;
     const matches = compileFilters(filters);
 
-    let result: Awaited<ReturnType<RpcClient['getLedgers']>>;
-    try {
-      result = await this.#rpc.getLedgers(start, this.#limit, signal);
-    } catch (error) {
-      const range =
-        error instanceof RpcError &&
-        /oldest ledger: (\d+) and the latest ledger: (\d+)/.exec(error.message);
-      if (range) {
-        const [oldest, latest] = [Number(range[1]), Number(range[2])];
-        if (start < oldest) throw new EventWindowExpiredError(start, oldest);
-        if (start === latest + 1) {
-          return { events: [], cursor, scannedThrough: latest, latestLedger: latest };
+    let result: Awaited<ReturnType<RpcClient['getLedgers']>> | null = null;
+    while (!result) {
+      const asked = this.#limit;
+      try {
+        result = await this.#rpc.getLedgers(start, asked, signal);
+      } catch (error) {
+        const range =
+          error instanceof RpcError &&
+          /oldest ledger: (\d+) and the latest ledger: (\d+)/.exec(error.message);
+        if (range) {
+          const [oldest, latest] = [Number(range[1]), Number(range[2])];
+          if (start < oldest) throw new EventWindowExpiredError(start, oldest);
+          if (start === latest + 1) {
+            return { events: [], cursor, scannedThrough: latest, latestLedger: latest };
+          }
+          if (start > latest) throw new RpcBehindError(start, latest);
         }
-        if (start > latest) throw new RpcBehindError(start, latest);
+        if (signal?.aborted) throw error;
+        // Perhaps it was too much to ask: ledgers can be large, and answers have limits.
+        this.#limit = Math.max(1, Math.floor(asked / 2));
+        // If that is certain, less is asked for at once. Whoever runs once has no other chance.
+        const tooMuch = error instanceof RpcTransportError && error.final;
+        if (!tooMuch || asked === 1) throw error;
       }
-      // Perhaps it was too much to ask: ledgers can be large, and answers have limits.
-      if (!signal?.aborted) this.#limit = Math.max(1, Math.floor(this.#limit / 2));
-      throw error;
     }
     this.#limit = Math.min(this.#most, this.#limit + 1);
 

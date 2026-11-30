@@ -81,6 +81,15 @@ export const waited = ({ db, b }: Pick<Scene, 'db' | 'b'>, time: string) =>
     [b.tenant.id, time],
   );
 
+/** Nobody has read the chain for so long: a disk was put back as it was then, say. */
+export const notRead = ({ db, b }: Pick<Scene, 'db' | 'b'>, time: string) =>
+  db.query(
+    `UPDATE ingest_cursor SET advanced_at = advanced_at - $2::interval,
+                              polled_at = polled_at - $2::interval
+      WHERE tenant_id = $1`,
+    [b.tenant.id, time],
+  );
+
 /** The RPC takes it back, and everything else that it made up. */
 export function isHonestAgain({ liar, honest }: Pick<Scene, 'liar' | 'honest'>): void {
   liar.events = [...honest.events];

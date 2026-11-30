@@ -25,7 +25,7 @@ Set up a business
   account show <account>              who can move money, and whose code decides it
   account freeze <account> --key-env NAME   as a guardian: only admins can act from then on
   account extend <account> [--days 120]     keep its contracts from being archived
-  tenant create --name N --account C.. [--operator-key REF] [--nonce-key HEX]
+  tenant create --name N --account C.. [--operator-key REF] [--id ID --nonce-key HEX]
   tenant list
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
   asset add <tenant> <native|CODE:ISSUER> [--as-of LEDGER] [--despite-payouts yes]
@@ -57,11 +57,13 @@ Operate
   event losses <tenant>               what was lost, what of it nobody has borne, and who owes it
   event accept <tenant> --asset A --through-ledger N --reason R
                                       events were booked right, in ledgers that no RPC has any more
-  customer restore <tenant> --ref R --address W..
+  customer restore <tenant> --ref R --address W.. [--id ID]
                                       bring back a customer that the database has lost
   withdrawals pause <tenant> --reason R
   withdrawals resume <tenant> --seen TIME [--despite-mismatch yes] [--despite-shortfall yes]
   withdrawal fail <tenant> <id> --reason R [--despite EVENT_ID]...
+  withdrawal fail-all <tenant> --since TIME --reason R [--yes yes]
+                                      cancel what is waiting and was asked for since then
   withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
                                       an expired signature was never used (when the chain has forgotten)
 
@@ -94,6 +96,7 @@ const COMMANDS: Record<string, Command> = {
   keygen: ops.keygen,
   'operator show': ops.operatorShow,
   'withdrawal fail': ops.withdrawalFail,
+  'withdrawal fail-all': ops.withdrawalFailAll,
   'withdrawal unpaid': ops.withdrawalUnpaid,
   'withdrawals pause': tenants.withdrawalsPause,
   'withdrawals resume': tenants.withdrawalsResume,

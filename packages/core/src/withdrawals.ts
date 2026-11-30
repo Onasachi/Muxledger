@@ -8,8 +8,9 @@ import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
 import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
-import { owedBy, repay } from './repayments.js';
+import { repay } from './repayments.js';
 import { getTenant } from './tenants.js';
+import { cut } from './text.js';
 import { insufficient } from './transfers.js';
 
 export type WithdrawalStatus = 'pending' | 'submitted' | 'confirmed' | 'failed';
@@ -121,7 +122,7 @@ export async function requestWithdrawal(
   const tenant = await getTenant(tx, tenantId);
   // First of all, whatever else there is to say: whoever repeats a request wants to know this.
   const nonce = await freeNonce(tx, tenantId, params.idempotencyKey);
-  const paid = await spentBy(tx, tenantId, nonce);
+  const paid = await spentBy(tx, tenantId, nonce, { terms: params });
   if (paid) {
     // Only possible when this database has lost a payout: after a restore or a failover.
     throw new LedgerError('already_paid', 'a payout with this key has already been made', paid);
@@ -196,20 +197,39 @@ async function freeNonce(tx: Tx, tenantId: string, idempotencyKey: string): Prom
  * The outflow that spent a nonce without being booked as the payout it belongs to. Either
  * this database does not know that payout (any more), or knows it under other terms.
  *
- * @param despite event IDs that a human has looked into
+ * @param options.despite event IDs that a human has looked into
+ * @param options.terms which of them it is, if a transaction has made several payouts
  */
 export async function spentBy(
   db: Queryable,
   tenantId: string,
   nonce: bigint,
-  despite: string[] = [],
+  options: {
+    despite?: string[];
+    terms?: { asset: string; amount: bigint; destination: string };
+  } = {},
 ): Promise<{ tx_hash: string; ledger: number; event_id: string } | null> {
+  const { despite = [], terms } = options;
+  const pays = terms ? addressOf(terms.destination) : null;
   const { rows } = await db.query<{ tx_hash: string; ledger_seq: string; event_id: string }>(
-    `SELECT tx_hash, ledger_seq, event_id FROM chain_events
-      WHERE tenant_id = $1 AND status = 'unexpected' AND spent_nonces @> ARRAY[$2::bigint]
-        AND event_id <> ALL($3)
-      ORDER BY id LIMIT 1`,
-    [tenantId, nonce.toString(), despite],
+    `SELECT e.tx_hash, e.ledger_seq, e.event_id
+       FROM chain_events e JOIN assets a ON a.id = e.asset_id
+      WHERE e.tenant_id = $1 AND e.status = 'unexpected' AND e.spent_nonces @> ARRAY[$2::bigint]
+        AND e.event_id <> ALL($3)
+      ORDER BY (SELECT count(*) FROM unnest(ARRAY[
+                  e.amount = $4::numeric, e.to_addr = $5, e.to_muxed_id = $6::numeric,
+                  $7 IN (a.code, a.contract_c, a.id::text, a.code || ':' || a.issuer)]) AS fits
+                 WHERE fits) DESC, e.id
+      LIMIT 1`,
+    [
+      tenantId,
+      nonce.toString(),
+      despite,
+      terms?.amount.toString() ?? null,
+      pays?.base ?? null,
+      pays?.muxedId?.toString() ?? null,
+      terms?.asset ?? null,
+    ],
   );
   const r = rows[0];
   return r ? { tx_hash: r.tx_hash, ledger: Number(r.ledger_seq), event_id: r.event_id } : null;
@@ -358,11 +378,14 @@ export async function listWithdrawals(
 // ---------------------------------------------------------------- processing
 
 /**
- * Its money turned out never to have arrived, and they have not paid that back since. (That
- * somebody else has borne it is no reason to pay it out.)
+ * It holds something that turned out never to have arrived, and that they have not paid back since.
+ * (That somebody else has borne it is no reason to pay it out.)
  */
-const UNFUNDED = (w: string) =>
-  `CASE WHEN ${w}.unfunded > 0 THEN owed(${w}.account_id) > 0 ELSE false END`;
+const HELD_BACK = (w: string) =>
+  `CASE WHEN ${w}.unfunded > 0 THEN held_back(${w}.id) > 0 ELSE false END`;
+
+/** Why a payout is not made that holds something that never arrived. */
+export const NEVER_ARRIVED = 'its money never arrived';
 
 /**
  * Why nothing may be sent for a withdrawal at the moment, not even again: payouts are
@@ -373,7 +396,7 @@ export async function sendingStopped(db: Queryable, withdrawalId: string): Promi
     `SELECT CASE WHEN t.withdrawals_paused_at IS NOT NULL THEN 'payouts are paused'
                  WHEN NOT a.enabled THEN 'the asset is disabled'
                  WHEN c.status <> 'active' THEN 'the customer is disabled'
-                 WHEN ${UNFUNDED('w')} THEN 'its money never arrived' END AS reason
+                 WHEN ${HELD_BACK('w')} THEN '${NEVER_ARRIVED}' END AS reason
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -386,7 +409,8 @@ export async function sendingStopped(db: Queryable, withdrawalId: string): Promi
 
 /**
  * Leases open withdrawals that are due, tenants in turns. Those that may not be signed are
- * skipped, but withdrawals that already have a signature out must be followed to their end.
+ * skipped, as far as that is known without looking at each of them, but withdrawals that already
+ * have a signature out must be followed to their end.
  */
 export async function leaseWithdrawals(
   db: Queryable,
@@ -410,7 +434,7 @@ export async function leaseWithdrawals(
                  AND (x.lease_until IS NULL OR x.lease_until < now())
                  AND (x.status = 'submitted'
                       OR (t.withdrawals_paused_at IS NULL AND a.enabled
-                          AND c.status = 'active' AND NOT ${UNFUNDED('x')}))
+                          AND c.status = 'active'))
                ORDER BY x.next_attempt_at, x.id
                LIMIT $1
                  FOR UPDATE OF x SKIP LOCKED
@@ -566,7 +590,7 @@ export async function beginAttempt(
     // The shared locks make whoever pauses or disables wait for signatures under way, so
     // that afterwards there are none.
     `SELECT w.status, t.withdrawals_paused_at IS NOT NULL
-              OR NOT a.enabled OR c.status <> 'active' OR ${UNFUNDED('w')} AS stopped
+              OR NOT a.enabled OR c.status <> 'active' OR ${HELD_BACK('w')} AS stopped
        FROM withdrawals w
        JOIN tenants t ON t.id = w.tenant_id
        JOIN assets a ON a.id = w.asset_id
@@ -647,7 +671,7 @@ export async function recordOutcome(
     [
       attemptId,
       result.outcome,
-      result.error?.slice(0, 500) ?? null,
+      result.error == null ? null : cut(result.error),
       result.txHash ?? null,
       result.reference ?? null,
     ],
@@ -759,8 +783,10 @@ export type Failing =
   | 'not_pending'
   /** The books have not been found to match the chain lately. */
   | 'unproven'
-  /** This database is not the one it was: see `noticeLineage`. */
+  /** This database may have forgotten something: see `noticeGap`. */
   | 'replaced'
+  /** Nobody is reading the chain. */
+  | 'not_reading'
   /** A signature that it has forgotten can be valid until this ledger. */
   | { until: number };
 
@@ -779,39 +805,37 @@ export async function failWithdrawal(
   const { rows: before } = await tx.query<WithdrawalRow>(`${SELECT} WHERE w.id = $1`, [id]);
   if (!before[0]) return 'not_pending';
   const refusal = await mayHaveBeenMade(tx, fromRow(before[0]), unmade);
-  const { rows } = await tx.query<{
-    status: WithdrawalStatus;
-    tenant_id: string;
-    unfunded: string;
-  }>('SELECT status, tenant_id, unfunded FROM withdrawals WHERE id = $1 FOR UPDATE', [id]);
+  const { rows } = await tx.query<{ status: WithdrawalStatus; tenant_id: string }>(
+    'SELECT status, tenant_id FROM withdrawals WHERE id = $1 FOR UPDATE',
+    [id],
+  );
   if (rows[0]?.status !== 'pending') return 'not_pending';
   if (await liveAttempt(tx, id)) return 'not_pending';
   if (refusal) return refusal;
 
+  const { rows: held } = await tx.query<{ amount: string }>('SELECT held_back($1) AS amount', [id]);
+  const message = cut(failure.message);
   await tx.query(
     `UPDATE withdrawals SET status = 'failed', error_code = $2, error = $3, lease_until = NULL
       WHERE id = $1`,
-    [id, failure.code, failure.message.slice(0, 500)],
+    [id, failure.code, message],
   );
   const withdrawal = await getWithdrawal(tx, rows[0].tenant_id, id);
-  await takeBack(tx, withdrawal, BigInt(rows[0].unfunded));
+  await takeBack(tx, withdrawal, BigInt(held[0]!.amount));
   await enqueue(
     tx,
     withdrawal.tenantId,
     'withdrawal.failed',
-    {
-      ...webhookData(withdrawal),
-      error: { code: failure.code, message: failure.message.slice(0, 500) },
-    },
+    { ...webhookData(withdrawal), error: { code: failure.code, message } },
     withdrawal.id,
   );
   return 'failed';
 }
 
 /** Of a hold that was released, what had never arrived goes to where its loss was booked. */
-async function takeBack(tx: Tx, withdrawal: Withdrawal, unfunded: bigint): Promise<void> {
+async function takeBack(tx: Tx, withdrawal: Withdrawal, held: bigint): Promise<void> {
   const { tenantId, assetId, customerId, accountId: account } = withdrawal;
-  if (unfunded === 0n || (await owedBy(tx, account)) === 0n) return;
+  if (held === 0n) return;
   const available = await lockAvailable(tx, account);
   await repay(tx, {
     tenantId,
@@ -819,7 +843,7 @@ async function takeBack(tx: Tx, withdrawal: Withdrawal, unfunded: bigint): Promi
     customerId,
     account,
     suspense: await accountId(tx, { tenantId, assetId, kind: 'suspense' }),
-    most: available < unfunded ? available : unfunded,
+    most: available < held ? available : held,
   });
 }
 
@@ -844,9 +868,11 @@ async function mayHaveBeenMade(
   const { rows } = await tx.query<{
     behind_ledger: string | null;
     known: boolean;
+    reading: boolean;
     longest: string;
   }>(
-    `SELECT c.behind_ledger, lineage_is_known() AS known,
+    `SELECT c.behind_ledger, lineage_is_known() AND reading_is_known($1) AS known,
+            COALESCE(c.polled_at > now() - interval '2 minutes', false) AS reading,
             -- Of the latest, so that it does not become slower with time.
             (SELECT COALESCE(max(a.expiration_ledger - a.signed_ledger), 0)
                FROM (SELECT id FROM withdrawals WHERE tenant_id = $1
@@ -857,8 +883,8 @@ async function mayHaveBeenMade(
        FROM ingest_cursor c WHERE c.tenant_id = $1 AND c.stream = 'main'`,
     [withdrawal.tenantId],
   );
-  const { behind_ledger: behind, known, longest } = rows[0]!;
-  if (!known) return 'replaced';
+  const { behind_ledger: behind, known, reading, longest } = rows[0]!;
+  if (!known) return reading ? 'replaced' : 'not_reading';
   if (!Number.isSafeInteger(unmade.signatureLedgers) || unmade.signatureLedgers < 0) {
     throw new Error(`signatures cannot be valid for ${unmade.signatureLedgers} ledgers`);
   }
@@ -871,22 +897,27 @@ async function mayHaveBeenMade(
 }
 
 /**
- * Notices that this database was restored, or took over, when the chain was at a ledger. Both
- * whoever compares and whoever signs have to, before a payout is given up on, and the later one
- * counts: nobody's word is enough for when that was.
+ * Notices that this database may have forgotten something, when the chain was at a ledger: it was
+ * restored, it took over, or nobody has read the chain for a while, in which a disk may have been
+ * put back. Both whoever compares and whoever signs have to, before a payout is given up on, and
+ * the later one counts: nobody's word is enough for when that was.
  */
-export async function noticeLineage(db: Queryable, ledger: number): Promise<boolean> {
-  const { rows } = await db.query<{ noticed: boolean }>(
-    'SELECT CASE WHEN lineage_is_known() THEN false ELSE notice_lineage($1) END AS noticed',
+export async function noticeGap(
+  db: Queryable,
+  ledger: number,
+): Promise<{ replaced: boolean; interrupted: boolean }> {
+  const { rows } = await db.query<{ replaced: boolean; interrupted: boolean }>(
+    `SELECT notice_lineage($1) AS replaced, notice_reading($1) AS interrupted
+      WHERE NOT nothing_to_notice()`,
     [ledger],
   );
-  return rows[0]!.noticed;
+  return rows[0] ?? { replaced: false, interrupted: false };
 }
 
-/** Whether this is the database that it was. */
-export async function lineageIsKnown(db: Queryable): Promise<boolean> {
-  const { rows } = await db.query<{ known: boolean }>('SELECT lineage_is_known() AS known');
-  return rows[0]!.known;
+/** Whether there is nothing that whoever asks has to notice. */
+export async function nothingToNotice(db: Queryable): Promise<boolean> {
+  const { rows } = await db.query<{ nothing: boolean }>('SELECT nothing_to_notice() AS nothing');
+  return rows[0]!.nothing;
 }
 
 /**
@@ -913,7 +944,7 @@ export async function declareUnpaid(
   // to anybody.
   const booked = await bookedElsewhere(tx, withdrawal);
   if (booked) return { madeIn: booked };
-  const used = await spentBy(tx, withdrawal.tenantId, attempt.nonce, despite);
+  const used = await spentBy(tx, withdrawal.tenantId, attempt.nonce, { despite });
   if (used) return { spentIn: used.event_id };
   const fate = await attemptFate(tx, withdrawal, attempt);
   if (fate !== 'dead') return fate;

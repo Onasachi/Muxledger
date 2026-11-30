@@ -14,7 +14,6 @@ import {
   type Database,
   failWithdrawal,
   lastAttempt,
-  leaseWithdrawals,
   ledgerTotalAt,
   listSuspense,
   liveAttempt,
@@ -550,24 +549,24 @@ describe('an event that never happened', () => {
     await b.compared();
     await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
     expect((await b.reload(w)).status).toBe('pending');
-    const again = db.tx((tx) =>
-      beginAttempt(tx, {
-        withdrawal: w,
-        tip: b.ledger,
-        signedLedger: b.ledger,
-        expirationLedger: b.ledger + 60,
-        func: 'f',
-        auth: 'a',
-      }),
-    );
-    expect(await again).toBeNull();
+    const again = () =>
+      db.tx((tx) =>
+        beginAttempt(tx, {
+          withdrawal: w,
+          tip: b.ledger,
+          signedLedger: b.ledger,
+          expirationLedger: b.ledger + 60,
+          func: 'f',
+          auth: 'a',
+        }),
+      );
+    expect(await again()).toBeNull();
     // What was spent of it stopped all payouts, until somebody insists.
     expect(await sendingStopped(db, w.id)).toBe('payouts are paused');
     expect((await b.tenantNow()).withdrawalsPausedReason).toContain('90 of it had been spent');
     expect(await b.resume({ despiteShortfall: true })).toBe(true);
     expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
-    const leased = await leaseWithdrawals(db, { limit: 100, leaseSeconds: 1 });
-    expect(leased.map((x) => x.id)).not.toContain(w.id);
+    expect(await again()).toBeNull();
     // Whoever cancels it takes the money back, and nobody else can.
     const asWorker = as('withdrawals').tx((tx) =>
       failWithdrawal(

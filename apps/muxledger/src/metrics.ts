@@ -116,7 +116,9 @@ export class Metrics {
     query(
       'outbox_pending',
       'Webhooks not delivered yet',
-      `SELECT count(*) AS value FROM outbox WHERE delivered_at IS NULL AND failed_at IS NULL`,
+      // (Those of a business that has no webhook wait for it to have one.)
+      `SELECT count(*) AS value FROM outbox o JOIN tenants t ON t.id = o.tenant_id
+        WHERE o.delivered_at IS NULL AND o.failed_at IS NULL AND t.webhook_url IS NOT NULL`,
     );
     // ALERT when it grows.
     query(

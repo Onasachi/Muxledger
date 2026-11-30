@@ -31,7 +31,6 @@ import {
   eventsBetween,
   formatAsset,
   LedgerMetaSource,
-  MAX_ARCHIVE_BYTES,
   parseAsset,
   RpcClient,
   RpcEventSource,
@@ -53,7 +52,6 @@ export function chain(use: RpcUse = 'live') {
     rpc: new RpcClient({
       url: required(env, `${own}_RPC_URL`),
       headers: headers(env, `${own}_RPC_HEADERS`),
-      ...(use.endsWith('ackfill') && { maxBytes: MAX_ARCHIVE_BYTES }),
     }),
     networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
   };
@@ -97,6 +95,7 @@ export const tenantCreate: Command = async (argv) => {
       account: {},
       'operator-key': { optional: true },
       'nonce-key': { optional: true },
+      id: { optional: true },
     },
     [],
   );
@@ -123,6 +122,7 @@ export const tenantCreate: Command = async (argv) => {
         actor: operator(),
         ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
         ...(given && { nonceKey: Buffer.from(given, 'hex') }),
+        ...(options.id && { id: options.id.toLowerCase() }),
       }),
     );
     print({
@@ -131,8 +131,9 @@ export const tenantCreate: Command = async (argv) => {
       account: tenant.account,
       nonce_key: (await nonceKeyOf(db, tenant.id)).key.toString('hex'),
       note:
-        'keep the nonce key until there is a backup with this business in it: without it, a ' +
-        'database that has lost the business cannot recognise its payouts',
+        'keep the ID and the nonce key until there is a backup with this business in it: without ' +
+        'them, a database that has lost the business cannot recognise its payouts, and what it ' +
+        'reports again has other names',
     });
   });
 };
@@ -185,13 +186,16 @@ export const tenantUpdate: Command = async (argv) => {
 
 /** Brings back a customer that the database has lost, with the address they had. */
 export const customerRestore: Command = async (argv) => {
-  const { options, args } = parse(argv, { ref: {}, address: {} }, ['tenant']);
+  const { options, args } = parse(argv, { ref: {}, address: {}, id: { optional: true } }, [
+    'tenant',
+  ]);
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const { customer, credited } = await db.tx((tx) =>
       restoreCustomer(tx, tenant.id, {
         externalRef: options.ref,
         address: options.address,
+        ...(options.id && { id: options.id.toLowerCase() }),
         actor: operator(),
       }),
     );

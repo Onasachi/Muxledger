@@ -212,6 +212,30 @@ describe('LedgerMetaSource', () => {
     for (let i = 0; i < 30; i++) await read();
     expect(asked.at(-1)).toBe(20);
   });
+
+  it('asks for less at once, if it is certain that it was too much', async () => {
+    const asked: number[] = [];
+    const answers = (perLedger: number) =>
+      new LedgerMetaSource({
+        rpc: new RpcClient({
+          url: 'http://rpc.invalid',
+          maxBytes: 10_000,
+          retry: { attempts: 1 },
+          fetch: async (_, init) => {
+            const { id, params } = JSON.parse(String(init?.body));
+            asked.push(params.pagination.limit);
+            const rest = 'x'.repeat(params.pagination.limit * perLedger);
+            const result = { ledgers: [], latestLedger: 100, oldestLedger: 1, cursor: rest };
+            return new Response(JSON.stringify({ jsonrpc: '2.0', id, result }));
+          },
+        }),
+      }).read(endOfLedgerCursor(10), []);
+    expect(await answers(3_000)).toMatchObject({ latestLedger: 100 });
+    expect(asked.splice(0)).toEqual([20, 10, 5, 2]);
+    // One has to be short enough.
+    await expect(answers(11_000)).rejects.toThrow('longer than 10000 bytes');
+    expect(asked).toEqual([20, 10, 5, 2, 1]);
+  });
 });
 
 describe('RpcEventSource', () => {

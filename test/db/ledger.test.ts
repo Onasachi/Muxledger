@@ -50,6 +50,7 @@ import {
   recordReconciliation,
   redeliver,
   releaseWithdrawal,
+  requestWithdrawal,
   resealWebhookSecrets,
   resolveAsset,
   restoreCustomer,
@@ -65,9 +66,19 @@ import {
   transfer,
   unlistedSink,
   updateTenant,
+  uuid,
   webhookSecrets,
 } from '@muxledger/core';
-import { encodeMuxedContract, endOfLedgerCursor, payoutNonce, U64_MAX } from '@muxledger/stellar';
+import {
+  encodeMuxedContract,
+  endOfLedgerCursor,
+  formatEventId,
+  parseAddress,
+  parseEventId,
+  payoutNonce,
+  U64_MAX,
+} from '@muxledger/stellar';
+import { Account, MuxedAccount } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, MIGRATIONS, type RoleName } from '../helpers/db.js';
 import { FakeRpc, reconciler } from '../helpers/fake-rpc.js';
@@ -827,12 +838,22 @@ describe('customers', () => {
     await b.ingest([b.event({ amount: 5n, toMuxedId: lostId + 1n })]);
     expect(await totals(b)).toMatchObject({ suspense: 47n, customers: 0n });
 
-    const restore = (externalRef: string, a = address) =>
+    const restore = (externalRef: string, a = address, id?: string) =>
       db.tx((tx) =>
-        restoreCustomer(tx, b.tenant.id, { externalRef, address: a, actor: 'cli:ops' }),
+        restoreCustomer(tx, b.tenant.id, {
+          ...{ externalRef, address: a, actor: 'cli:ops', ...(id !== undefined && { id }) },
+        }),
       );
-    const { customer, credited } = await restore('user_8841');
-    expect(customer).toMatchObject({ externalRef: 'user_8841', address, muxedId: lostId });
+    // With the ID that they had, if somebody knows it.
+    for (const [id, why] of [
+      ['x', 'not the ID of a customer'],
+      [kept.id, 'this ID belongs to another customer'],
+    ] as const) {
+      await expect(restore('user_8841', address, id)).rejects.toThrow(why);
+    }
+    const id = uuid();
+    const { customer, credited } = await restore('user_8841', address, id);
+    expect(customer).toMatchObject({ id, externalRef: 'user_8841', address, muxedId: lostId });
     expect(credited.map((d) => d.amount)).toEqual([30n, 12n]);
     expect((await balanceOf(b, customer.id)).balance).toBe(42n);
     expect(await totals(b)).toMatchObject({ suspense: 5n, customers: 42n });
@@ -1689,6 +1710,76 @@ describe('withdrawals', () => {
     }
     expect(await balanceOf(restored, customer.id)).toMatchObject({ balance: 100n, held: 0n });
     await restored.withdraw(customer, 41n, { key: 'order-2' });
+  });
+
+  it('are known by the event that they were, if one transaction has made several', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 1_000n);
+    const other = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: contractId(),
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 500n,
+        openingLedger: b.ledger,
+      }),
+    );
+    const g = accountAddress();
+    const [one, two] = [1n, 2n].map((id) =>
+      new MuxedAccount(new Account(g, '0'), id.toString()).accountId(),
+    ) as [string, string];
+    const asked: { key: string; amount: bigint; destination: string; asset: string }[] = [
+      { key: 'a', amount: 70n, destination: g, asset: 'USDC' },
+      { key: 'b', amount: 100n, destination: accountAddress(), asset: 'USDC' },
+      { key: 'c', amount: 70n, destination: accountAddress(), asset: 'USDC' },
+      { key: 'd', amount: 70n, destination: g, asset: 'EURC' },
+      { key: 'e', amount: 70n, destination: one, asset: 'USDC' },
+      { key: 'f', amount: 70n, destination: two, asset: 'USDC' },
+      { key: 'g', amount: 100n, destination: g, asset: 'USDC' },
+    ];
+    const nonces = await Promise.all(
+      asked.map(async ({ key }) => {
+        const { rows } = await db.query<{ n: string }>('SELECT free_nonce($1, $2) AS n', [
+          b.tenant.id,
+          key,
+        ]);
+        return BigInt(rows[0]!.n);
+      }),
+    );
+    const first = b.event({ amount: 1n, from: b.tenant.account, spentNonces: nonces });
+    const made: PoolEvent[] = [];
+    for (const [i, { amount, destination, asset }] of asked.entries()) {
+      const { base, muxedId } = parseAddress(destination);
+      const token = asset === 'USDC' ? b.asset.contract : other.contract;
+      made.push({
+        ...first,
+        ...{ amount, token, to: base, toMuxedId: muxedId, eventIndex: i },
+        id: formatEventId({ ...parseEventId(first.id), event: i }),
+      });
+    }
+    await db.tx(async (tx) => {
+      for (const event of made) {
+        const asset = event.token === other.contract ? other : b.asset;
+        expect(await bookEvent(tx, b.tenant, asset, event)).toEqual(['unexpected']);
+      }
+    });
+    const named: unknown[] = [];
+    for (const { key, ...terms } of asked) {
+      for (const asset of [terms.asset, terms.asset === 'USDC' ? b.asset.id : other.contract]) {
+        const refused = db.tx((tx) =>
+          requestWithdrawal(tx, b.tenant.id, {
+            ...{ ...terms, asset, customerId: c.id, idempotencyKey: key },
+          }),
+        );
+        named.push(
+          await refused.catch((e: { details: { event_id: string } }) => e.details.event_id),
+        );
+      }
+    }
+    expect(named).toEqual(made.flatMap((e) => [e.id, e.id]));
   });
 
   it('are not signed once their nonce has been spent on other terms', async () => {
@@ -2879,7 +2970,14 @@ describe('adjustments', () => {
       {
         actor: 'cli:ops',
         action: 'ledger.adjusted',
-        detail: { asset: 'USDC', from: 'suspense', to: c.id, amount: '70', reason: 'INC-1' },
+        detail: {
+          asset: 'USDC',
+          asset_contract: b.asset.contract,
+          from: 'suspense',
+          to: c.id,
+          amount: '70',
+          reason: 'INC-1',
+        },
       },
     ]);
     // What the pool should hold is none of its business.

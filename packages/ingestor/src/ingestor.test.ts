@@ -372,6 +372,23 @@ describe('Ingestor', () => {
     expect(sink.stored).toHaveLength(1);
   });
 
+  it('run() does not leave the chain alone for long, however often something fails', async () => {
+    const source = new FakeSource([], 9);
+    source.failures = [new Error('odd')];
+    const controller = new AbortController();
+    const pauses: number[] = [];
+    await new Ingestor({
+      source,
+      sink: new FakeSink(),
+      pollMs: 30_000,
+      onError: (_, retryInMs) => {
+        pauses.push(retryInMs);
+        controller.abort();
+      },
+    }).run(controller.signal);
+    expect(pauses).toEqual([10_000]);
+  });
+
   it('asks another source about transactions that the first has forgotten', async () => {
     const out = transfer(3, 1, { from: POOL });
     const source = new FakeSource([out], 5);

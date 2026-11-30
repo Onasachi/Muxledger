@@ -21,6 +21,7 @@ export * from './reconciliation.js';
 export * from './repayments.js';
 export * from './suspense.js';
 export * from './tenants.js';
+export * from './text.js';
 export * from './transfers.js';
 export * from './void.js';
 export * from './withdrawals.js';

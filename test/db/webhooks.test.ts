@@ -9,6 +9,7 @@ import {
 } from '@muxledger/core';
 import { WebhookDispatcher } from '@muxledger/webhooks';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { Metrics } from '../../apps/muxledger/src/metrics.js';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { Books } from '../helpers/fixtures.js';
 import { eventually } from '../helpers/system.js';
@@ -154,6 +155,23 @@ it('payouts of tenants take turns, too', async () => {
   expect(await leaseWithdrawals(db, { limit: 10, leaseSeconds: 60 })).toHaveLength(10);
 });
 
+it('what is waiting for a business that has no webhook is late for nobody', async () => {
+  const pending = async (role: RoleName, services: string[]) => {
+    const text = await new Metrics(as(role), services).registry.metrics();
+    return Number(/^muxledger_outbox_pending (\d+)$/m.exec(text)![1]);
+  };
+  const { books } = await business(true);
+  const before = await pending('webhooks', ['webhooks']);
+  const none = await Books.create(db);
+  for (let i = 0; i < 3; i++) await none.deposit(null, 1n);
+  expect(await pending('webhooks', ['webhooks'])).toBe(before);
+  await books.deposit(null, 1n);
+  for (const role of ['api', 'ingestor', 'withdrawals', 'reconciler', 'webhooks'] as const) {
+    expect(await pending(role, [role]), role).toBe(before + 1);
+  }
+  expect(await pending('app', [])).toBe(before + 1);
+});
+
 describe('whoever took over a service', () => {
   it.each([
     ['ingestor', 'deposit.credited'],
@@ -196,13 +214,30 @@ describe('whoever took over a service', () => {
       const set = (sql: string) => as(role).query(`UPDATE outbox SET ${sql}`);
       for (const sql of [
         `lease_until = '9998-12-31'`,
-        `next_try_at = now() + interval '25 hours'`,
-        `lease_until = now() + interval '25 hours'`,
+        `next_try_at = now() + interval '3 hours'`,
+        `lease_until = now() + interval '16 minutes'`,
       ]) {
-        await expect(set(sql), sql).rejects.toThrow('cannot be put off for that long');
+        await expect(set(sql), sql).rejects.toThrow(
+          role === 'api' ? 'can be sent again from here, and no more' : 'put off for that long',
+        );
+      }
+      if (role === 'api') {
+        // Nor that they were delivered, or given up on.
+        for (const sql of [
+          'delivered_at = now()',
+          'delivered_at = NULL, failed_at = now()',
+          'delivered_at = NULL, attempts = 1',
+          `delivered_at = NULL, next_try_at = now() + interval '1 minute'`,
+          'delivered_at = NULL, first_try_at = now()',
+          'delivered_at = NULL, last_status = 200',
+          `delivered_at = NULL, last_error = 'x'`,
+        ]) {
+          await expect(set(sql), sql).rejects.toThrow('can be sent again from here, and no more');
+        }
+        return;
       }
       // What was delivered takes nobody's turn, whoever says that it is being delivered.
-      await set(`lease_until = now() + interval '23 hours'`);
+      await set(`lease_until = now() + interval '14 minutes'`);
       await books.deposit(null, 5n);
       await dispatcher().dispatchOnce();
       expect(seen).toHaveLength(1);

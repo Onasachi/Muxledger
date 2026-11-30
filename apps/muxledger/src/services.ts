@@ -16,7 +16,6 @@ import {
   DirectSubmitter,
   type Ed25519Signer,
   LedgerMetaSource,
-  MAX_ARCHIVE_BYTES,
   RelayerSubmitter,
   RpcClient,
   RpcEventSource,
@@ -94,14 +93,12 @@ export function rpcFor(config: Config, use: RpcUse = 'live'): RpcClient {
     return new RpcClient({
       url: config.reconcileBackfillRpcUrl,
       headers: config.reconcileBackfillRpcHeaders,
-      maxBytes: MAX_ARCHIVE_BYTES,
     });
   }
   if (use === 'backfill' && config.backfillRpcUrl) {
     return new RpcClient({
       url: config.backfillRpcUrl,
       headers: config.backfillRpcHeaders,
-      maxBytes: MAX_ARCHIVE_BYTES,
     });
   }
   if (use === 'reconcile' && config.reconcileRpcUrl) {

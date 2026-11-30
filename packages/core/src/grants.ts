@@ -115,7 +115,8 @@ const GRANTS: Record<Role, string[]> = {
     ...PRUNE.map((t) => `DELETE ON ${t}`),
     'EXECUTE ON FUNCTION last_settled_entry()',
     'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
-    'EXECUTE ON FUNCTION notice_lineage(bigint)',
+    'EXECUTE ON FUNCTION notice_lineage(bigint), notice_reading(bigint), nothing_to_notice()',
+    'EXECUTE ON FUNCTION reading_is_known(uuid), held_back(uuid), payouts_held_back(uuid)',
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
   ],
@@ -161,7 +162,8 @@ const GRANTS: Record<Role, string[]> = {
     START,
     ...ALARM,
     ...GAUGES,
-    'EXECUTE ON FUNCTION notice_lineage(bigint), owed(uuid), spent_elsewhere(uuid)',
+    'EXECUTE ON FUNCTION notice_lineage(bigint), notice_reading(bigint), nothing_to_notice()',
+    'EXECUTE ON FUNCTION reading_is_known(uuid), held_back(uuid), owed(uuid), spent_elsewhere(uuid)',
     'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
@@ -180,7 +182,8 @@ const GRANTS: Record<Role, string[]> = {
     ...insert('reconciliations', 'books_proofs'),
     'UPDATE (ledger_seq, balance, proven_at, refuted_ledger) ON books_proofs',
     'UPDATE (ledger_seq, compared_at) ON event_audits',
-    'EXECUTE ON FUNCTION last_settled_entry(), notice_lineage(bigint)',
+    'EXECUTE ON FUNCTION last_settled_entry(), notice_lineage(bigint), notice_reading(bigint), ' +
+      'nothing_to_notice()',
   ],
   // Talks to strangers, and needs next to nothing.
   webhooks: [
@@ -203,7 +206,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('free_nonce(uuid, text)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('held_back(uuid)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.

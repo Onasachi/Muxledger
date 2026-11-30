@@ -7,6 +7,7 @@ import { accountId, customerAccounts, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { repay } from './repayments.js';
 import { raiseAlert, type Tenant } from './tenants.js';
+import { cut } from './text.js';
 import { addressOf, settleWithdrawal } from './withdrawals.js';
 
 /** A token event that touched a pool, ready to be booked. */
@@ -646,7 +647,7 @@ export async function recordIngestError(
   await db.query('UPDATE ingest_cursor SET error = $3 WHERE tenant_id = $1 AND stream = $2', [
     tenantId,
     stream,
-    error.slice(0, 500),
+    cut(error),
   ]);
 }
 

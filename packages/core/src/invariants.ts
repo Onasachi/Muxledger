@@ -250,6 +250,16 @@ export async function checkInvariants(
       WHERE COALESCE(a.amount, 0) < b.amount`,
   );
   await check(
+    'what was settled before there were names for it is what was found then',
+    `SELECT c.tenant_id, c.id AS subject,
+            'covered ' || c.covered_before || ', paid ' || c.paid_before AS detail
+       FROM chain_events c
+       LEFT JOIN audit_log l ON l.tenant_id = c.tenant_id AND l.action = 'event.settled_before'
+                            AND l.target = c.id::text
+      WHERE c.covered_before <> COALESCE((l.detail ->> 'covered')::numeric, 0)
+         OR c.paid_before <> COALESCE((l.detail ->> 'paid')::numeric, 0)`,
+  );
+  await check(
     'every number is one',
     `SELECT tenant_id, id::text AS subject, 'balance or hold of an account' AS detail
        FROM ledger_accounts WHERE balance = 'NaN' OR held = 'NaN'

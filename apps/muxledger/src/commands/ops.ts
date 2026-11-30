@@ -21,8 +21,9 @@ import {
   listTenants,
   listUndone,
   listUnexpectedOutflows,
+  listWithdrawals,
   MAX_APART,
-  noticeLineage,
+  noticeGap,
   parseAmount,
   pinNetwork,
   reinstateEvent,
@@ -34,6 +35,7 @@ import {
   spentElsewhere,
   type Tenant,
   voidEvent,
+  type Withdrawal,
 } from '@muxledger/core';
 import { Reconciler } from '@muxledger/reconciler';
 import {
@@ -42,6 +44,7 @@ import {
   type EventSource,
   EventWindowExpiredError,
   findEvent,
+  type RpcClient,
   RpcEventSource,
   readContextRules,
   readContractInstance,
@@ -572,64 +575,138 @@ export const withdrawalFail: Command = async (argv) => {
     'tenant',
     'withdrawal-id',
   ]);
-  const { despite } = options;
+  const { reason, despite } = options;
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
-    const id = args['withdrawal-id'];
-    const withdrawal = await getWithdrawal(db, tenant.id, id);
-    // This database may have forgotten that it was signed.
+    const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
     const { rpc } = await connect('reconcile');
-    const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
-    const elsewhere = await spentElsewhere(db, withdrawal, despite);
-    const open = ['pending', 'submitted'].includes(withdrawal.status);
-    if (open && typeof elsewhere === 'object' && 'fits' in elsewhere) {
-      throw new UsageError(
-        `${wasMadeIn(elsewhere.fits)}; if it is certain that it is not, add --despite ${elsewhere.fits}`,
-      );
-    }
-    if (withdrawal.status === 'pending' && spent && elsewhere === 'no') {
-      throw new UsageError(
-        'the chain says that this payout was made; it settles when ingestion gets there, ' +
-          'and if it does not, use another RPC and rewind',
-      );
-    }
-    const result = await db.tx(async (tx) => {
-      const failure = { code: 'cancelled', message: options.reason };
-      const unmade =
-        elsewhere === 'no'
-          ? { unspentAt: ledger, signatureLedgers: authTtlLedgers(), despite }
-          : 'spent_elsewhere';
-      const outcome = await failWithdrawal(tx, id, failure, unmade);
-      if (outcome === 'failed') {
-        await audit(tx, tenant.id, {
-          actor: operator(),
-          action: 'withdrawal.cancelled',
-          target: id,
-          detail: { reason: options.reason, ...(despite.length > 0 && { despite }) },
-        });
-      }
-      return outcome;
-    });
-    if (result === 'failed') return print('cancelled');
-    if (result === 'unproven') {
-      throw new UsageError(
-        'the books have not been found to match the chain lately, so it is not certain that ' +
-          'this payout was not made; see reconcile',
-      );
-    }
-    if (result === 'replaced') await noticeLineage(db, await chainTip());
-    if (result === 'replaced' || typeof result === 'object') {
-      const until = typeof result === 'object' ? result.until : ledger + authTtlLedgers();
-      throw new UsageError(
-        'this database was restored, or took over from another, or ingestion was far behind: ' +
-          `it may have forgotten a signature, which can be valid until ledger ${until}; try again then`,
-      );
-    }
+    await cancel(db, rpc, tenant, withdrawal, reason, despite);
+    print('cancelled');
+  });
+};
+
+/** Cancels a payout, or says why it cannot be. */
+async function cancel(
+  db: Database,
+  rpc: RpcClient,
+  tenant: Tenant,
+  withdrawal: Withdrawal,
+  reason: string,
+  despite: string[] = [],
+): Promise<void> {
+  // This database may have forgotten that it was signed.
+  const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
+  const elsewhere = await spentElsewhere(db, withdrawal, despite);
+  const open = ['pending', 'submitted'].includes(withdrawal.status);
+  if (open && typeof elsewhere === 'object' && 'fits' in elsewhere) {
     throw new UsageError(
-      withdrawal.status === 'submitted'
-        ? 'this payout is signed and can still happen; it will resolve when its signature expires'
-        : `this payout is ${withdrawal.status}`,
+      `${wasMadeIn(elsewhere.fits)}; if it is certain that it is not, add --despite ${elsewhere.fits}`,
     );
+  }
+  if (withdrawal.status === 'pending' && spent && elsewhere === 'no') {
+    throw new UsageError(
+      'the chain says that this payout was made; it settles when ingestion gets there, ' +
+        'and if it does not, use another RPC and rewind',
+    );
+  }
+  const result = await db.tx(async (tx) => {
+    const failure = { code: 'cancelled', message: reason };
+    const unmade =
+      elsewhere === 'no'
+        ? { unspentAt: ledger, signatureLedgers: authTtlLedgers(), despite }
+        : 'spent_elsewhere';
+    const outcome = await failWithdrawal(tx, withdrawal.id, failure, unmade);
+    if (outcome === 'failed') {
+      await audit(tx, tenant.id, {
+        actor: operator(),
+        action: 'withdrawal.cancelled',
+        target: withdrawal.id,
+        detail: { reason, ...(despite.length > 0 && { despite }) },
+      });
+    }
+    return outcome;
+  });
+  if (result === 'failed') return;
+  if (result === 'unproven') {
+    throw new UsageError(
+      'the books have not been found to match the chain lately, so it is not certain that ' +
+        'this payout was not made; see reconcile',
+    );
+  }
+  if (result === 'not_reading') {
+    throw new UsageError(
+      'nobody is reading the chain, so it is not certain that this payout was not made; start ' +
+        'the ingestor',
+    );
+  }
+  if (result === 'replaced') await noticeGap(db, await chainTip());
+  if (result === 'replaced' || typeof result === 'object') {
+    const until = typeof result === 'object' ? result.until : ledger + authTtlLedgers();
+    throw new UsageError(
+      'this database was restored, or took over from another, or nobody was reading the chain for a ' +
+        `while: it may have forgotten a signature, which can be valid until ledger ${until}; try again then`,
+    );
+  }
+  throw new UsageError(
+    withdrawal.status === 'submitted'
+      ? 'this payout is signed and can still happen; it will resolve when its signature expires'
+      : `this payout is ${withdrawal.status}`,
+  );
+}
+
+/** Cancels all payouts that were asked for since a moment, when somebody else had the API. */
+export const withdrawalFailAll: Command = async (argv) => {
+  const { options, args } = parse(argv, { since: {}, reason: {}, yes: { default: 'no' } }, [
+    'tenant',
+  ]);
+  const since = new Date(options.since);
+  if (Number.isNaN(since.getTime())) throw new UsageError('--since must be a time');
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const asked: Withdrawal[] = [];
+    for (let before: string | undefined; ; ) {
+      const page = await listWithdrawals(db, tenant.id, {
+        limit: 200,
+        status: 'pending',
+        ...(before && { before }),
+      });
+      asked.push(...page.filter((w) => w.createdAt >= since));
+      before = page.at(-1)?.id;
+      // (They are listed in the order of their IDs, which is nearly that of time.)
+      if (page.length < 200) break;
+    }
+    if (options.yes !== 'yes') {
+      const shown = asked.slice(0, 20).map(({ id, externalRef, asset, amount, destination }) => ({
+        ...{ id, external_ref: externalRef, asset, amount, destination },
+      }));
+      print(shown);
+      throw new UsageError(
+        `${asked.length} payouts that were asked for since then are waiting. ` +
+          'If nobody wants any of them: --yes yes',
+      );
+    }
+    const { rpc } = await connect('reconcile');
+    let cancelled = 0;
+    const refused: { id: string; why: string }[] = [];
+    let stopped: string | null = null;
+    for (const withdrawal of asked) {
+      try {
+        await cancel(db, rpc, tenant, withdrawal, options.reason);
+        cancelled += 1;
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        refused.push({ id: withdrawal.id, why });
+        if (error instanceof UsageError) continue;
+        stopped = `${asked.length - cancelled - refused.length} were not looked at: say it again`;
+        break;
+      }
+    }
+    print({
+      cancelled,
+      ...(refused.length > 0 && { not_cancelled: refused }),
+      ...(stopped && { stopped }),
+    });
+    if (refused.length > 0) process.exitCode = 1;
   });
 };
 
@@ -795,6 +872,16 @@ export const doctor: Command = async (argv) => {
       }
       if (!lineage[0]?.known) {
         print('  note  database: was restored or promoted since a payout last failed');
+      }
+      const { rows: prepared } = await db.query<{ most: string; n: string }>(
+        `SELECT current_setting('max_prepared_transactions') AS most,
+                (SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()) AS n`,
+      );
+      if (prepared[0] && prepared[0].most !== '0') {
+        print(
+          `  note  database: max_prepared_transactions is ${prepared[0].most}, and should be 0: what is ` +
+            `prepared keeps its locks when whoever did it is gone (${prepared[0].n} at the moment)`,
+        );
       }
       for (const { role, settings } of await roleSettings(db)) {
         print(

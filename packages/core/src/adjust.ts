@@ -6,6 +6,7 @@ import { LedgerError } from './errors.js';
 import { derivedUuid, uuid } from './ids.js';
 import { type AccountKind, accountId, lockAvailable, post } from './ledger.js';
 import { bear, somethingDue } from './repayments.js';
+import { cut } from './text.js';
 import { FEES, insufficient } from './transfers.js';
 
 export const SUSPENSE = 'suspense';
@@ -75,10 +76,12 @@ export async function adjust(
     repaid: string | null;
     settled: { event_id: string; amount: string }[] | null;
   }>(
-    `SELECT detail @> $2::jsonb AND (detail ->> 'for') IS NOT DISTINCT FROM $3 AS same,
+    `SELECT detail @> $2::jsonb AND (detail ->> 'for') IS NOT DISTINCT FROM $3
+              -- (That used not to be said. Codes are not names.)
+              AND COALESCE(detail ->> 'asset_contract', $4) = $4 AS same,
             detail ->> 'repaid' AS repaid, detail -> 'settled' AS settled
        FROM audit_log WHERE action = 'ledger.adjusted' AND target = $1`,
-    [txnId, JSON.stringify(what), params.for ?? null],
+    [txnId, JSON.stringify(what), params.for ?? null, asset.contract],
   );
   if (before[0]?.same) {
     const settled = (before[0].settled ?? []).map((s) => ({
@@ -143,7 +146,7 @@ export async function adjust(
       reason: 'adjust',
       refType: 'adjustment',
       refId: txnId,
-      note: params.reason.slice(0, 500),
+      note: cut(params.reason),
       legs: [
         { account: source, amount: -amount },
         { account: target, amount },
@@ -156,6 +159,7 @@ export async function adjust(
     target: txnId,
     detail: {
       ...what,
+      asset_contract: asset.contract,
       reason: params.reason,
       ...(repaid > 0n && {
         repaid: repaid.toString(),

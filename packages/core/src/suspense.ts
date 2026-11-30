@@ -95,7 +95,7 @@ export async function listSuspense(
 export async function restoreCustomer(
   tx: Tx,
   tenantId: string,
-  params: { externalRef: string; address: string; actor: Actor },
+  params: { externalRef: string; address: string; id?: string; actor: Actor },
 ): Promise<{ customer: Customer; credited: SuspenseItem[] }> {
   const customer = await recreateCustomer(tx, tenantId, params);
   const { rows } = await tx.query<{ event_id: string }>(

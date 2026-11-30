@@ -146,7 +146,7 @@ export interface Loss {
   short: bigint;
   /** What they have not paid back themselves, whoever has borne it. */
   owed: bigint;
-  /** Their payouts that are not made because of that. What those hold is taken back first. */
+  /** Their payouts that hold it, and are not made. What those hold is taken back first. */
   payouts: string[];
 }
 
@@ -162,22 +162,25 @@ export async function listLosses(db: Queryable, tenantId: string): Promise<Loss[
     external_ref: string | null;
     short: string;
     owed: string;
-    payouts: string[];
+    payouts: string[] | null;
   }>(
     `SELECT l.event_id, l.direction, l.status, s.code, s.contract_c, u.id AS customer_id,
             u.external_ref, l.short, l.owed,
-            ARRAY(SELECT w.id FROM withdrawals w
-                   WHERE l.owed > 0 AND w.account_id = a.id AND w.unfunded > 0
-                     AND w.status IN ('pending','submitted')
-                   ORDER BY w.id)::text[] AS payouts
+            CASE WHEN l.owed > 0 THEN h.payouts ELSE '{}' END AS payouts
        FROM (SELECT c.*, COALESCE(short_of(c.id), 0) AS short, COALESCE(spent_of(c.id), 0) AS owed
                FROM (SELECT * FROM chain_events WHERE tenant_id = $1 AND status = 'void'
                      UNION ALL
                      SELECT * FROM chain_events WHERE tenant_id = $1 AND status = 'unexpected') c) l
        JOIN assets s ON s.id = l.asset_id
        LEFT JOIN customers u ON u.id = l.customer_id AND l.direction = 'in'
-       LEFT JOIN ledger_accounts a ON a.tenant_id = l.tenant_id AND a.asset_id = l.asset_id
-                                  AND a.customer_id = u.id
+       LEFT JOIN (SELECT a.asset_id, a.customer_id,
+                         ARRAY(SELECT payout::text FROM payouts_held_back(a.id)) AS payouts
+                    FROM ledger_accounts a
+                   WHERE a.tenant_id = $1 AND a.customer_id IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM withdrawals w
+                                  WHERE w.account_id = a.id AND w.unfunded > 0
+                                    AND w.status IN ('pending','submitted'))) h
+         ON h.asset_id = l.asset_id AND h.customer_id = u.id
       WHERE l.short > 0 OR l.owed > 0
       ORDER BY s.code, s.id, l.id`,
     [tenantId],
@@ -191,6 +194,6 @@ export async function listLosses(db: Queryable, tenantId: string): Promise<Loss[
     externalRef: r.external_ref,
     short: BigInt(r.short),
     owed: BigInt(r.owed),
-    payouts: r.payouts,
+    payouts: r.payouts ?? [],
   }));
 }

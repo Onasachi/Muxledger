@@ -18,6 +18,7 @@ import {
   pinNetwork,
   requestWithdrawal,
   transfer,
+  type Withdrawal,
 } from '@muxledger/core';
 import { Ingestor } from '@muxledger/ingestor';
 import { Reconciler } from '@muxledger/reconciler';
@@ -46,6 +47,7 @@ import {
   happens,
   isHonestAgain,
   look,
+  notRead,
   passes,
   type Scene,
   saysOf,
@@ -869,6 +871,13 @@ describe('asset add', () => {
       key: Buffer.from(given, 'hex'),
       given: true,
     });
+    // It can have the ID that it had as well.
+    const again = contractId();
+    const id = '01A22BB4-82D5-79EE-885F-66555E07EA7C';
+    const named = (...argv: string[]) => create(...argv, '--nonce-key', given);
+    await expect(named('--id', 'x')).rejects.toThrow('not the ID of a business');
+    await expect(named('--id', b.tenant.id)).rejects.toThrow('there is a business with this ID');
+    expect((await named('--id', id, '--account', again)).tenant_id).toBe(id.toLowerCase());
     // Others have one of their own, and it is shown when there may be no backup with it.
     const { rows } = await db.query<{ nonce_key: Buffer }>(
       'SELECT nonce_key FROM tenants WHERE id = $1',
@@ -944,6 +953,77 @@ describe('withdrawal fail', () => {
     expect(await look(as('withdrawals'), s, signed.id)).toBe(1);
     expect(await fail(signed.id)).toContain('is signed and can still happen');
     expect(liar.events).toEqual(honest.events);
+  });
+});
+
+describe('withdrawal fail', () => {
+  it('needs somebody who reads the chain, and has everybody notice if nobody did', async () => {
+    const { s, run } = await operated();
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const fail = () => run(ops.withdrawalFail, w.id, '--reason', 'x');
+    await notRead(s, '3 minutes');
+    expect(await fail()).toContain('nobody is reading the chain');
+    await s.ingest.pollOnce();
+    // The first time, nobody has noticed yet.
+    expect(await fail()).toContain(`until ledger ${b.ledger + 60}`);
+    const until = b.ledger + 60 + MAX_APART;
+    expect(await fail()).toContain(`can be valid until ledger ${until}; try again then`);
+    while (b.ledger < until) await follows(s, Math.min(20, until - b.ledger));
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await fail()).toBe('cancelled');
+  });
+
+  it('takes what it is told, whatever that is cut in the middle of', async () => {
+    const { s, run } = await operated();
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 10n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const reason = `${'x'.repeat(499)}\u{1F600} and so on`;
+    expect(await run(ops.withdrawalFail, w.id, '--reason', reason)).toBe('cancelled');
+    expect((await b.reload(w)).error).toBe(`${'x'.repeat(499)}\ufffd`);
+    // Whatever an RPC has said about it, too.
+    for (const said of ['\ud83d', 'x\0y']) {
+      const other = await b.withdraw(victim, 10n);
+      expect(await b.fail(other, 'x', said)).toBe('failed');
+    }
+  });
+});
+
+describe('withdrawal fail-all', () => {
+  it('cancels what was asked for since somebody else had the API', async () => {
+    const { s, run } = await operated();
+    const { b, victim } = s;
+    const all = (...more: string[]) =>
+      run(ops.withdrawalFailAll, '--since', since.toISOString(), '--reason', 'INC', ...more);
+    const before = [await b.withdraw(victim, 10n), await b.withdraw(victim, 11n)];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const { rows } = await db.query<{ now: Date }>('SELECT clock_timestamp() AS now');
+    const since = rows[0]!.now;
+    const planted: Withdrawal[] = [];
+    for (let i = 0; i < 12; i++) planted.push(await b.withdraw(victim, 5n));
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // One of them is signed, and another one was made.
+    expect(await look(as('withdrawals'), s, planted[3]!.id)).toBe(1);
+    s.honest.spent.add(planted[4]!.nonce);
+    const asked = await all();
+    expect(asked).toContain('11 payouts that were asked for since then are waiting');
+    expect((await b.reload(planted[0]!)).status).toBe('pending');
+    const done = JSON.parse(await all('--yes', 'yes'));
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+    expect(done).toEqual({
+      cancelled: 10,
+      not_cancelled: [
+        { id: planted[4]!.id, why: expect.stringContaining('says that this payout was made') },
+      ],
+    });
+    for (const w of before) expect((await b.reload(w)).status).toBe('pending');
+    expect(await availableOf(s, victim)).toBe(1_000n - 21n - 10n);
+    s.honest.spent.delete(planted[4]!.nonce);
+    expect(JSON.parse(await all('--yes', 'yes'))).toEqual({ cancelled: 1 });
+    expect(await run(ops.withdrawalFailAll, '--since', 'x', '--reason', 'x')).toContain('a time');
   });
 });
 

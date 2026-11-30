@@ -13,7 +13,7 @@ import {
   MAX_APART,
   type Movement,
   movements,
-  noticeLineage,
+  noticeGap,
   parseReconciliationRequest,
   type Reconciliation,
   recordReconciliation,
@@ -197,7 +197,7 @@ export class Reconciler {
     const behind = await this.#waitFor(tenant.id, reading.ledger, options.signal);
     const early = behind > 0 || reading.ledger < asset.openingLedger;
     const stale = await this.#staleness(tenant.id, reading.ledger, options.signal);
-    if (stale === null && (await noticeLineage(db, reading.ledger))) {
+    if (stale === null && (await noticeGap(db, reading.ledger)).replaced) {
       const log = { ledger: reading.ledger };
       logger.error(log, 'this database was restored, or has taken over from another');
     }

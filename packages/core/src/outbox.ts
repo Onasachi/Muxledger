@@ -1,4 +1,5 @@
 import type { Queryable, Tx } from './db.js';
+import { cut } from './text.js';
 
 export type WebhookEventType =
   | 'deposit.credited'
@@ -43,23 +44,22 @@ export async function enqueue(
     );
     return rows[0]?.event_id;
   };
-  const queued = await queue('$3::text');
-  if (queued) return queued;
-  const { rows: same } = await tx.query<{ event_id: string }>(
-    `SELECT event_id FROM outbox
-      WHERE event_id = event_name($1, $2, $3) AND payload = $4::jsonb`,
-    values,
-  );
-  if (same[0]) return same[0].event_id;
-  // Somebody has said something else about that. What is true is said all the same.
-  const said = `$3::text || ' ' || encode(sha256(convert_to($4::jsonb::text, 'UTF8')), 'hex')`;
-  const other = await queue(said);
-  if (other) return other;
-  const { rows } = await tx.query<{ event_id: string }>(
-    `SELECT event_name($1, $2, ${said}) AS event_id`,
-    values,
-  );
-  return rows[0]!.event_id;
+  // Somebody may have said something else about that, also by the name that it would have then. What
+  // is true is said all the same.
+  const other = `$3::text || ' ' || encode(sha256(convert_to($4::jsonb::text, 'UTF8')), 'hex')`;
+  for (const about of ['$3::text', other]) {
+    const queued = await queue(about);
+    if (queued) return queued;
+    const { rows: same } = await tx.query<{ event_id: string }>(
+      `SELECT event_id FROM outbox
+        WHERE event_id = event_name($1, $2, ${about}) AND payload = $4::jsonb
+          AND $3::text IS NOT NULL`,
+      values,
+    );
+    if (same[0]) return same[0].event_id;
+  }
+  // (That name nobody has thought of.)
+  return (await queue(`$3::text || ' ' || gen_random_uuid()`))!;
 }
 
 export interface OutboxItem {
@@ -165,7 +165,7 @@ export async function markAttemptFailed(
                           ELSE now() + make_interval(secs => $4::float8) END,
        failed_at = CASE WHEN $4::float8 IS NULL THEN now() END
      WHERE id = $1`,
-    [id, result.status, result.error.slice(0, 500), result.retryInSeconds],
+    [id, result.status, cut(result.error), result.retryInSeconds],
   );
 }
 

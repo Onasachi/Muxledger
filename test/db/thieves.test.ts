@@ -254,14 +254,11 @@ class Robbery {
     if (this.random() < 0.5) await this.tooQuick();
     // 7.
     for (let round = 0; round < 2; round++) {
-      const { rows } = await db.query<{ id: string }>(
-        `SELECT id FROM withdrawals WHERE tenant_id = $1 AND status = 'pending' AND unfunded > 0`,
-        [b.tenant.id],
-      );
+      const named = (await listLosses(db, b.tenant.id)).flatMap((l) => l.payouts);
       let later = false;
-      for (const { id } of rows) {
+      for (const id of new Set(named)) {
         const w = await getWithdrawal(db, b.tenant.id, id);
-        if (honest.spent.has(w.nonce)) continue;
+        if (w.status !== 'pending' || honest.spent.has(w.nonce)) continue;
         const unmade = { unspentAt: honest.ledger, signatureLedgers: TTL };
         const failed = await db.tx((tx) =>
           failWithdrawal(tx, id, { code: 'cancelled', message: 'x' }, unmade),
@@ -319,7 +316,7 @@ class Robbery {
     for (const { eventId, customerId, short, payouts } of await listLosses(db, b.tenant.id)) {
       if (!customerId || payouts.length === 0) continue;
       const { rows } = await db.query<{ held: string }>(
-        `SELECT COALESCE(sum(unfunded), 0) AS held FROM withdrawals
+        `SELECT COALESCE(sum(held_back(id)), 0) AS held FROM withdrawals
           WHERE id = ANY($1) AND status = 'pending'`,
         [payouts],
       );

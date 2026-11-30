@@ -12,10 +12,11 @@ export interface RpcClientOptions {
   fetch?: typeof fetch;
 }
 
-/** A page of events, all of them as long as they can be, is less than that. */
+/**
+ * A page of events, all of them as long as they can be, is less than that. (Of ledgers as they were,
+ * fewer are asked for if it is not enough.)
+ */
 const MAX_BYTES = 32 * 1024 * 1024;
-/** For those that have ledgers as they were. (Fewer are asked for when that is not enough.) */
-export const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 
 export interface RawEvent {
   id: string;

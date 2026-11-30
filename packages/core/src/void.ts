@@ -9,6 +9,7 @@ import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { ledgerTotalAt } from './reconciliation.js';
 import { getTenant, pauseWithdrawals } from './tenants.js';
+import { cut } from './text.js';
 
 export interface BookedEvent {
   row: string;
@@ -92,7 +93,7 @@ export async function listBookings(
 export interface Voided {
   fromCustomer: bigint;
   suspense: bigint;
-  /** Payouts that the customer could not have afforded. They are not signed any more. */
+  /** Payouts that hold what the customer owes. They are not signed any more. */
   unfunded: string[];
   /** The payout that it had settled. */
   reopened: string | null;
@@ -137,7 +138,8 @@ export async function voidEvent(
   }
   if (event.status === 'ignored') {
     // It moved nothing. What it says may have to make way for what really happened.
-    await markVoid(tx, tenantId, event, params, {});
+    await setVoid(tx, event);
+    await recordVoid(tx, tenantId, event, params, {});
     return { fromCustomer: 0n, suspense: 0n, unfunded: [], reopened: null, madeIn: null };
   }
   return event.withdrawalId
@@ -164,22 +166,17 @@ async function takeBack(
       ? await accountId(tx, { ...scope, kind: 'customer', customerId: event.customerId })
       : null;
   // The order in which everybody takes them: payouts, then accounts.
-  const open = async () =>
-    (
-      await tx.query<{ id: string; status: string; funded: string }>(
-        `SELECT id, status, amount + fee - unfunded AS funded FROM withdrawals
-          WHERE account_id = $1 AND status IN ('pending','submitted')
-          ORDER BY id FOR NO KEY UPDATE`,
-        [customer],
-      )
-    ).rows;
-  if (customer) await open();
+  const lockOpen = () =>
+    tx.query(
+      `SELECT 1 FROM withdrawals
+        WHERE account_id = $1 AND status IN ('pending','submitted')
+        ORDER BY id FOR NO KEY UPDATE`,
+      [customer],
+    );
+  if (customer) await lockOpen();
   await lockAccounts(tx, [world, suspense, ...(customer ? [customer] : [])]);
-  // Nobody can ask for another one from here on. First those that can be stopped for certain,
-  // and of those the last that was asked for.
-  const payouts = customer ? (await open()).reverse() : [];
-  const queued = payouts.filter((w) => w.status === 'pending');
-  const signed = payouts.filter((w) => w.status !== 'pending');
+  // Nobody can ask for another one from here on.
+  if (customer) await lockOpen();
 
   const back = direction === 'in' ? -event.amount : event.amount;
   let fromCustomer = 0n;
@@ -194,27 +191,25 @@ async function takeBack(
     refType: 'chain_event',
     refId: event.row,
     ledgerSeq: event.ledger,
-    note: params.reason.slice(0, 500),
+    note: cut(params.reason),
     legs: [
       { account: world, amount: -back },
       ...(customer && fromCustomer > 0n ? [{ account: customer, amount: -fromCustomer }] : []),
       ...(inSuspense !== 0n ? [{ account: suspense, amount: inSuspense }] : []),
     ],
   });
-  const unfunded: string[] = [];
   const spent = customer ? event.amount - fromCustomer : 0n;
-  let short = spent;
-  for (const { id, funded } of [...queued, ...signed]) {
-    const part = short < BigInt(funded) ? short : BigInt(funded);
-    if (part <= 0n) continue;
-    await tx.query('UPDATE withdrawals SET unfunded = unfunded + $2 WHERE id = $1', [
-      id,
-      part.toString(),
-    ]);
-    unfunded.push(id);
-    short -= part;
+  // It may be in any of those that are open.
+  if (customer && spent > 0n) {
+    await tx.query(
+      `UPDATE withdrawals SET unfunded = amount + fee
+        WHERE account_id = $1 AND status IN ('pending','submitted') AND unfunded < amount + fee`,
+      [customer],
+    );
   }
-  await markVoid(tx, tenantId, event, params, {
+  await setVoid(tx, event);
+  const unfunded = customer && spent > 0n ? await payoutsHeldBack(tx, customer) : [];
+  await recordVoid(tx, tenantId, event, params, {
     from_customer: fromCustomer.toString(),
     suspense: inSuspense.toString(),
     ...(unfunded.length > 0 && {
@@ -266,7 +261,7 @@ async function reopen(
     refType: 'chain_event',
     refId: event.row,
     ledgerSeq: event.ledger,
-    note: params.reason.slice(0, 500),
+    note: cut(params.reason),
     legs: [
       { account: world, amount: -event.amount },
       { account, amount: event.amount + fee },
@@ -274,7 +269,8 @@ async function reopen(
       ...(fromSuspense > 0n ? [{ account: suspense, amount: -fromSuspense }] : []),
     ],
   });
-  await markVoid(tx, tenantId, event, params, {
+  await setVoid(tx, event);
+  await recordVoid(tx, tenantId, event, params, {
     from_customer: '0',
     suspense: (-fromSuspense).toString(),
     reopened: true,
@@ -304,22 +300,23 @@ async function reopen(
       throw new LedgerError('invalid_request', `event ${madeIn} is another payout`);
     }
   }
-  const unfunded = madeIn ? [] : await unfund(tx, account, withdrawalId);
+  // What it would be paid out with may have been undone while it was not open.
+  const { rowCount: owes } = await tx.query(
+    `UPDATE withdrawals SET unfunded = amount + fee
+      WHERE id = $1 AND status IN ('pending','submitted') AND owed(account_id) > 0`,
+    [withdrawalId],
+  );
+  const unfunded = owes ? await payoutsHeldBack(tx, account) : [];
   const suspenseNow = -fromSuspense;
   return { fromCustomer: 0n, suspense: suspenseNow, unfunded, reopened: withdrawalId, madeIn };
 }
 
-/** What a payout would be paid out with may have been undone while it was not open. */
-async function unfund(tx: Tx, account: string, withdrawalId: string): Promise<string[]> {
-  const { rowCount } = await tx.query(
-    `UPDATE withdrawals w SET unfunded = GREATEST(w.unfunded, LEAST(d.short, w.amount + w.fee))
-       FROM (SELECT owed($1) - (SELECT COALESCE(sum(o.unfunded), 0) FROM withdrawals o
-                                 WHERE o.account_id = $1 AND o.id <> $2
-                                   AND o.status IN ('pending','submitted')) AS short) d
-      WHERE w.id = $2 AND d.short > 0`,
-    [account, withdrawalId],
-  );
-  return rowCount ? [withdrawalId] : [];
+/** Payouts that hold what their customer owes, and are not made because of that. */
+async function payoutsHeldBack(tx: Tx, account: string): Promise<string[]> {
+  const { rows } = await tx.query<{ payout: string }>('SELECT payout FROM payouts_held_back($1)', [
+    account,
+  ]);
+  return rows.map((r) => r.payout);
 }
 
 /**
@@ -380,7 +377,10 @@ const lockAccounts = (tx: Tx, accounts: string[]) =>
     accounts,
   ]);
 
-async function markVoid(
+const setVoid = (tx: Tx, event: BookedEvent) =>
+  tx.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [event.row]);
+
+async function recordVoid(
   tx: Tx,
   tenantId: string,
   event: BookedEvent,
@@ -388,7 +388,6 @@ async function markVoid(
   what: Record<string, unknown>,
 ): Promise<void> {
   const { eventId, direction } = event;
-  await tx.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [event.row]);
   await compareFrom(tx, tenantId, event);
   await capRequestedLedgers(tx, tenantId);
   const detail = {
@@ -555,7 +554,7 @@ export async function correctOpening(
     refType: 'asset',
     refId: asset.id,
     ledgerSeq: asset.openingLedger,
-    note: params.reason.slice(0, 500),
+    note: cut(params.reason),
     legs: [
       { account: world, amount: -difference },
       { account: suspense, amount: difference },

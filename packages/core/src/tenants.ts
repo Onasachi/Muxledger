@@ -5,7 +5,7 @@ import { audit } from './audit.js';
 import type { SecretBox } from './crypto.js';
 import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
-import { uuid } from './ids.js';
+import { isUuid, uuid } from './ids.js';
 import { enqueue } from './outbox.js';
 
 export interface Tenant {
@@ -58,7 +58,8 @@ export async function createTenant(
     account: string;
     operatorKeyRef?: string;
     startLedger: number;
-    /** The one it had, if this database has lost it. */
+    /** Those it had, if this database has lost it. */
+    id?: string;
     nonceKey?: Buffer;
     actor?: Actor;
   },
@@ -70,7 +71,10 @@ export async function createTenant(
   if (nonceKey.length !== NONCE_KEY_BYTES) {
     throw new LedgerError('invalid_request', `a nonce key has ${NONCE_KEY_BYTES} bytes`);
   }
-  const id = uuid();
+  const id = params.id ?? uuid();
+  if (!isUuid(id)) throw new LedgerError('invalid_request', 'not the ID of a business');
+  const { rowCount: taken } = await tx.query('SELECT 1 FROM tenants WHERE id = $1', [id]);
+  if (taken) throw new LedgerError('invalid_request', 'there is a business with this ID');
   const { rows } = await tx.query<TenantRow>(
     `INSERT INTO tenants (id, name, account_c, operator_key_ref, nonce_key)
      VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
@@ -79,15 +83,22 @@ export async function createTenant(
   await audit(tx, id, {
     actor: params.actor ?? 'system',
     action: 'tenant.created',
-    detail: { account: params.account, nonce_key: params.nonceKey ? 'given' : 'new' },
+    detail: {
+      account: params.account,
+      nonce_key: params.nonceKey ? 'given' : 'new',
+      ...(params.id !== undefined && { id: 'given' }),
+    },
   });
   await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
   for (const stream of ['main', 'unlisted']) {
+    // If it was there before, something may have been signed that this database does not know of.
+    const anew = params.nonceKey === undefined;
     await tx.query(
       `INSERT INTO ingest_cursor
-         (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at)
-       VALUES ($1, $2, $3, $4, $4, now())`,
-      [id, stream, endOfLedgerCursor(params.startLedger), params.startLedger],
+         (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at, unnoticed_by_signer,
+          unnoticed_by_comparer)
+       VALUES ($1, $2, $3, $4, $4, now(), $5, $5)`,
+      [id, stream, endOfLedgerCursor(params.startLedger), params.startLedger, !anew],
     );
   }
   return fromRow(rows[0]!);
