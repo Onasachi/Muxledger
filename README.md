@@ -4,7 +4,7 @@ Virtual accounts for Stellar smart accounts. One pooled smart account, one `W...
 customer, and a ledger that knows whose money is whose. Self-hosted: the business owns the account
 and the keys.
 
-> **Not audited, and not run on Mainnet yet.** Verified on a local Protocol 30 network. See
+> **Not audited, and not run on Mainnet yet.** Verified on a local Protocol 30 network, and on Testnet. See
 > [what was tested](docs/testing.md) and [what is left before Mainnet](docs/security.md#before-mainnet).
 
 Protocol 30 added muxed contract addresses: a contract address plus a 64-bit ID. The network puts the

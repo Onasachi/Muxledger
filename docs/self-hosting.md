@@ -105,6 +105,9 @@ muxledger account show CACCOUNT...
 Every line under `contracts` must say `of this build`. Anything else means that somebody else's code
 decides who can move the money.
 
+On Testnet contracts are archived after about a week, unless somebody asks for more:
+`muxledger account extend CACCOUNT...`.
+
 ## 5. Create the tenant
 
 ```sh
