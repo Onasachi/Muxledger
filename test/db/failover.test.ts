@@ -404,6 +404,20 @@ describe('a signature that was forgotten', () => {
     expect(await behind()).toEqual({ behind: String(tip + 5), known: true });
   });
 
+  it('is not dated by an RPC that stands still', async () => {
+    const s = await scene();
+    await replaceDatabase();
+    await as('withdrawals').query('SELECT notice_lineage($1)', [s.rpc.ledger]);
+    const known = async () =>
+      (await db.query<{ known: boolean }>('SELECT lineage_is_known() AS known')).rows[0]!.known;
+    s.rpc.ageMs = 600_000;
+    await compares(s);
+    expect(await known()).toBe(false);
+    s.rpc.ageMs = 1_000;
+    await compares(s);
+    expect(await known()).toBe(true);
+  });
+
   it('is nothing that a service could talk this database out of', async () => {
     for (const role of ['api', 'ingestor', 'webhooks'] as const) {
       await expect(as(role).query('SELECT notice_lineage(5)'), role).rejects.toThrow(

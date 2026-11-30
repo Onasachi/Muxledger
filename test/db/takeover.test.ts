@@ -2041,8 +2041,16 @@ describe('what is reported', () => {
           ORDER BY id DESC LIMIT 1`,
         [b.tenant.id, real.id],
       );
-      await db.tx((tx) => enqueue(tx, b.tenant.id, 'deposit.credited', rows[0]!.payload, real.id));
+      const repeat = (id: string, payload: Record<string, unknown>) =>
+        db.tx((tx) => enqueue(tx, b.tenant.id, 'deposit.credited', payload, id));
+      const name = await repeat(real.id, rows[0]!.payload);
+      expect(await repeat(real.id, rows[0]!.payload)).toBe(name);
       expect(await told(real.id), role).toHaveLength(2);
+      // Also if nobody has said anything else.
+      const other = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+      const first = await repeat(other.id, { event_id: other.id, customer_id: victim.id });
+      expect(await repeat(other.id, { customer_id: victim.id, event_id: other.id })).toBe(first);
+      expect(await told(other.id), role).toEqual([victim.id]);
     }
   });
 });
@@ -2364,7 +2372,7 @@ describe('the reconciler', () => {
       await as('reconciler').query(
         `INSERT INTO reconciliations (tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status,
                                       detail)
-         VALUES ($1, $2, $3, 1, 2, 'mismatch', $4)`,
+         VALUES ($1, $2, $3, 2, 1, 'mismatch', $4)`,
         [b.tenant.id, b.asset.id, b.ledger, detail],
       );
       // Something is wrong, and it is said.
