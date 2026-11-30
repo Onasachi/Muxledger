@@ -74,7 +74,8 @@ Described in [architecture.md](architecture.md). What matters for security:
   each other's operators.
 - **Whoever can write to the database is trusted** up to the on-chain limits. Each service has a role that can
   neither change nor remove an entry, nor switch off triggers, and that can do what that service does and
-  no more. Give nobody else a writing one.
+  no more. The rules go by who has connected, so services connect as these roles, not as members of them.
+  Give nobody else a writing one.
 - **Reconciliation sees the chain.** It proves that the pool holds what all customers together should
   own, and that every deposit was for the customer who was credited. What happens between customers, the
   chain does not know: transfers and assignments are as right as whoever asked for them.
@@ -112,5 +113,5 @@ service and its database role; an operator undoes the wrong thing; an old backup
 back; the operator key is used behind MuxLedger's back; admins try
 to lock the account. After each, the books must equal the chain.
 
-Seven reviews of the code by the same kind of author that wrote it found what is fixed here. Each of the last
-three found that what had come before was not enough. That is not an audit.
+Eight reviews of the code by the same kind of author that wrote it found what is fixed here. Each of the last
+four found that what had come before was not enough. That is not an audit.

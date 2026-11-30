@@ -121,6 +121,9 @@ The rule everything follows: **once a signature exists, only the chain decides.*
     +------------------------+
 ```
 
+(If the event never happened, because an RPC had made it up, somebody undoes it, and the payout is what it was
+before: `submitted` if a signature is out, `pending` if not.)
+
 1. `POST /v1/withdrawals` checks the available balance, places the hold and queues the
    payout, in one transaction.
 2. The worker checks whatever can be checked without giving out a signature: on-chain limits,

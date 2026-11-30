@@ -68,13 +68,19 @@ muxledger account extend C...  # contracts that are archived come back when used
    ```
 
    A customer who was credited pays it back as far as they still can; the rest is a negative balance in
-   suspense, and they owe it. The business is told (`event.voided`). Payouts that the customer could not
-   have afforded are named, and not made any more, until that is paid back. Cancel them (step 7). A payout
-   that never happened can be undone once its signature has expired, or if it was made somewhere else; its
-   amount comes back into suspense, and its fee stays with you until you give it back (`adjust`). If the
-   explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something was
-   undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
-   and step 5. A customer who had spent it is not credited twice.
+   suspense, and they owe it (`event owed`). Then payouts stop, whoever else has the money now. The business
+   is told (`event.voided`). Payouts that the customer could not have afforded are named, and not made any
+   more, until that is paid back. Cancel them (step 7).
+
+   A payout that was not made (`--direction out`) is open again, with its amount and its fee held, and is
+   made or fails like any other. If what it was really made in is known, and booked as something else, that
+   is booked as the payout.
+
+   If the explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something
+   was undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
+   and step 5. A customer who had spent it is not credited twice. Give others back what you have charged them
+   for it. Where no RPC has the ledger any more, both commands take your word, after you have looked on an
+   explorer: `--unverified yes`.
 5. If an event is missing (`not_in_books`), the RPC did not serve it, or served something else, which you
    have undone. Read again:
 
@@ -93,6 +99,9 @@ muxledger account extend C...  # contracts that are archived come back when used
    have just dealt with, say so: `--seen <time>`. It refuses while the books are wrong, and while more is
    promised to customers than there is: suspense is short of what was spent and never came. Somebody has to
    bear that (`adjust`), or you insist (`--despite-shortfall yes`), and whoever asks last is not paid.
+
+If an RPC has claimed ledgers that do not exist yet, things may wait for those: a command says that it waits
+until a ledger that is far ahead. `rewind`, through an RPC that is right, also says where the chain is.
 
 ### Events cannot be compared
 
@@ -147,7 +156,8 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 | `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                              |
 | `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                  |
 | `pending`   | nothing                                          | Paused, or the service does not run, or its money was undone (`event void`): cancel it                                               |
-| `pending`   | `money left on terms that fit this payout`       | It was made before it was known here. `withdrawal fail` says how to book it as what it is.                                           |
+| `pending`   | `was made, and is booked as something else`      | It was made before it was known here. Book the event that is named as what it is: `event settle`.                                    |
+| `pending`   | `the destination is not what it says it is`      | Somebody wrote to the database. Cancel it, and find out who.                                                                         |
 | `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                    |
 | `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or ingestion was far behind. It fails when nothing that was forgotten can be valid any more. |
 | `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                         |
@@ -172,8 +182,10 @@ it is not:
 muxledger withdrawal unpaid Acme <id> --reason "INC-15: not on the explorer"
 ```
 
-If another outflow has the same amount and destination, the command names it and wants to hear it
-from you: `--despite <event id>`. Then the payout is made again, unless you cancel it.
+If an outflow that is not explained has the same amount and destination, or has used the signature, the
+command names it and wants to hear it from you: `--despite <event id>`. Then the payout is made again,
+unless you cancel it, or it cannot be made any more. If it is certain that this is the payout, the command
+says so, and `muxledger event settle Acme <event id> --reason "INC-15"` books it as that.
 
 ### Ingestion stopped
 
@@ -301,8 +313,9 @@ muxledger adjust <tenant> --asset USDC --from <customer-id|suspense|fees> \
 ```
 
 It moves money inside the books only. It cannot create any, cannot overdraw a customer or fees, and
-cannot take from suspense what belongs to a deposit waiting there. It is recorded in `audit_log`,
-with who did it. There is no API for it, on purpose.
+cannot take from suspense what belongs to a deposit waiting there. What a customer pays into suspense settles
+what they owe for deposits that were undone, if they owe anything. It is recorded in `audit_log`, with who did
+it. There is no API for it, on purpose.
 
 ## Listing another asset
 

@@ -191,7 +191,8 @@ Node 22.12 or later, Postgres 15 or later. Run `migrate` as whoever owns the dat
 `muxledger_api`, `muxledger_ingestor`, `muxledger_withdrawals`, `muxledger_reconciler` and
 `muxledger_webhooks`, or everything in one process as `muxledger_app`. Create the roles
 (`CREATE ROLE muxledger_app LOGIN PASSWORD ...`), and `migrate` grants them what they need, every time it
-runs.
+runs. Services have to connect _as_ these roles: what each may say is decided by who has connected, so a role
+that was made a member of `muxledger_ingestor` can do more than `muxledger_ingestor` itself.
 
 ## Upgrading
 

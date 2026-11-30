@@ -49,9 +49,14 @@ leaves out what was paid since: it must not be paid again either.
 
 **Corrections** (`corrections.test.ts`): what operators undo, and what that leaves behind. **Ways out**
 (`ways-out.test.ts`): whatever an RPC got wrong, in whatever order the commands are used, they have to lead
-back to books that are right, and nobody is credited twice. **Chaos** (`chaos.test.ts`): random lies, and an
-operator who corrects things at random, rightly or wrongly. `verify` has to be content all the time, and in
-the end there has to be a way back. `CHAOS_RUNS=300` for a long one.
+back to books that are right, and nobody is credited twice. **Chaos** (`chaos.test.ts`): random lies, an
+operator who corrects things at random, rightly or wrongly, payouts that land together, and a chain that
+forgets. `verify` has to be content all the time, nothing may be paid twice, or given back after it was paid,
+in the end there has to be a way back, and no payout may be stuck. `CHAOS_RUNS=300` for a long one.
+**Thieves** (`thieves.test.ts`): an RPC that lies in their interest, and an operator who follows the runbook to
+the letter. They must not get more than they brought, and everybody else must have what is theirs in the end.
+**Commands** (`commands.test.ts`): the same commands as they are run, with one RPC that lies, one that does
+not, and an archive. **Crowd** (`crowd.test.ts`): everybody at once. Nobody may be in anybody's way for good.
 
 **Legitimate** (`legitimate.test.ts`): what happens on a chain, with the rights that each service has.
 Nothing may be refused.
