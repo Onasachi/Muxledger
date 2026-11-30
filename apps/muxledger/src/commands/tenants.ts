@@ -25,9 +25,14 @@ import {
 import { Reconciler } from '@muxledger/reconciler';
 import {
   assetContractId,
+  type ContractEvent,
+  decodeTokenEvent,
+  eventsBetween,
   formatAsset,
+  LedgerMetaSource,
   parseAsset,
   RpcClient,
+  RpcEventSource,
   readContractInstance,
   readTokenBalance,
   SAC_DECIMALS,
@@ -36,7 +41,7 @@ import { checkWebhookUrl } from '@muxledger/webhooks';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
 import { headers, read, required } from '../config.js';
-import type { RpcUse } from '../services.js';
+import { archiveOf, type RpcUse } from '../services.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 
 export function chain(use: RpcUse = 'live') {
@@ -66,6 +71,19 @@ export async function connect(use: RpcUse = 'live') {
     throw new UsageError(`the ${use} RPC is on "${passphrase}", not "${networkPassphrase}"`);
   }
   return { rpc, networkPassphrase };
+}
+
+export const archiveUse = () =>
+  archiveOf({
+    reconcile: read(process.env, 'RECONCILE_RPC_URL'),
+    backfill: read(process.env, 'BACKFILL_RPC_URL'),
+    reconcileBackfill: read(process.env, 'RECONCILE_BACKFILL_RPC_URL'),
+  });
+
+/** Where the reconciler looks for what its RPC has no more. */
+export async function archiveSource(): Promise<LedgerMetaSource | null> {
+  const use = archiveUse();
+  return use && new LedgerMetaSource({ rpc: (await connect(use)).rpc });
 }
 
 export const tenantCreate: Command = async (argv) => {
@@ -164,8 +182,21 @@ export const customerRestore: Command = async (argv) => {
   });
 };
 
+/**
+ * Lists a token. What the pool holds of it is the opening balance, and what happened before that is
+ * not read. If it has paid it out before, that may be what this database has lost: then it has to
+ * be listed as of an earlier ledger, and what happened since is read.
+ */
 export const assetAdd: Command = async (argv) => {
-  const { args } = parse(argv, {}, ['tenant', 'asset']);
+  const { options, args } = parse(
+    argv,
+    { 'as-of': { optional: true }, 'despite-payouts': { default: 'no' } },
+    ['tenant', 'asset'],
+  );
+  const asOf = options['as-of'] === undefined ? null : Number(options['as-of']);
+  if (asOf !== null && (!Number.isSafeInteger(asOf) || asOf < 1)) {
+    throw new UsageError('--as-of must be a ledger number');
+  }
   // What the pool holds already comes from where it will be compared with.
   const { rpc, networkPassphrase } = await connect('reconcile');
   const identity = parseAsset(args.asset);
@@ -181,6 +212,29 @@ export const assetAdd: Command = async (argv) => {
     await pinNetwork(db, networkPassphrase);
     const tenant = await findTenant(db, args.tenant);
     const balance = await readTokenBalance(rpc, contract, tenant.account, networkPassphrase);
+    const before = await movementsBefore(rpc, tenant.account, contract, {
+      after: asOf,
+      through: balance.ledger,
+    });
+    if (asOf === null && options['despite-payouts'] !== 'yes') {
+      const last = await lastPayout(before, tenant.account);
+      if (last) {
+        throw new UsageError(
+          `this pool has paid ${formatAsset(identity)} out before, last in ledger ${last.ledger}, ` +
+            `in ${last.txHash}. If this database was restored and has lost that: --as-of <a ledger ` +
+            'before what it has lost>, and what was paid since then is known. If the pool was used ' +
+            'for something else before: --despite-payouts yes',
+        );
+      }
+    }
+    if (asOf !== null) await assertReadable(asOf);
+    const opening =
+      asOf === null
+        ? { amount: balance.amount, ledger: balance.ledger }
+        : { amount: balance.amount - before.net, ledger: asOf };
+    if (opening.amount < 0n) {
+      throw new UsageError(`the pool cannot have held ${opening.amount} in ledger ${asOf}`);
+    }
     const asset = await db.tx((tx) =>
       createAsset(tx, {
         tenantId: tenant.id,
@@ -188,8 +242,8 @@ export const assetAdd: Command = async (argv) => {
         code: identity.code,
         issuer: identity.issuer,
         decimals: SAC_DECIMALS,
-        openingBalance: balance.amount,
-        openingLedger: balance.ledger,
+        openingBalance: opening.amount,
+        openingLedger: opening.ledger,
         actor: operator(),
       }),
     );
@@ -197,11 +251,84 @@ export const assetAdd: Command = async (argv) => {
       asset_id: asset.id,
       asset: formatAsset(identity),
       contract,
-      opening_balance: balance.amount,
-      opening_ledger: balance.ledger,
+      opening_balance: opening.amount,
+      opening_ledger: opening.ledger,
     });
   });
 };
+
+interface Before {
+  source: (ledger: number) => RpcEventSource | LedgerMetaSource;
+  /** What left the pool, the last one first. */
+  out: ContractEvent[];
+  net: bigint;
+}
+
+/** What happened to a token of the pool in ledgers that can be read. */
+async function movementsBefore(
+  rpc: RpcClient,
+  account: string,
+  token: string,
+  range: { after: number | null; through: number },
+): Promise<Before> {
+  const { oldestLedger } = await rpc.getHealth();
+  const live = new RpcEventSource({ rpc });
+  const { through } = range;
+  // (A little later than what it is about to forget.)
+  const after = range.after ?? Math.min(oldestLedger + 20, through);
+  if (range.after !== null && after >= through) {
+    throw new UsageError(`the chain is at ledger ${through}`);
+  }
+  const events: ContractEvent[] = [];
+  let reached = after;
+  const archive = after + 1 < oldestLedger ? await archiveSource() : null;
+  if (after + 1 < oldestLedger) {
+    if (!archive) {
+      throw new UsageError(
+        `RECONCILE_RPC_URL has ledgers from ${oldestLedger}; set RECONCILE_BACKFILL_RPC_URL`,
+      );
+    }
+    reached = Math.min(through, oldestLedger + 10);
+    events.push(...(await eventsBetween(archive, account, token, { after, through: reached })));
+  }
+  if (reached < through) {
+    events.push(...(await eventsBetween(live, account, token, { after: reached, through })));
+  }
+  let net = 0n;
+  const out: ContractEvent[] = [];
+  for (const event of events) {
+    const decoded = decodeTokenEvent(event.topics, event.data);
+    if (!decoded.ok) throw new UsageError(`event ${event.id} cannot be read`);
+    const { from, to, amount } = decoded.event;
+    if (to === account) net += amount;
+    if (from !== account) continue;
+    net -= amount;
+    out.unshift(event);
+  }
+  return { source: (ledger) => (ledger < oldestLedger && archive ? archive : live), out, net };
+}
+
+/** The last outflow that took a signature, or may have. */
+async function lastPayout(before: Before, account: string): Promise<ContractEvent | null> {
+  for (const event of before.out) {
+    const nonces = await before
+      .source(event.ledger)
+      .spentNonces(event.txHash, event.ledger, account)
+      .catch(() => null);
+    if (nonces === null || nonces.length > 0) return event;
+  }
+  return null;
+}
+
+/** Ingestion goes back there. */
+async function assertReadable(ledger: number): Promise<void> {
+  const { oldestLedger } = await (await connect()).rpc.getHealth();
+  if (ledger + 1 < oldestLedger && !read(process.env, 'BACKFILL_RPC_URL')) {
+    throw new UsageError(
+      `the RPC only has ledgers from ${oldestLedger}; set BACKFILL_RPC_URL to read earlier ones`,
+    );
+  }
+}
 
 /** Corrects an opening balance that was wrong from the beginning. */
 export const assetCorrectOpening: Command = async (argv) => {

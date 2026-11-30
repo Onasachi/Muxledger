@@ -8,6 +8,7 @@ import {
   adjust,
   assignSuspense,
   beginAttempt,
+  bookedElsewhere,
   type Customer,
   checkInvariants,
   closeDeadAttempt,
@@ -17,6 +18,7 @@ import {
   declareUnpaid,
   eventsToCome,
   failWithdrawal,
+  getBookedEvent,
   getCursor,
   getWithdrawal,
   LedgerError,
@@ -238,9 +240,15 @@ class Chaos {
 
   async undo(eventId: string, direction: 'in' | 'out') {
     const { b } = this;
-    return this.maybe(`undo ${direction}`, () =>
-      db.tx((tx) => voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'x', actor: 'x' })),
-    );
+    const booked = await getBookedEvent(db, b.tenant.id, eventId, direction);
+    const elsewhere =
+      booked?.withdrawalId &&
+      (await bookedElsewhere(db, await getWithdrawal(db, b.tenant.id, booked.withdrawalId)));
+    // The chain is asked about that as well.
+    const madeIn = (await this.bookings()).find((r) => r.eventId === elsewhere && r.right)?.eventId;
+    if (madeIn) this.count('made elsewhere');
+    const which = { eventId, direction, reason: 'x', actor: 'x', madeIn: madeIn ?? null };
+    return this.maybe(`undo ${direction}`, () => db.tx((tx) => voidEvent(tx, b.tenant.id, which)));
   }
 
   reinstate(r: { eventId: string; direction: 'in' | 'out'; row: string }) {

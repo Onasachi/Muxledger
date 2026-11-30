@@ -250,6 +250,8 @@ services:
       RECONCILE_BACKFILL_RPC_URL: ${RECONCILE_BACKFILL_RPC_URL:-}
       RECONCILE_BACKFILL_RPC_HEADERS: ${RECONCILE_BACKFILL_RPC_HEADERS:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
+      # Who it was, for the audit log.
+      MUXLEDGER_OPERATOR: ${MUXLEDGER_OPERATOR:-${USER:-}}
     networks: [data, out]
     depends_on: *after-migration
 

@@ -189,6 +189,24 @@ export async function findEvent(
   }
 }
 
+/** Events of an account's balance of a token, after one ledger and up to another. */
+export async function eventsBetween(
+  source: EventSource,
+  account: string,
+  token: string,
+  range: { after: number; through: number },
+): Promise<ContractEvent[]> {
+  const filters = balanceEventFilters(account, [token]);
+  const events: ContractEvent[] = [];
+  for (let cursor = endOfLedgerCursor(range.after); ; ) {
+    const page = await source.read(cursor, filters);
+    events.push(...page.events.filter((e) => e.ledger > range.after && e.ledger <= range.through));
+    if (page.scannedThrough >= range.through) return events;
+    if (page.cursor === cursor) throw new RpcBehindError(range.through, page.latestLedger);
+    cursor = page.cursor;
+  }
+}
+
 export function parseRawEvent(raw: RawEvent): ContractEvent {
   const { op, event, ledger } = parseEventId(raw.id);
   // What one contract emits must not stop us from reading what others do. An event that

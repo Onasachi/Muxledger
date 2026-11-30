@@ -9,7 +9,6 @@ import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { ledgerTotalAt } from './reconciliation.js';
 import { getTenant, pauseWithdrawals } from './tenants.js';
-import { bookedElsewhere, getWithdrawal } from './withdrawals.js';
 
 export interface BookedEvent {
   row: string;
@@ -108,13 +107,22 @@ export interface Voided {
  * A customer who was credited pays it back as far as they still can. The rest stays in
  * suspense, for somebody to decide who bears it, and payouts stop until then. Payouts of that
  * customer which it would have been paid out with are not signed any more. A payout that was
- * not made after all is open again, and becomes what any open payout becomes. (What it was
- * really made in may be booked already, as something else.)
+ * not made after all is open again, and becomes what any open payout becomes.
  */
 export async function voidEvent(
   tx: Tx,
   tenantId: string,
-  params: { eventId: string; direction: 'in' | 'out'; reason: string; actor: Actor },
+  params: {
+    eventId: string;
+    direction: 'in' | 'out';
+    reason: string;
+    actor: Actor;
+    /**
+     * For a payout: the event that it was really made in, which is booked as something else. The
+     * chain has been asked about that as well.
+     */
+    madeIn?: string | null;
+  },
 ): Promise<Voided> {
   const { eventId, direction } = params;
   await tx.query(
@@ -228,7 +236,7 @@ async function reopen(
   tenantId: string,
   event: BookedEvent,
   withdrawalId: string,
-  params: { reason: string; actor: Actor },
+  params: { reason: string; actor: Actor; madeIn?: string | null },
 ): Promise<Voided> {
   const { rows } = await tx.query<{ status: string; account_id: string; fee: string }>(
     'SELECT status, account_id, fee FROM withdrawals WHERE id = $1 FOR UPDATE',
@@ -282,8 +290,14 @@ async function reopen(
       WHERE id = $1`,
     [withdrawalId, signed ? 'submitted' : 'pending'],
   );
-  const madeIn = await bookedElsewhere(tx, await getWithdrawal(tx, tenantId, withdrawalId));
-  if (madeIn) await bookAsPayout(tx, tenantId, { ...params, eventId: madeIn });
+  const madeIn = params.madeIn ?? null;
+  if (madeIn) {
+    const { reason, actor } = params;
+    const payout = await bookAsPayout(tx, tenantId, { eventId: madeIn, reason, actor });
+    if (payout !== withdrawalId) {
+      throw new LedgerError('invalid_request', `event ${madeIn} is another payout`);
+    }
+  }
   const unfunded = madeIn ? [] : await unfund(tx, account, withdrawalId);
   const suspenseNow = -fromSuspense;
   return { fromCustomer: 0n, suspense: suspenseNow, unfunded, reopened: withdrawalId, madeIn };
@@ -369,14 +383,7 @@ async function markVoid(
 ): Promise<void> {
   const { eventId, direction } = event;
   await tx.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [event.row]);
-  const { rows: asset } = await tx.query<{ opening_ledger: string }>(
-    'SELECT opening_ledger FROM assets WHERE id = $1',
-    [event.assetId],
-  );
-  // (What is in the opening balance is in no comparison.)
-  if (event.ledger > Number(asset[0]!.opening_ledger)) {
-    await compareAgain(tx, tenantId, event.ledger - 1, event.assetId);
-  }
+  await compareFrom(tx, tenantId, event);
   await capRequestedLedgers(tx, tenantId);
   const detail = {
     reason: params.reason,
@@ -396,6 +403,17 @@ async function markVoid(
   });
   // Nobody was told of what was ignored.
   if (event.status !== 'ignored') await announce(tx, tenantId, event, detail);
+}
+
+/** Its ledger is compared again, and what comes after it. */
+async function compareFrom(tx: Tx, tenantId: string, event: BookedEvent): Promise<void> {
+  const { rows } = await tx.query<{ opening_ledger: string }>(
+    'SELECT opening_ledger FROM assets WHERE id = $1',
+    [event.assetId],
+  );
+  // (What is in the opening balance is in no comparison.)
+  if (event.ledger <= Number(rows[0]!.opening_ledger)) return;
+  await compareAgain(tx, tenantId, event.ledger - 1, event.assetId);
 }
 
 /** Whoever was told that something happened is told that it did not. */
@@ -458,7 +476,7 @@ export async function reinstateEvent(
   const event = bookings.find((b) => params.row === undefined || b.row === params.row);
   if (!event) throw new LedgerError('invalid_request', 'no such event, or it was not undone');
   await tx.query('UPDATE chain_events SET void_lifted = true WHERE id = $1', [event.row]);
-  await compareAgain(tx, tenantId, event.ledger - 1, event.assetId);
+  await compareFrom(tx, tenantId, event);
   await audit(tx, tenantId, {
     actor,
     action: 'event.reinstated',

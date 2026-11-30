@@ -6,10 +6,12 @@ import {
   adjust,
   assignSuspense,
   bookAsPayout,
+  bookedElsewhere,
   type Customer,
   checkInvariants,
   type Database,
   failWithdrawal,
+  getBookedEvent,
   getCursor,
   getWithdrawal,
   LedgerError,
@@ -42,6 +44,8 @@ afterAll(() => drop());
 
 const SECONDS = Number(process.env['CROWD_SECONDS'] ?? 15);
 const TTL = 10;
+/** Otherwise this says little. */
+const NEEDED = ['transfer', 'payout', 'worker', 'lands', 'undo', 'reinstate'];
 
 const n = (max: number) => Math.floor(Math.random() * max);
 const pick = <T>(list: T[]): T | undefined => list[n(list.length)];
@@ -81,10 +85,13 @@ it('everybody at once', async () => {
   const logged = new Map<string, number>();
   const count = (map: Map<string, number>, what: string) => map.set(what, (map.get(what) ?? 0) + 1);
   const until = Date.now() + SECONDS * 1_000;
+  // On a machine that is busy, a little longer.
+  const enough = () => NEEDED.every((what) => (done.get(what) ?? 0) > 5);
+  const goesOn = () => Date.now() < until || (!enough() && Date.now() < until + 120_000);
   // Operators are wrong only at times. Otherwise nothing would ever be proven, or paid.
   const wild = () => Math.floor((until - Date.now()) / 1_500) % 3 === 0;
   const loop = async (name: string, pause: number, work: () => Promise<unknown> | undefined) => {
-    while (Date.now() < until) {
+    while (goesOn()) {
       try {
         const result = await work();
         if (result !== undefined) count(done, name);
@@ -193,8 +200,12 @@ it('everybody at once', async () => {
         if (!wild()) return;
         const e = await event(`status <> 'void'`);
         if (!e) return;
-        const which = { eventId: e.event_id, direction: e.direction, ...said };
-        return db.tx((tx) => voidEvent(tx, b.tenant.id, which));
+        const booked = await getBookedEvent(db, b.tenant.id, e.event_id, e.direction);
+        const payout = booked?.withdrawalId;
+        const madeIn =
+          payout && (await bookedElsewhere(db, await getWithdrawal(db, b.tenant.id, payout)));
+        const which = { eventId: e.event_id, direction: e.direction, madeIn: madeIn || null };
+        return db.tx((tx) => voidEvent(tx, b.tenant.id, { ...which, ...said }));
       }),
     ),
     loop('reinstate', 25, async () => {
@@ -271,7 +282,5 @@ it('everybody at once', async () => {
   expect(confirmed.map((r) => r.nonce).sort()).toEqual(made.sort());
 
   expect(Object.fromEntries(errors)).toEqual({});
-  for (const what of ['transfer', 'payout', 'worker', 'lands', 'undo', 'reinstate']) {
-    expect(done.get(what), what).toBeGreaterThan(5);
-  }
+  for (const what of NEEDED) expect(done.get(what), what).toBeGreaterThan(5);
 }, 300_000);

@@ -58,6 +58,12 @@ const lost = () => {
 const pending = () => ({ status: 'PENDING', hash: '', latestLedger: 1 });
 const landed = () => ({ status: 'SUCCESS', ledger: 77, latestLedger: 78 });
 const nowhere = () => ({ status: 'NOT_FOUND', latestLedger: 78 });
+/** One answer after the other, and the last again and again. */
+const then = (...list: (() => object)[]) => {
+  let i = 0;
+  return () => list[Math.min(i++, list.length - 1)]!();
+};
+const at = (latestLedger: number) => () => ({ status: 'NOT_FOUND', latestLedger });
 
 describe('a payment from the pay page', () => {
   it('is reported when it happened', async () => {
@@ -76,6 +82,15 @@ describe('a payment from the pay page', () => {
     expect(await submitPayment(info, signed)).toEqual({ hash, ledger: 77 });
   });
 
+  it('is found although the second copy was refused before the node had the ledger', async () => {
+    const { signed, hash } = payment();
+    answers = {
+      sendTransaction: () => ({ status: 'ERROR', hash, latestLedger: 77 }),
+      getTransaction: then(at(77), at(77), at(78), landed),
+    };
+    expect(await submitPayment(info, signed)).toEqual({ hash, ledger: 77 });
+  });
+
   it('is found although nobody answered when it was sent', async () => {
     const { signed, hash } = payment();
     answers = { sendTransaction: lost, getTransaction: landed };
@@ -86,6 +101,7 @@ describe('a payment from the pay page', () => {
     ['nobody answers', lost, lost],
     ['it is not found in time', pending, nowhere],
     ['it is refused and nobody can say more', () => ({ status: 'ERROR' }), lost],
+    ['it is refused and the node stands still', () => ({ status: 'ERROR' }), nowhere],
   ])(
     'is never said not to have been sent when %s',
     async (_, send, look) => {
@@ -100,8 +116,11 @@ describe('a payment from the pay page', () => {
 
   it('is said not to have been sent when that is certain', async () => {
     const { signed } = payment();
-    answers = { sendTransaction: () => ({ status: 'ERROR' }), getTransaction: nowhere };
-    await expect(submitPayment(info, signed)).rejects.toThrow('Nothing was sent');
+    answers = {
+      sendTransaction: () => ({ status: 'ERROR' }),
+      getTransaction: then(at(77), lost, at(78), at(79)),
+    };
+    await expect(submitPayment(info, signed)).rejects.toThrow('refused this transaction');
     answers = {
       sendTransaction: pending,
       getTransaction: () => ({ status: 'FAILED', latestLedger: 1 }),

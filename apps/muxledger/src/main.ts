@@ -28,7 +28,7 @@ Set up a business
   tenant create --name N --account C.. [--operator-key REF]
   tenant list
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
-  asset add <tenant> <native|CODE:ISSUER>
+  asset add <tenant> <native|CODE:ISSUER> [--as-of LEDGER] [--despite-payouts yes]
   asset list|enable|disable ...
   asset correct-opening <tenant> <asset> --reason R
   key create <tenant> --name N --scopes read,write,withdraw [--expires-days D]
@@ -41,7 +41,7 @@ Operate
   reconcile <tenant>                  compare books and chain now
   rewind <tenant> --to-ledger N --reason R
                                       read ledgers again, to book events an RPC left out
-  adjust <tenant> --asset A --from F --to T --amount N --reason R [--key K]
+  adjust <tenant> --asset A --from F --to T --amount N --reason R [--key K] [--for EVENT_ID]
                                       correct the books (customer ID, fees or suspense); once per key
   outflows <tenant> [--limit N]       money that left without being a payout of ours
   event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
@@ -50,14 +50,14 @@ Operate
                                       take that back, if the chain has the event after all
   event settle <tenant> <event-id> --reason R [--unverified yes]
                                       book money that left as the payout that it was
-  event owed <tenant>                 who had spent what was undone, and has not paid it back
+  event losses <tenant>               what was lost, and nobody has borne so far
   event accept <tenant> --asset A --through-ledger N --reason R
                                       events were booked right, in ledgers that no RPC has any more
   customer restore <tenant> --ref R --address W..
                                       bring back a customer that the database has lost
   withdrawals pause <tenant> --reason R
   withdrawals resume <tenant> --seen TIME [--despite-mismatch yes] [--despite-shortfall yes]
-  withdrawal fail <tenant> <id> --reason R
+  withdrawal fail <tenant> <id> --reason R [--despite EVENT_ID]...
   withdrawal unpaid <tenant> <id> --reason R [--despite EVENT_ID]...
                                       an expired signature was never used (when the chain has forgotten)
 
@@ -83,7 +83,7 @@ const COMMANDS: Record<string, Command> = {
   'event void': ops.eventVoid,
   'event reinstate': ops.eventReinstate,
   'event settle': ops.eventSettle,
-  'event owed': ops.eventOwed,
+  'event losses': ops.eventLosses,
   'event accept': ops.eventAccept,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,

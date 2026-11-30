@@ -6,6 +6,7 @@
  */
 import {
   adjust,
+  bookedElsewhere,
   type Customer,
   checkInvariants,
   customerBalances,
@@ -307,7 +308,11 @@ class Robbery {
         (direction === 'in' || nonces(e.spentNonces) === nonces(booked!.spentNonces));
       if (right) continue;
       before = Math.min(before, booked!.ledger - 1);
-      const which = { eventId, direction, reason: 'x', actor: 'cli:ops' } as const;
+      const elsewhere =
+        booked!.withdrawalId &&
+        (await bookedElsewhere(db, await getWithdrawal(db, b.tenant.id, booked!.withdrawalId)));
+      const madeIn = honest.events.some((x) => x.id === elsewhere) ? elsewhere : null;
+      const which = { eventId, direction, reason: 'x', actor: 'cli:ops', madeIn } as const;
       const undone = await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
       const what = undone.madeIn
         ? 'was made elsewhere'
@@ -330,7 +335,8 @@ it('thieves get no more than they brought, and everybody else has what is theirs
       await open();
     }
     const seed = SEED * 1_000 + run;
-    const s = await scene(db, 5_000n);
+    // What the pool held when its asset was listed is there as well, and bears nothing by itself.
+    const s = await scene(db, 5_000n, run % 2 === 0 ? 0n : 3_000n);
     const { b } = s;
     const thieves = [s.thief, await b.customer(), await b.customer()];
     const victims = [s.victim, await b.customer()];

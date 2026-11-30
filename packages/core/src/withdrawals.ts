@@ -1,4 +1,9 @@
-import { InvalidAddressError, parseAddress, payoutNonce } from '@muxledger/stellar';
+import {
+  InvalidAddressError,
+  type ParsedAddress,
+  parseAddress,
+  payoutNonce,
+} from '@muxledger/stellar';
 import { assertEnabled, resolveAsset } from './assets.js';
 import { type Actor, audit } from './audit.js';
 import { MAX_APART, newsOf } from './chain.js';
@@ -207,7 +212,7 @@ export async function spentBy(
 ): Promise<{ tx_hash: string; ledger: number; event_id: string } | null> {
   const { rows } = await db.query<{ tx_hash: string; ledger_seq: string; event_id: string }>(
     `SELECT tx_hash, ledger_seq, event_id FROM chain_events
-      WHERE tenant_id = $1 AND status = 'unexpected' AND $2::bigint = ANY(spent_nonces)
+      WHERE tenant_id = $1 AND status = 'unexpected' AND spent_nonces @> ARRAY[$2::bigint]
         AND event_id <> ALL($3)
       ORDER BY id LIMIT 1`,
     [tenantId, nonce.toString(), despite],
@@ -225,14 +230,20 @@ export type Elsewhere =
   /** In this transaction, on something else. */
   | { tx_hash: string };
 
-/** Whether the nonce of a payout was spent on something else. Then it cannot be made any more. */
+/**
+ * Whether the nonce of a payout was spent on something else. Then it cannot be made any more.
+ *
+ * @param despite event IDs that a human has looked into
+ */
 export async function spentElsewhere(
   db: Queryable,
   withdrawal: Pick<
     Withdrawal,
     'tenantId' | 'assetId' | 'nonce' | 'amount' | 'destination' | 'destinationBase'
   >,
+  despite: string[] = [],
 ): Promise<Elsewhere> {
+  const pays = addressOf(withdrawal.destination);
   const { rows } = await db.query<{
     event_id: string;
     tx_hash: string;
@@ -248,7 +259,8 @@ export async function spentElsewhere(
             -- This one, and those of the asset that the payout is of: it may be among them.
             e.ledger_seq <= LEAST(a.ledger_seq, own.ledger_seq) AS compared
        FROM (SELECT * FROM chain_events
-              WHERE tenant_id = $1 AND status = 'unexpected' AND $2::bigint = ANY(spent_nonces)
+              WHERE tenant_id = $1 AND status = 'unexpected' AND spent_nonces @> ARRAY[$2::bigint]
+                AND event_id <> ALL($7)
              -- Found by that, however many there are of an asset.
              OFFSET 0) e
        JOIN assets s ON s.id = e.asset_id
@@ -261,21 +273,24 @@ export async function spentElsewhere(
       withdrawal.assetId,
       withdrawal.amount.toString(),
       withdrawal.destinationBase,
-      muxedIdOf(withdrawal.destination)?.toString() ?? null,
+      pays?.muxedId?.toString() ?? null,
+      despite,
     ],
   );
   if (!rows[0]) return 'no';
-  const payout = rows.find((r) => r.fits);
+  // (What has no destination pays nobody.)
+  const payout = pays && rows.find((r) => r.fits);
   if (payout) return { fits: payout.event_id };
   return rows.every((r) => r.compared) ? { tx_hash: rows[0].tx_hash } : 'unproven';
 }
 
-function muxedIdOf(destination: string): bigint | null {
+/** Null for what is none: whoever wrote that did not ask the API, and nothing is signed for it. */
+export function addressOf(destination: string): ParsedAddress | null {
   try {
-    return parseAddress(destination).muxedId;
+    return parseAddress(destination);
   } catch (error) {
     if (!(error instanceof InvalidAddressError)) throw error;
-    return null; // Whoever wrote that did not ask the API, and nothing is signed for it.
+    return null;
   }
 }
 
@@ -628,7 +643,7 @@ export async function recordOutcome(
 ): Promise<void> {
   await db.query(
     `UPDATE withdrawal_attempts SET
-       submissions = submissions + 1, submitted_at = now(), outcome = $2, error = $3,
+       submissions = LEAST(submissions, 1000000) + 1, submitted_at = now(), outcome = $2, error = $3,
        handed_over = handed_over OR $2 <> 'unavailable',
        tx_hash = COALESCE($4, tx_hash), reference = COALESCE($5, reference)
      WHERE id = $1`,
@@ -715,12 +730,17 @@ export async function closeDeadAttempt(
     [withdrawal.id],
   );
   if (rows[0]?.status !== 'submitted') return false;
-  const { rowCount } = await tx.query(
-    `UPDATE withdrawal_attempts
-        SET state = 'dead', closed_at = now(), unspent_ledger = $2, declared_by = $3
-      WHERE id = $1 AND state = 'live'`,
-    [attempt.id, 'ledger' in unspent ? unspent.ledger : null, human?.declaredBy ?? null],
-  );
+  const { rowCount } = human
+    ? await tx.query(
+        `UPDATE withdrawal_attempts SET state = 'dead', closed_at = now(), declared_by = $2
+          WHERE id = $1 AND state = 'live'`,
+        [attempt.id, human.declaredBy],
+      )
+    : await tx.query(
+        `UPDATE withdrawal_attempts SET state = 'dead', closed_at = now(), unspent_ledger = $2
+          WHERE id = $1 AND state = 'live'`,
+        [attempt.id, 'ledger' in unspent ? unspent.ledger : null],
+      );
   if (!rowCount) return false;
   await tx.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [withdrawal.id]);
   return true;
@@ -728,8 +748,11 @@ export async function closeDeadAttempt(
 
 /** How it is known that a payout which is not signed was not made, and will not be. */
 export type Unmade =
-  /** The chain was asked at this ledger, and had not seen its nonce. */
-  | { unspentAt: number; signatureLedgers: number }
+  /**
+   * The chain was asked at this ledger, and had not seen its nonce. (A human has looked into these
+   * events, which are said to have spent it.)
+   */
+  | { unspentAt: number; signatureLedgers: number; despite?: string[] }
   /** Its nonce was spent on something else. */
   | 'spent_elsewhere';
 
@@ -824,11 +847,11 @@ async function mayHaveBeenMade(
   const { rows } = await tx.query<{
     behind_ledger: string | null;
     known: boolean;
-    longest: number;
+    longest: string;
   }>(
     `SELECT c.behind_ledger, lineage_is_known() AS known,
             -- Of the latest, so that it does not become slower with time.
-            (SELECT COALESCE(max(a.expiration_ledger - a.signed_ledger), 0)::int
+            (SELECT COALESCE(max(a.expiration_ledger - a.signed_ledger), 0)
                FROM (SELECT id FROM withdrawals WHERE tenant_id = $1
                       ORDER BY created_at DESC LIMIT 500) w
                JOIN withdrawal_attempts a ON a.withdrawal_id = w.id AND a.func_xdr <> ''
@@ -839,9 +862,9 @@ async function mayHaveBeenMade(
   );
   const { behind_ledger: behind, known, longest } = rows[0]!;
   if (!known) return 'replaced';
-  if ((await spentElsewhere(tx, withdrawal)) !== 'no') return 'unproven';
-  const until =
-    behind === null ? 0 : Number(behind) + Math.max(longest, unmade.signatureLedgers) + MAX_APART;
+  if ((await spentElsewhere(tx, withdrawal, unmade.despite)) !== 'no') return 'unproven';
+  const valid = Math.max(Number(longest), unmade.signatureLedgers);
+  const until = behind === null ? 0 : Number(behind) + valid + MAX_APART;
   if (unmade.unspentAt < until) return { until };
   const proven = await booksProven(tx, withdrawal, unmade.unspentAt - PROVEN_WITHIN);
   return proven ? null : 'unproven';

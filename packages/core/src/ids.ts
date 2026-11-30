@@ -21,16 +21,10 @@ export function derivedUuid(...identity: string[]): string {
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
-/** Webhook event ID: `evt_` and a ULID. */
-export function eventId(now = Date.now()): string {
-  let time = '';
-  for (let t = now, i = 0; i < 10; i++, t = Math.floor(t / 32)) time = CROCKFORD[t % 32] + time;
-  return `evt_${time}${crockford(randomBytes(16))}`;
-}
-
 /**
  * Webhook event ID of something that has an identity of its own. A database that was
- * restored reports it again, and receivers have to recognise it.
+ * restored reports it again, and receivers have to recognise it. (In the database it is
+ * `event_name`, which names everything that is reported.)
  */
 export function derivedEventId(...identity: string[]): string {
   return `evt_${crockford(createHash('sha256').update(identity.join('\0')).digest().subarray(0, 26))}`;

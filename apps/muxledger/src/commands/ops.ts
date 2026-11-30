@@ -4,6 +4,7 @@ import {
   audit,
   type BookedEvent,
   bookAsPayout,
+  bookedElsewhere,
   booksDigest,
   checkInvariants,
   comparedThrough,
@@ -15,7 +16,7 @@ import {
   latestReconciliations,
   listAssets,
   listBookings,
-  listDebts,
+  listLosses,
   listTenants,
   listUnexpectedOutflows,
   MAX_APART,
@@ -38,7 +39,6 @@ import {
   type EventSource,
   EventWindowExpiredError,
   findEvent,
-  LedgerMetaSource,
   RpcEventSource,
   readContextRules,
   readContractInstance,
@@ -51,10 +51,10 @@ import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
 import { loadConfig, migrationsDir, read, required } from '../config.js';
-import { archiveOf, rpcFor } from '../services.js';
+import { rpcFor } from '../services.js';
 import { resolveSigner } from '../signers.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
-import { connect } from './tenants.js';
+import { archiveSource, archiveUse, connect } from './tenants.js';
 
 export const migrate: Command = async (argv) => {
   parse(argv, {}, []);
@@ -118,7 +118,15 @@ export const reconcile: Command = async (argv) => {
 export const adjustBooks: Command = async (argv) => {
   const { options, args } = parse(
     argv,
-    { asset: {}, from: {}, to: {}, amount: {}, reason: {}, key: { optional: true } },
+    {
+      asset: {},
+      from: {},
+      to: {},
+      amount: {},
+      reason: {},
+      key: { optional: true },
+      for: { optional: true },
+    },
     ['tenant'],
   );
   await withDatabase(async (db) => {
@@ -134,6 +142,7 @@ export const adjustBooks: Command = async (argv) => {
           reason: options.reason,
           actor: operator(),
           ...(options.key && { key: options.key }),
+          ...(options.for && { for: options.for }),
         }),
       ),
     );
@@ -209,29 +218,19 @@ async function chainTip(): Promise<number> {
   return Math.max(live, other);
 }
 
-const archiveUse = () =>
-  archiveOf({
-    reconcile: read(process.env, 'RECONCILE_RPC_URL'),
-    backfill: read(process.env, 'BACKFILL_RPC_URL'),
-    reconcileBackfill: read(process.env, 'RECONCILE_BACKFILL_RPC_URL'),
-  });
-
-/** Where the reconciler looks for what its RPC has no more. */
-async function archiveSource(): Promise<LedgerMetaSource | null> {
-  const use = archiveUse();
-  return use && new LedgerMetaSource({ rpc: (await connect(use)).rpc });
-}
-
-/** What the chain has in the place of an event that was booked. */
+/**
+ * What the chain has in the place of an event that was booked. What it spent is part of it:
+ * nobody may know that any more.
+ */
 async function lookUp(
   tenant: Tenant,
   booked: BookedEvent,
-): Promise<'same' | 'other' | 'other_nonces' | 'nothing'> {
+): Promise<'same' | 'other' | 'unknown_nonces' | 'nothing'> {
   const { rpc } = await connect('reconcile');
   const health = await rpc.getHealth();
   if (booked.ledger > health.latestLedger + MAX_APART) {
     const closed = closeTime(health.latestLedgerCloseTime);
-    if (closed && Date.now() - closed.getTime() > MAX_AGE_MS) {
+    if (!closed || Date.now() - closed.getTime() > MAX_AGE_MS) {
       throw new UsageError(`RECONCILE_RPC_URL is stuck at ledger ${health.latestLedger}`);
     }
     return 'nothing'; // that ledger has not come yet
@@ -262,10 +261,21 @@ async function lookUp(
     decoded.event.toMuxedId === booked.toMuxedId;
   if (!same) return 'other';
   if (booked.direction === 'in' || !booked.spentNonces) return 'same';
-  const nonces = await source.spentNonces(booked.txHash, booked.ledger, tenant.account);
+  const spent = (from: EventSource) =>
+    from.spentNonces(booked.txHash, booked.ledger, tenant.account).catch(() => null);
+  let nonces = await spent(source);
+  if (!nonces) {
+    const archive = await archiveSource();
+    nonces = archive && (await spent(archive));
+  }
+  if (!nonces) return 'unknown_nonces';
   const set = (list: bigint[]) => [...new Set(list)].sort().join();
-  return nonces && set(nonces) !== set(booked.spentNonces) ? 'other_nonces' : 'same';
+  return set(nonces) === set(booked.spentNonces) ? 'same' : 'other';
 }
+
+const NONCES_UNKNOWN =
+  'the chain has this event, but nobody can say any more what it spent; set ' +
+  'RECONCILE_BACKFILL_RPC_URL, or look it up, and say --unverified yes';
 
 const signatureLedgers = () => Number(read(process.env, 'WITHDRAWAL_AUTH_TTL_LEDGERS') ?? 60);
 
@@ -297,14 +307,29 @@ export const eventVoid: Command = async (argv) => {
       if (found === 'same') {
         throw new UsageError('the chain has this event, so it cannot be undone');
       }
+      if (found === 'unknown_nonces') throw new UsageError(NONCES_UNKNOWN);
       if (found !== 'nothing') {
         notes.push(
           `the chain has something else there; rewind to ledger ${booked.ledger - 1} to book it`,
         );
       }
     }
+    // What it was really made in may be booked already, as something else.
+    const elsewhere =
+      booked.withdrawalId &&
+      (await bookedElsewhere(db, await getWithdrawal(db, tenant.id, booked.withdrawalId)));
+    const candidate = elsewhere && (await getBookedEvent(db, tenant.id, elsewhere, 'out'));
+    // (Whoever cannot say is no reason not to undo this one.)
+    const there = candidate && (await lookUp(tenant, candidate).catch(() => null));
+    const madeIn = there === 'same' ? elsewhere : null;
+    if (elsewhere && !madeIn) {
+      notes.push(
+        `event ${elsewhere} looks like this payout, but the chain does not say so: undo it as well, ` +
+          'or see event settle',
+      );
+    }
     const moved = await db.tx((tx) =>
-      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator() }),
+      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator(), madeIn }),
     );
     if (moved.madeIn) {
       notes.push(`its payout was made in event ${moved.madeIn}, which is booked as that now`);
@@ -380,7 +405,9 @@ export const eventSettle: Command = async (argv) => {
     const tenant = await findTenant(db, args.tenant);
     const booked = await getBookedEvent(db, tenant.id, eventId, 'out');
     if (!booked) throw new UsageError('no such event');
-    if (options.unverified !== 'yes' && (await lookUp(tenant, booked)) !== 'same') {
+    const found = options.unverified === 'yes' ? 'same' : await lookUp(tenant, booked);
+    if (found === 'unknown_nonces') throw new UsageError(NONCES_UNKNOWN);
+    if (found !== 'same') {
       throw new UsageError('the chain does not have this event as it was booked');
     }
     const payout = await db.tx((tx) =>
@@ -390,11 +417,11 @@ export const eventSettle: Command = async (argv) => {
   });
 };
 
-/** Who owes what they had spent of deposits that were undone. */
-export const eventOwed: Command = async (argv) => {
+/** What was lost and nobody has borne: what was spent of what never came, and what just left. */
+export const eventLosses: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
   await withDatabase(async (db) =>
-    print(await listDebts(db, (await findTenant(db, args.tenant)).id)),
+    print(await listLosses(db, (await findTenant(db, args.tenant)).id)),
   );
 };
 
@@ -437,7 +464,11 @@ const wasMadeIn = (eventId: string) =>
 
 /** Gives up on a payout that was never signed, releasing its hold. */
 export const withdrawalFail: Command = async (argv) => {
-  const { options, args } = parse(argv, { reason: {} }, ['tenant', 'withdrawal-id']);
+  const { options, args } = parse(argv, { reason: {}, despite: { multiple: true } }, [
+    'tenant',
+    'withdrawal-id',
+  ]);
+  const { despite } = options;
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const id = args['withdrawal-id'];
@@ -445,10 +476,12 @@ export const withdrawalFail: Command = async (argv) => {
     // This database may have forgotten that it was signed.
     const { rpc } = await connect('reconcile');
     const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
-    const elsewhere = await spentElsewhere(db, withdrawal);
+    const elsewhere = await spentElsewhere(db, withdrawal, despite);
     const open = ['pending', 'submitted'].includes(withdrawal.status);
     if (open && typeof elsewhere === 'object' && 'fits' in elsewhere) {
-      throw new UsageError(wasMadeIn(elsewhere.fits));
+      throw new UsageError(
+        `${wasMadeIn(elsewhere.fits)}; if it is certain that it is not, add --despite ${elsewhere.fits}`,
+      );
     }
     if (withdrawal.status === 'pending' && spent && elsewhere === 'no') {
       throw new UsageError(
@@ -460,7 +493,7 @@ export const withdrawalFail: Command = async (argv) => {
       const failure = { code: 'cancelled', message: options.reason };
       const unmade =
         elsewhere === 'no'
-          ? { unspentAt: ledger, signatureLedgers: signatureLedgers() }
+          ? { unspentAt: ledger, signatureLedgers: signatureLedgers(), despite }
           : 'spent_elsewhere';
       const outcome = await failWithdrawal(tx, id, failure, unmade);
       if (outcome === 'failed') {
@@ -468,7 +501,7 @@ export const withdrawalFail: Command = async (argv) => {
           actor: operator(),
           action: 'withdrawal.cancelled',
           target: id,
-          detail: { reason: options.reason },
+          detail: { reason: options.reason, ...(despite.length > 0 && { despite }) },
         });
       }
       return outcome;

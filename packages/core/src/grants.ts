@@ -19,6 +19,41 @@ export const ROLES = {
 
 type Role = keyof typeof ROLES;
 
+/**
+ * What services say about something new. The rest is for the database to say: when that was, what
+ * its number is, what came before, and what has become of it.
+ */
+const COLUMNS = {
+  audit_log: 'tenant_id, actor, action, target, detail',
+  books_proofs: 'tenant_id, asset_id, ledger_seq, balance, refuted_ledger',
+  chain_events:
+    'tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index, ' +
+    'token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail, ' +
+    'customer_id, withdrawal_id, spent_nonces',
+  customers: 'id, tenant_id, external_ref, muxed_id, address_w',
+  idempotency_keys: 'tenant_id, key, route, request_hash, response_status, response_body',
+  ignored_events:
+    'tenant_id, event_id, token_c, asset, ledger_seq, tx_hash, from_addr, amount, to_muxed_id, ' +
+    'closed_at',
+  ledger_accounts: 'id, tenant_id, asset_id, kind, customer_id',
+  ledger_entries:
+    'tenant_id, txn_id, account_id, amount, balance_after, reason, ref_type, ref_id, ' +
+    'ledger_seq, note',
+  // (Its name follows from what it is about; those of earlier versions are passed over.)
+  outbox: 'tenant_id, event_id, event_type, subject, payload',
+  reconciliations: 'tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status, detail',
+  transfers: 'id, tenant_id, asset_id, from_customer_id, to_customer_id, amount, memo',
+  unlisted_tokens:
+    'tenant_id, token_c, asset, events, first_ledger, last_ledger, last_event_id, last_tx_hash, ' +
+    'last_from, last_amount, last_muxed_id',
+  withdrawal_attempts:
+    'id, tenant_id, withdrawal_id, nonce, signed_ledger, expiration_ledger, func_xdr, auth_xdr, ' +
+    'state, outcome, tx_hash, closed_at',
+  withdrawals:
+    'id, tenant_id, customer_id, asset_id, account_id, destination, destination_base, amount, ' +
+    'fee, idem_key, nonce, status',
+} as const;
+
 /** Rows are added, and stay. */
 const ADD = [
   'ledger_entries',
@@ -44,7 +79,7 @@ const CHANGE = [
   'event_audits',
 ];
 /** Bounded, so old rows have to go. */
-const PRUNE = ['unlisted_tokens', 'ignored_events'];
+const PRUNE = ['unlisted_tokens', 'ignored_events'] as const;
 
 /** To find out whether the schema is the right one, on the right network. */
 const START = 'SELECT ON schema_migrations, deployment';
@@ -53,7 +88,8 @@ const TENANT =
   'withdrawals_paused_reason, created_at';
 /** Rows can be locked with that, and no more. Who they belong to cannot change. */
 const lock = (...tables: string[]) => tables.map((t) => `UPDATE (id) ON ${t}`);
-const insert = (...tables: string[]) => tables.map((t) => `INSERT ON ${t}`);
+const insert = (...tables: (keyof typeof COLUMNS)[]) =>
+  tables.map((t) => `INSERT (${COLUMNS[t]}) ON ${t}`);
 /** Everybody can trip the breaker, and report it. Not reset it. */
 const ALARM = [
   `SELECT (${TENANT}) ON tenants`,
@@ -73,14 +109,14 @@ const GRANTS: Record<Role, string[]> = {
   app: [
     'SELECT ON ALL TABLES IN SCHEMA public',
     ALL_SEQUENCES,
-    ...insert(...ADD, ...CHANGE, 'ignored_events'),
+    ...[...ADD, ...CHANGE, 'ignored_events'].map((t) => `INSERT ON ${t}`),
     ...CHANGE.map((t) => `UPDATE ON ${t}`),
     ...lock('ledger_accounts'),
     ...PRUNE.map((t) => `DELETE ON ${t}`),
     'EXECUTE ON FUNCTION last_settled_entry()',
     'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
     'EXECUTE ON FUNCTION notice_lineage(bigint)',
-    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
   ],
   api: [
     START,
@@ -91,17 +127,15 @@ const GRANTS: Record<Role, string[]> = {
       'ingest_cursor, chain_events, unlisted_tokens, ignored_events, transfers, withdrawals, ' +
       'withdrawal_attempts, outbox, idempotency_keys, reconciliations, books_proofs, audit_log',
     ALL_SEQUENCES,
-    ...insert(
-      ...['customers', 'ledger_accounts', 'ledger_entries', 'transfers', 'withdrawals'],
-      ...['idempotency_keys', 'audit_log'],
-    ),
+    ...insert('customers', 'ledger_accounts', 'ledger_entries', 'transfers', 'withdrawals'),
+    ...insert('idempotency_keys', 'audit_log'),
     'UPDATE (last_used_at) ON api_keys',
     'UPDATE (status) ON customers',
     'UPDATE (next) ON deposit_id_counters',
     'UPDATE (status, customer_id, resolved_at) ON chain_events',
     DELIVERY,
     ...lock('ledger_accounts'),
-    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
   ],
   ingestor: [
     START,
@@ -110,16 +144,17 @@ const GRANTS: Record<Role, string[]> = {
     'SELECT ON assets, customers, ledger_accounts, withdrawal_attempts, unlisted_tokens, ' +
       'ignored_events',
     ALL_SEQUENCES,
-    ...insert(
-      ...['chain_events', 'ledger_accounts', 'ledger_entries', 'withdrawal_attempts'],
-      ...PRUNE,
-    ),
-    'UPDATE ON ingest_cursor, unlisted_tokens',
+    ...insert('chain_events', 'ledger_accounts', 'ledger_entries', 'withdrawal_attempts'),
+    ...insert(...PRUNE),
+    'UPDATE (cursor, ledger_seq, latest_ledger, latest_closed_at, polled_at, advanced_at, ' +
+      'behind_ledger, slack, error) ON ingest_cursor',
+    'UPDATE (events, last_ledger, last_event_id, last_tx_hash, last_from, last_amount, ' +
+      'last_muxed_id, seen_at) ON unlisted_tokens',
     'UPDATE (status, tx_hash, settled_ledger, lease_until, updated_at) ON withdrawals',
     'UPDATE (state, tx_hash, closed_at) ON withdrawal_attempts',
     ...lock('ledger_accounts'),
     'DELETE ON ignored_events',
-    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
   ],
   withdrawals: [
     START,
@@ -130,7 +165,8 @@ const GRANTS: Record<Role, string[]> = {
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
     'UPDATE (status, error_code, error, lease_until, next_attempt_at, updated_at) ON withdrawals',
-    'UPDATE ON withdrawal_attempts',
+    'UPDATE (state, closed_at, unspent_ledger, submissions, handed_over, submitted_at, tx_hash, ' +
+      'reference, outcome, error) ON withdrawal_attempts',
     ...lock('tenants', 'assets', 'customers'),
   ],
   reconciler: [
@@ -141,7 +177,7 @@ const GRANTS: Record<Role, string[]> = {
       'event_audits',
     ALL_SEQUENCES,
     ...insert('reconciliations', 'books_proofs'),
-    'UPDATE ON books_proofs',
+    'UPDATE (ledger_seq, balance, proven_at, refuted_ledger) ON books_proofs',
     'UPDATE (ledger_seq, compared_at) ON event_audits',
     'EXECUTE ON FUNCTION last_settled_entry()',
   ],
@@ -163,7 +199,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('times_undone(uuid)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('spent_of(bigint)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.

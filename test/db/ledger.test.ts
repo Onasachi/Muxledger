@@ -1705,11 +1705,23 @@ describe('withdrawals', () => {
     const attempt = await b.attempt(w, 10);
     const close = (set: string) =>
       db.query(`UPDATE withdrawal_attempts SET state = 'dead' ${set} WHERE id = $1`, [attempt.id]);
+    const unspent = `, unspent_ledger = ${attempt.expirationLedger}`;
+    // Not before it has expired, as far as anybody has read, and the books were right.
+    await expect(close(unspent)).rejects.toThrow('can still land');
+    b.ledger = attempt.expirationLedger - 1;
+    await b.ingest([]);
+    await b.reconcile();
+    await expect(close(unspent)).rejects.toThrow('can still land');
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([]);
+    await expect(close(unspent)).rejects.toThrow('can still land');
+    await b.reconcile();
+    // Nor without the chain's word, or somebody's.
     await expect(close('')).rejects.toThrow('dead_means_unspent');
     await expect(close(`, unspent_ledger = ${attempt.expirationLedger - 1}`)).rejects.toThrow(
       'dead_means_unspent',
     );
-    await close(`, unspent_ledger = ${attempt.expirationLedger}`);
+    await close(unspent);
     await db.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [w.id]);
   });
 
@@ -1969,8 +1981,11 @@ describe('withdrawals', () => {
     expect(await b.tenantNow()).toEqual(paused);
     // A human who stops what is stopped has a reason of their own.
     expect(await pause('drill', 'ops')).toBe(true);
-    expect(await pause('drill', 'ops')).toBe(false);
     await expect(resume(paused.withdrawalsPausedAt!)).rejects.toThrow('stopped again meanwhile');
+    const once = await b.tenantNow();
+    // Also if it is the same one.
+    expect(await pause('drill', 'ops')).toBe(true);
+    await expect(resume(once.withdrawalsPausedAt!)).rejects.toThrow('stopped again meanwhile');
     const drill = await b.tenantNow();
     expect(drill.withdrawalsPausedReason).toBe(`${paused.withdrawalsPausedReason}; drill`);
     expect(await resume(drill.withdrawalsPausedAt!)).toBe(true);
@@ -2425,6 +2440,12 @@ describe('ingestion', () => {
     const token = contractId();
     const c = await b.customer();
     const commit = async (events: PoolEvent[]) => {
+      // (What is listed is followed as well.)
+      await db.query(
+        `UPDATE ingest_cursor SET advanced_at = now() - interval '1 hour' WHERE tenant_id = $1`,
+        [b.tenant.id],
+      );
+      await b.ingest([]);
       const { cursor } = await sink.target();
       const to = endOfLedgerCursor(b.ledger);
       await sink.commit({
@@ -2744,13 +2765,21 @@ describe('idempotency', () => {
     expect((await idempotent(db, request(other, 'k'), ok)).replayed).toBe(false);
     const elsewhere = { ...request(b, 'k'), route: 'POST /v1/transfers' };
     expect((await idempotent(db, elsewhere, ok)).replayed).toBe(false);
-    // Those from before that was so apply everywhere.
-    await db.query(
-      `INSERT INTO idempotency_keys
-         (tenant_id, key, route, request_hash, response_status, response_body)
-       SELECT tenant_id, 'old', '', request_hash, response_status, response_body
-         FROM idempotency_keys WHERE tenant_id = $1 AND key = 'k'`,
-      [other.tenant.id],
+    // Those from before that was so apply everywhere. There are no new ones of that kind.
+    const everywhere = (as: Database) =>
+      as.query(
+        `INSERT INTO idempotency_keys
+           (tenant_id, key, route, request_hash, response_status, response_body)
+         SELECT tenant_id, 'old', '', request_hash, response_status, response_body
+           FROM idempotency_keys WHERE tenant_id = $1 AND key = 'k'`,
+        [other.tenant.id],
+      );
+    await expect(everywhere(db)).rejects.toThrow('idempotency_keys_route');
+    await owner.query('ALTER TABLE idempotency_keys DROP CONSTRAINT idempotency_keys_route');
+    await everywhere(db);
+    await owner.query(
+      `ALTER TABLE idempotency_keys
+         ADD CONSTRAINT idempotency_keys_route CHECK (route <> '') NOT VALID`,
     );
     expect((await idempotent(db, request(other, 'old'), ok)).replayed).toBe(true);
     await expect(

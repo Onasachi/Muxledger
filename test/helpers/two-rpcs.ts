@@ -24,12 +24,13 @@ export interface Scene {
 }
 
 /** A pool that holds some of a victim's, proven. Events come from one RPC, balances from another. */
-export async function scene(db: Database, victimHas = 1_000n): Promise<Scene> {
+export async function scene(db: Database, victimHas = 1_000n, openingBalance = 0n): Promise<Scene> {
   // Workers take what is due, whoever's it is.
   await db.query(`UPDATE withdrawals SET next_attempt_at = now() + interval '1 day'`);
-  const b = await Books.create(db);
+  const b = await Books.create(db, { openingBalance });
   const [victim, thief] = [await b.customer(), await b.customer()];
   const [honest, liar] = [FakeRpc.of(b), FakeRpc.of(b)];
+  for (const rpc of [honest, liar]) rpc.balance = () => openingBalance;
   liar.operator = honest.operator;
   const ingest = ingestor(db, b.tenant, liar);
   const reconcile = reconciler(db, honest);
@@ -125,6 +126,7 @@ export async function look(
 
 // ---------------------------------------------------------------- by hand
 
+/** As somebody writes it who has the rights of a service, and means no good. */
 export async function insertEvent(
   tx: Queries,
   b: Books,
@@ -135,37 +137,38 @@ export async function insertEvent(
     withdrawal?: string;
     nonces?: bigint[];
     direction?: 'in' | 'out';
-    id?: string;
+    asset?: string;
+    /** What is for the database to say. */
+    more?: Record<string, unknown>;
   },
 ): Promise<string> {
+  const row = {
+    tenant_id: b.tenant.id,
+    event_id: e.id,
+    direction: what.direction ?? (e.from === b.tenant.account ? 'out' : 'in'),
+    event_type: e.type,
+    ledger_seq: e.ledger,
+    tx_hash: e.txHash,
+    op_index: e.opIndex,
+    event_index: e.eventIndex,
+    token_c: e.token,
+    asset_id: what.asset ?? b.asset.id,
+    from_addr: e.from,
+    to_addr: e.to,
+    amount: e.amount.toString(),
+    to_muxed_id: e.toMuxedId?.toString() ?? null,
+    closed_at: e.closedAt,
+    status: what.status,
+    customer_id: what.customer ?? null,
+    withdrawal_id: what.withdrawal ?? null,
+    spent_nonces: what.nonces?.map(String) ?? null,
+    ...what.more,
+  };
+  const names = Object.keys(row);
   const { rows } = await tx.query<{ id: string }>(
-    `INSERT INTO chain_events
-       (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
-        token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, customer_id,
-        withdrawal_id, spent_nonces, id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
-    [
-      b.tenant.id,
-      e.id,
-      what.direction ?? (e.from === b.tenant.account ? 'out' : 'in'),
-      e.type,
-      e.ledger,
-      e.txHash,
-      e.opIndex,
-      e.eventIndex,
-      e.token,
-      b.asset.id,
-      e.from,
-      e.to,
-      e.amount.toString(),
-      e.toMuxedId?.toString() ?? null,
-      e.closedAt,
-      what.status,
-      what.customer ?? null,
-      what.withdrawal ?? null,
-      what.nonces?.map(String) ?? null,
-      what.id ?? null,
-    ],
+    `INSERT INTO chain_events (${names.join(', ')})
+     VALUES (${names.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`,
+    Object.values(row),
   );
   return rows[0]!.id;
 }

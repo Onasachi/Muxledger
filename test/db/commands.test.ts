@@ -3,26 +3,35 @@
  * come from, another one that is asked what is true, and one that has everything there ever was.
  */
 import {
+  adjust,
   type Database,
   getBookedEvent,
   ledgerSink,
+  ledgerTotalAt,
+  listAssets,
+  listUnexpectedOutflows,
   MAX_APART,
   type PoolEvent,
+  pinNetwork,
   requestWithdrawal,
   transfer,
 } from '@muxledger/core';
 import { Ingestor } from '@muxledger/ingestor';
 import { Reconciler } from '@muxledger/reconciler';
 import {
+  assetContractId,
   balanceEventFilters,
   endOfLedgerCursor,
   formatEventId,
   LedgerMetaSource,
+  parseAsset,
+  payoutNonce,
   RpcEventSource,
 } from '@muxledger/stellar';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it, vi } from 'vitest';
 import * as ops from '../../apps/muxledger/src/commands/ops.js';
 import type { Command } from '../../apps/muxledger/src/commands/shared.js';
+import * as tenants from '../../apps/muxledger/src/commands/tenants.js';
 import { asRole, createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc } from '../helpers/fake-rpc.js';
 import { accountAddress, another } from '../helpers/fixtures.js';
@@ -48,7 +57,9 @@ let drop: () => Promise<void>;
 let url: string;
 
 beforeAll(async () => {
-  ({ db, as, drop, url } = await createDatabase(inject('databaseUrl')));
+  const created = await createDatabase(inject('databaseUrl'));
+  ({ db, as, drop, url } = created);
+  await pinNetwork(created.owner, new FakeRpc('', '').passphrase);
 });
 afterAll(() => drop());
 
@@ -182,8 +193,8 @@ describe('event void', () => {
       notes: [expect.stringContaining('cancel them with withdrawal fail')],
     });
     expect((await b.tenantNow()).withdrawalsPausedReason).toContain('70 of it had been spent');
-    expect(JSON.parse(await run(ops.eventOwed))).toEqual([
-      expect.objectContaining({ customerId: thief.id, owed: '70' }),
+    expect(JSON.parse(await run(ops.eventLosses))).toEqual([
+      expect.objectContaining({ eventId: lie.id, customerId: thief.id, short: '70' }),
     ]);
   });
 
@@ -425,6 +436,233 @@ describe('a payout that was made, and booked as something else', () => {
     await s.ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(honest.spent.has(w.nonce)).toBe(true);
+  });
+});
+
+describe('what an outflow spent', () => {
+  /** An admin moves 300 to a cold wallet, where a customer has asked to be paid 300. */
+  async function swept(options: { archive?: boolean }) {
+    const o = await operated(options);
+    const { s, archive } = o;
+    const { b, victim, liar, honest } = s;
+    const cold = accountAddress();
+    const w = await b.withdraw(victim, 300n, { destination: cold });
+    await verdict(s);
+    /** One RPC says that it spent the nonce of the payout. */
+    const sweep = async () => {
+      const event = b.event({
+        from: b.tenant.account,
+        to: cold,
+        amount: 300n,
+        spentNonces: [4711n],
+      });
+      happens(s, event);
+      saysOf(liar, event, { spentNonces: [w.nonce] });
+      await s.ingest.pollOnce();
+      // The second one has the event, and not its transaction any more.
+      honest.forgotten.add(event.txHash);
+      archive.events = [...honest.events];
+      archive.ledger = b.ledger;
+      return event;
+    };
+    return { ...o, s, b, w, sweep };
+  }
+
+  it('is asked of the chain before it is taken for a payout', async () => {
+    const { s, b, w, sweep, undo } = await swept({ archive: true });
+    // It is said that the payout was made, and then that the sweep spent its nonce.
+    const fake = b.payoutEvent(w, w.nonce);
+    await claimed(s, fake);
+    const event = await sweep();
+    isHonestAgain(s);
+    expect(JSON.parse(await undo(fake))).toMatchObject({
+      reopened: w.id,
+      notes: [
+        expect.stringContaining(`event ${event.id} looks like this payout, but`),
+        expect.stringContaining('its payout is open again'),
+      ],
+    });
+    expect((await b.reload(w)).status).toBe('pending');
+    expect(JSON.parse(await undo(event))).toMatchObject({ event_id: event.id });
+  });
+
+  it('may have been forgotten, which is no reason not to undo what was made up', async () => {
+    const { s, b, w, sweep, undo } = await swept({});
+    const fake = b.payoutEvent(w, w.nonce);
+    await claimed(s, fake);
+    const event = await sweep();
+    isHonestAgain(s);
+    s.honest.oldest = event.ledger + 1;
+    passes(s, b.ledger + 5);
+    expect(JSON.parse(await undo(fake, '--unverified', 'yes'))).toMatchObject({
+      reopened: w.id,
+      notes: [
+        expect.stringContaining(`event ${event.id} looks like this payout, but`),
+        expect.stringContaining('its payout is open again'),
+      ],
+    });
+    expect((await b.reload(w)).status).toBe('pending');
+  });
+
+  it('is part of what an event is', async () => {
+    const { s, b, w, sweep, undo } = await swept({ archive: true });
+    const event = await sweep();
+    expect((await b.reload(w)).status).toBe('confirmed');
+    isHonestAgain(s);
+    expect(JSON.parse(await undo(event))).toMatchObject({ reopened: w.id });
+  });
+
+  it('has to be known, or said', async () => {
+    const { s, b, w, sweep, undo, reinstate, run } = await swept({});
+    const event = await sweep();
+    isHonestAgain(s);
+    const unknown = 'nobody can say any more what it spent';
+    expect(await undo(event)).toContain(unknown);
+    expect((await b.reload(w)).status).toBe('confirmed');
+    expect(JSON.parse(await undo(event, '--unverified', 'yes'))).toMatchObject({
+      reopened: w.id,
+    });
+    expect(await reinstate(event)).toContain('does not have this event as it was booked');
+    expect(await run(ops.eventSettle, event.id, '--reason', 'x')).toContain(unknown);
+  });
+});
+
+describe('asset add', () => {
+  /** A pool of another asset than the one that is listed. */
+  async function unlisted(options: { archive?: boolean } = {}) {
+    const o = await operated(options);
+    const { s, archive } = o;
+    const { b, victim, honest, liar } = s;
+    const issuer = accountAddress();
+    const asset = `EURC:${issuer}`;
+    const token = assetContractId(parseAsset(asset), honest.passphrase);
+    for (const rpc of [honest, liar]) rpc.filters = true;
+    let balance = 0n;
+    for (const rpc of [honest, liar, archive]) rpc.balance = () => balance;
+    const happened = (e: Partial<PoolEvent> & { amount: bigint }) => {
+      const event = { ...b.event(e), token, asset };
+      for (const rpc of [honest, liar, archive]) {
+        rpc.events.push(event);
+        rpc.ledger = b.ledger;
+      }
+      balance += event.to === b.tenant.account ? event.amount : -event.amount;
+      return event;
+    };
+    const add = (...more: string[]) => o.run(tenants.assetAdd, asset, ...more);
+    const read = async () => {
+      passes(s, b.ledger + 1);
+      await waited(s, '30 days');
+      await s.ingest.pollOnce();
+    };
+    return { ...o, b, victim, asset, happened, add, read, balance: () => balance };
+  }
+
+  it('books what is there, if nothing was paid before', async () => {
+    const { b, add, happened } = await unlisted();
+    happened({ amount: 500n });
+    // An admin took some of it. That is in the balance.
+    happened({ from: b.tenant.account, to: accountAddress(), amount: 100n, spentNonces: [] });
+    expect(JSON.parse(await add())).toMatchObject({
+      opening_balance: '400',
+      opening_ledger: b.ledger,
+    });
+  });
+
+  it('does not forget what a lost database has paid', async () => {
+    const { s, b, victim, add, happened, read, balance } = await unlisted();
+    const { honest } = s;
+    happened({ amount: 900n, toMuxedId: victim.muxedId });
+    // What has been lost: the asset, a deposit, and a payout with a key.
+    const { rows } = await db.query<{ nonce_key: Buffer }>(
+      'SELECT nonce_key FROM tenants WHERE id = $1',
+      [b.tenant.id],
+    );
+    const nonce = payoutNonce(rows[0]!.nonce_key, b.tenant.account, 'payout-1');
+    const destination = accountAddress();
+    const before = b.ledger;
+    const paid = happened({
+      from: b.tenant.account,
+      to: destination,
+      amount: 600n,
+      spentNonces: [nonce],
+    });
+    // The chain forgets the nonce meanwhile.
+    passes(s, b.ledger + 40);
+    const refused = await add();
+    expect(refused).toContain(`last in ledger ${paid.ledger}, in ${paid.txHash}`);
+    expect(refused).toContain('--as-of');
+    // If nobody knows what it spent any more, it may have been a payout.
+    honest.forgotten.add(paid.txHash);
+    expect(await add()).toContain(`last in ledger ${paid.ledger}`);
+    honest.forgotten.delete(paid.txHash);
+
+    expect(await add('--as-of', String(b.ledger + 1))).toContain('the chain is at ledger');
+    expect(await add('--as-of', 'x')).toContain('must be a ledger number');
+    expect(JSON.parse(await add('--as-of', String(before)))).toMatchObject({
+      opening_balance: '900',
+      opening_ledger: before,
+    });
+    await read();
+    expect(
+      (await listUnexpectedOutflows(db, b.tenant.id, { limit: 5 })).map((o) => o.eventId),
+    ).toEqual([paid.id]);
+    const [euro] = (await listAssets(db, b.tenant.id)).filter((a) => a.code === 'EURC');
+    expect(await ledgerTotalAt(db, b.tenant.id, euro!.id, b.ledger)).toBe(balance());
+    await db.tx((tx) =>
+      adjust(tx, b.tenant.id, {
+        asset: 'EURC',
+        from: 'suspense',
+        to: victim.id,
+        amount: 900n,
+        reason: 'restore',
+        actor: 'cli:ops',
+      }),
+    );
+    // Repeated, it is known to have been made.
+    expect(await b.resume({ despiteShortfall: true })).toBe(true);
+    await expect(
+      db.tx((tx) =>
+        requestWithdrawal(tx, b.tenant.id, {
+          customerId: victim.id,
+          asset: 'EURC',
+          amount: 600n,
+          destination,
+          idempotencyKey: 'payout-1',
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'already_paid' });
+  });
+
+  it('reads what nobody but an archive has, and refuses without one', async () => {
+    const without = await unlisted();
+    without.happened({ amount: 500n });
+    passes(without.s, without.b.ledger + 100);
+    for (const rpc of [without.s.honest, without.s.liar]) rpc.oldest = without.b.ledger - 10;
+    expect(await without.add('--as-of', '1001')).toContain('set RECONCILE_BACKFILL_RPC_URL');
+
+    const { s, b, add, happened, archive } = await unlisted({ archive: true });
+    const before = b.ledger;
+    happened({ amount: 500n });
+    happened({ from: b.tenant.account, to: accountAddress(), amount: 30n, spentNonces: [5n] });
+    passes(s, b.ledger + 100);
+    archive.ledger = b.ledger;
+    for (const rpc of [s.honest, s.liar]) rpc.oldest = b.ledger - 50;
+    happened({ amount: 7n });
+    expect(JSON.parse(await add('--as-of', String(before)))).toMatchObject({
+      opening_balance: '0',
+      opening_ledger: before,
+    });
+  });
+
+  it('takes somebody’s word that a pool was used for something else', async () => {
+    const { b, add, happened } = await unlisted();
+    happened({ amount: 500n });
+    happened({ from: b.tenant.account, to: accountAddress(), amount: 30n, spentNonces: [5n] });
+    expect(await add()).toContain('--despite-payouts yes');
+    expect(JSON.parse(await add('--despite-payouts', 'yes'))).toMatchObject({
+      opening_balance: '470',
+      opening_ledger: b.ledger,
+    });
   });
 });
 

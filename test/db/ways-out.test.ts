@@ -9,16 +9,19 @@ import {
   adjust,
   assignSuspense,
   bookAsPayout,
+  bookedElsewhere,
   type Customer,
   checkInvariants,
   comparedThrough,
   createAsset,
   type Database,
   failWithdrawal,
+  getBookedEvent,
   getCursor,
+  getWithdrawal,
   ledgerSink,
   listBookings,
-  listDebts,
+  listLosses,
   listSuspense,
   listUnexpectedOutflows,
   MAX_APART,
@@ -73,10 +76,17 @@ afterEach(async () => {
 });
 afterAll(() => drop());
 
-const undo = ({ b }: Scene, eventId: string, direction: 'in' | 'out' = 'in') =>
-  db.tx((tx) =>
-    voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-40', actor: 'cli:ops' }),
-  );
+/** As `event void` does, which asks the chain. */
+const undo = async (s: Scene, eventId: string, direction: 'in' | 'out' = 'in') => {
+  const { id } = s.b.tenant;
+  const booked = await getBookedEvent(db, id, eventId, direction);
+  const elsewhere =
+    booked?.withdrawalId &&
+    (await bookedElsewhere(db, await getWithdrawal(db, id, booked.withdrawalId)));
+  const madeIn = s.honest.events.some((e) => e.id === elsewhere) ? elsewhere : null;
+  const which = { eventId, direction, reason: 'INC-40', actor: 'cli:ops', madeIn } as const;
+  return db.tx((tx) => voidEvent(tx, id, which));
+};
 /** As `event reinstate` does: of what was undone, what the chain has. */
 async function reinstate(s: Scene, real: PoolEvent, direction: 'in' | 'out' = 'in') {
   const bookings = await listBookings(db, s.b.tenant.id, real.id, direction);
@@ -593,6 +603,10 @@ describe('an event that an RPC got wrong', () => {
     const before = await comparedThrough(db, b.asset);
     await undo(s, id);
     expect(await comparedThrough(db, b.asset)).toBe(before);
+    // Nor has taking that back.
+    const which = { eventId: id, direction: 'in', reason: 'x', actor: 'cli:ops' } as const;
+    await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
+    expect(await comparedThrough(db, b.asset)).toBe(before);
     await ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
@@ -829,15 +843,19 @@ describe('a deposit that was spent before it was undone', () => {
     const { of } = await accountsOf(s);
     const account = of(thief);
     expect([await owedBy(db, account), await owedBy(db, of(friend))]).toEqual([150n, 0n]);
-    expect(await listDebts(db, b.tenant.id)).toEqual([
-      {
-        customerId: thief.id,
-        externalRef: thief.externalRef,
+    const losses = await listLosses(db, b.tenant.id);
+    expect(losses.reduce((sum, l) => sum + l.short, 0n)).toBe(150n);
+    for (const loss of losses) {
+      expect(loss).toEqual({
+        eventId: expect.any(String),
+        what: 'deposit undone',
         asset: 'USDC',
         contract: b.asset.contract,
-        owed: 150n,
-      },
-    ]);
+        customerId: thief.id,
+        externalRef: thief.externalRef,
+        short: expect.any(BigInt),
+      });
+    }
     isHonestAgain(s);
     await reinstate(s, first);
     await back(s, first.ledger - 1);
@@ -887,7 +905,7 @@ describe('a deposit that was spent before it was undone', () => {
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(await b.resume()).toBe(true);
     await expect(b.withdraw(thief, 8n)).rejects.toMatchObject({ code: 'insufficient_funds' });
-    expect(await listDebts(db, b.tenant.id)).toEqual([]);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
   });
 
   it.each(['before', 'after'])(
@@ -926,7 +944,7 @@ describe('a deposit that was spent before it was undone', () => {
       expect(await b.fail(w)).toBe('failed');
       expect([await balanceOf(s, thief), await balanceOf(s, victim)]).toEqual([10n, 1_000n]);
       expect(await shortfalls(db, b.tenant.id)).toEqual([]);
-      expect(await listDebts(db, b.tenant.id)).toEqual([]);
+      expect(await listLosses(db, b.tenant.id)).toEqual([]);
     },
   );
 
@@ -997,11 +1015,11 @@ describe('a deposit that was spent before it was undone', () => {
     await ingest.pollOnce();
     await status('active');
     expect(await listSuspense(db, b.tenant.id, { limit: 5, status: 'open' })).toHaveLength(2);
-    expect(await listDebts(db, b.tenant.id)).toMatchObject([{ owed: 170n }]);
+    expect(await listLosses(db, b.tenant.id)).toMatchObject([{ short: 100n }, { short: 70n }]);
     await assign(stray.id);
     await assign(theirs.id);
     expect([await balanceOf(s, thief), await balanceOf(s, friend)]).toEqual([0n, 170n]);
-    expect(await listDebts(db, b.tenant.id)).toEqual([]);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(await b.resume()).toBe(true);
     expect(await payOut(s, friend)).toBe(170n);
@@ -1131,24 +1149,27 @@ describe('the breaker', () => {
   it('is not reset over something that nobody has seen', async () => {
     const s = await scene(db);
     const { b, ingest } = s;
-    // Suspense has enough to bear it.
-    await db.tx((tx) =>
-      adjust(tx, b.tenant.id, {
-        asset: 'USDC',
-        from: s.victim.id,
-        to: 'suspense',
-        amount: 900n,
-        reason: 'x',
-        actor: 'x',
-      }),
-    );
+    /** Somebody says who bears it. */
+    const borne = (amount: bigint) =>
+      db.tx((tx) =>
+        adjust(tx, b.tenant.id, {
+          asset: 'USDC',
+          from: s.victim.id,
+          to: 'suspense',
+          amount,
+          reason: 'x',
+          actor: 'x',
+        }),
+      );
     happens(s, theft(s, 1n));
     await ingest.pollOnce();
+    await borne(1n);
     const shown = (await b.tenantNow()).withdrawalsPausedAt!;
     // Meanwhile the operator key is stolen.
     happens(s, theft(s, 500n));
     await ingest.pollOnce();
     await verdict(s);
+    await borne(500n);
     await expect(resume(s, shown)).rejects.toMatchObject({ code: 'withdrawals_paused' });
     const now = (await b.tenantNow()).withdrawalsPausedAt!;
     expect(await resume(s, now)).toBe(true);
@@ -1157,8 +1178,8 @@ describe('the breaker', () => {
   it('compares whole reasons, and shows the last ones', async () => {
     const s = await scene(db);
     const { b } = s;
-    const pause = (reason: string) =>
-      db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, reason, 'cli:ops'));
+    const pause = (reason: string, actor = 'system') =>
+      db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, reason, actor));
     const reason = async () => (await b.tenantNow()).withdrawalsPausedReason!;
     expect(await pause('drill: restore on staging')).toBe(true);
     expect(await pause('restore')).toBe(true);
@@ -1170,6 +1191,13 @@ describe('the breaker', () => {
     for (let i = 0; i < 12; i++) expect(await pause(`${'x'.repeat(100)} ${i}`)).toBe(true);
     expect(await reason()).toHaveLength(1_000);
     expect(await reason()).toMatch(/ 11$/);
+    // A human who says the same is somebody else.
+    const before = await b.tenantNow();
+    expect(await pause(`${'x'.repeat(100)} 11`, 'cli:ops')).toBe(true);
+    expect(await reason()).toBe(before.withdrawalsPausedReason);
+    await expect(resume(s, before.withdrawalsPausedAt!)).rejects.toMatchObject({
+      code: 'withdrawals_paused',
+    });
   });
 
   it('keeps a pause of somebody else', async () => {

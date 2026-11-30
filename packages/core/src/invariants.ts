@@ -173,47 +173,82 @@ export async function checkInvariants(
               WHEN 'void' THEN a.kind IN ('world','suspense')
                             OR (a.kind = 'fees' AND c.withdrawal_id IS NOT NULL)
                             OR a.customer_id = c.customer_id OR a.id = w.account_id
-              WHEN 'repayment' THEN c.direction = 'in' AND c.status = 'void' AND CASE a.kind
+              WHEN 'repayment' THEN c.status IN ('void','unexpected') AND CASE a.kind
                 WHEN 'suspense' THEN e.amount > 0
-                WHEN 'customer' THEN e.amount < 0 AND a.customer_id = c.customer_id
-                ELSE false END
+                WHEN 'world' THEN false
+                ELSE e.amount < 0 END
               ELSE true
             END, false)`,
   );
   await check(
-    'nobody paid back more than they owed',
-    `SELECT c.tenant_id, c.id AS subject, sum(e.amount) || ' too much' AS detail
-       FROM ledger_entries e
-       JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'suspense'
-       JOIN chain_events c ON c.id::text = e.ref_id AND c.direction = 'in' AND c.status = 'void'
-      WHERE e.ref_type = 'chain_event' AND e.reason IN ('void','repayment')
-        AND c.customer_id IS NOT NULL
-      GROUP BY c.id HAVING sum(e.amount) > 0`,
+    'nobody has borne more of something than was lost',
+    // (Its customer, when they were credited again, and somebody else before.)
+    `SELECT c.tenant_id, c.id AS subject, 'lost ' || l.lost || ', borne by the customer ' || l.own
+            || ', by others ' || l.others AS detail
+       FROM chain_events c
+      CROSS JOIN LATERAL (
+         SELECT COALESCE(-sum(e.amount) FILTER (WHERE e.reason IN ('outflow','void')
+                                                  AND e.amount < 0), 0) AS lost,
+                COALESCE(sum(e.amount) FILTER (WHERE e.reason = 'repayment' AND o.own), 0) AS own,
+                COALESCE(sum(e.amount) FILTER (WHERE e.reason = 'repayment' AND NOT o.own), 0) AS others
+           FROM ledger_entries e
+           JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'suspense'
+          CROSS JOIN LATERAL (
+             SELECT COALESCE(bool_or(b.customer_id = c.customer_id), false) AS own
+               FROM ledger_entries x JOIN ledger_accounts b ON b.id = x.account_id
+              WHERE x.txn_id = e.txn_id AND x.reason = 'repayment') o
+          WHERE e.ref_type = 'chain_event' AND e.ref_id = c.id::text) l
+      WHERE c.status IN ('void','unexpected')
+        AND (l.own > l.lost OR l.others > l.lost)`,
   );
   await check(
     'nobody has what they owe for',
-    `SELECT DISTINCT c.tenant_id, c.id AS subject, 'owed ' || d.owed || ', repaid ' || d.repaid AS detail
+    `SELECT DISTINCT c.tenant_id, c.id AS subject, 'spent ' || d.spent || ', repaid ' || d.repaid AS detail
        FROM chain_events v
        JOIN chain_events c ON c.tenant_id = v.tenant_id AND c.event_id = v.event_id
                           AND c.direction = 'in' AND c.status = 'credited'
                           AND c.customer_id = v.customer_id
       CROSS JOIN LATERAL (
-         SELECT COALESCE(-sum(e.amount) FILTER (WHERE e.reason = 'void'), 0) AS owed,
-                COALESCE(sum(e.amount) FILTER (WHERE e.reason = 'repayment'), 0) AS repaid
+         SELECT COALESCE(sum(-s.amount) FILTER (WHERE s.reason = 'void'), 0) AS spent,
+                COALESCE(sum(s.amount) FILTER (WHERE s.reason = 'repayment'), 0)
+                  + (SELECT sum(y.covered_before) FROM chain_events y
+                      WHERE y.tenant_id = v.tenant_id AND y.event_id = v.event_id
+                        AND y.direction = 'in' AND y.status = 'void'
+                        AND y.customer_id = v.customer_id) AS repaid
            FROM chain_events x
-           JOIN ledger_entries e ON e.ref_type = 'chain_event' AND e.ref_id = x.id::text
-           JOIN ledger_accounts a ON a.id = e.account_id AND a.kind = 'suspense'
+           JOIN ledger_entries s ON s.ref_type = 'chain_event' AND s.ref_id = x.id::text
+           JOIN ledger_accounts a ON a.id = s.account_id AND a.kind = 'suspense'
           WHERE x.tenant_id = v.tenant_id AND x.event_id = v.event_id AND x.direction = 'in'
-            AND x.status = 'void' AND x.customer_id = v.customer_id) d
+            AND x.status = 'void' AND x.customer_id = v.customer_id
+            AND (s.reason = 'void' OR EXISTS (
+                  SELECT 1 FROM ledger_entries o JOIN ledger_accounts b ON b.id = o.account_id
+                   WHERE o.txn_id = s.txn_id AND b.customer_id = v.customer_id))) d
       WHERE v.status = 'void' AND v.direction = 'in' AND v.customer_id IS NOT NULL
-        AND d.repaid < LEAST(d.owed, c.amount)
-        -- (Before there were repayments, payouts took it back when they were cancelled.)
-        AND NOT EXISTS (
-          SELECT 1 FROM ledger_accounts a
-            JOIN withdrawals w ON w.account_id = a.id AND w.unfunded > 0
-            JOIN ledger_entries e ON e.ref_type = 'withdrawal' AND e.ref_id = w.id::text
-                                 AND e.reason = 'void'
-           WHERE a.customer_id = v.customer_id AND a.asset_id = v.asset_id)`,
+        AND d.repaid < LEAST(d.spent, c.amount)`,
+  );
+  await check(
+    'every number is one',
+    `SELECT tenant_id, id::text AS subject, 'balance or hold of an account' AS detail
+       FROM ledger_accounts WHERE balance = 'NaN' OR held = 'NaN'
+     UNION ALL
+     SELECT tenant_id, id::text, 'entry' FROM ledger_entries
+      WHERE amount = 'NaN' OR balance_after = 'NaN'
+     UNION ALL
+     SELECT tenant_id, id::text, 'withdrawal' FROM withdrawals
+      WHERE amount = 'NaN' OR fee = 'NaN' OR unfunded = 'NaN'
+     UNION ALL
+     SELECT tenant_id, id::text, 'transfer' FROM transfers WHERE amount = 'NaN'
+     UNION ALL
+     SELECT tenant_id, id::text, 'event' FROM chain_events
+      WHERE amount = 'NaN' OR to_muxed_id = 'NaN' OR covered_before = 'NaN'
+         OR array_position(spent_nonces, NULL) IS NOT NULL
+     UNION ALL
+     SELECT tenant_id, id::text, 'customer' FROM customers WHERE muxed_id = 'NaN'
+     UNION ALL
+     SELECT tenant_id, asset_id::text, 'proof' FROM books_proofs WHERE balance = 'NaN'
+     UNION ALL
+     SELECT tenant_id, id::text, 'reconciliation' FROM reconciliations
+      WHERE on_chain = 'NaN' OR ledger_total = 'NaN'`,
   );
   await check(
     'what was ignored moved nothing',
@@ -395,7 +430,7 @@ async function wrongAddresses(db: Queryable, tenantId?: string): Promise<Invaria
     }>(
       `SELECT c.id, t.account_c, c.muxed_id, c.address_w
          FROM customers c JOIN tenants t ON t.id = c.tenant_id
-        WHERE c.id > $1 AND ($2::uuid IS NULL OR c.tenant_id = $2)
+        WHERE c.id > $1 AND ($2::uuid IS NULL OR c.tenant_id = $2) AND c.muxed_id <> 'NaN'
         ORDER BY c.id LIMIT 5000`,
       [last, tenantId ?? null],
     );

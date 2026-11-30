@@ -381,7 +381,18 @@ describe('verify finds', () => {
           ref,
         );
       await back(of.thief);
-      expect(await found(b)).toEqual([PLACE]);
+      expect(await found(b)).toEqual([]);
+      // But not more than was lost.
+      await write(
+        b,
+        'repayment',
+        [
+          [of.thief, -301n],
+          [suspense, 301n],
+        ],
+        ref,
+      );
+      expect(await found(b)).toEqual(['nobody has borne more of something than was lost']);
     });
 
     it('what is paid back that was not owed', async () => {
@@ -400,7 +411,7 @@ describe('verify finds', () => {
       await back(400n);
       expect(await found(b)).toEqual([]);
       await back(1n);
-      expect(await found(b)).toEqual(['nobody paid back more than they owed']);
+      expect(await found(b)).toEqual(['nobody has borne more of something than was lost']);
     });
 
     it('what is paid back the wrong way round, or of something else', async () => {
@@ -544,6 +555,38 @@ describe('verify finds', () => {
       })
       .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
     expect(violations).toContain('nobody has what they owe for');
+  });
+
+  it('numbers that are none', async () => {
+    const { b, victim } = await scene();
+    const w = await b.withdraw(victim, 10n);
+    const { rows: accounts } = await db.query<{ id: string }>(
+      'SELECT id FROM ledger_accounts WHERE customer_id = $1',
+      [victim.id],
+    );
+    for (const [table, constraint, set, id] of [
+      ['withdrawals', 'withdrawals_sane', `amount = 'NaN'`, w.id],
+      ['withdrawals', 'withdrawals_sane', `fee = 'NaN'`, w.id],
+      ['ledger_accounts', 'ledger_accounts_sane', `held = 'NaN'`, accounts[0]!.id],
+      ['ledger_accounts', 'ledger_accounts_sane', `balance = 'NaN'`, accounts[0]!.id],
+      ['customers', 'customers_muxed_id_check', `muxed_id = 'NaN'`, victim.id],
+    ] as const) {
+      const found = await owner
+        .tx(async (tx) => {
+          await tx.query(`ALTER TABLE ${table} DROP CONSTRAINT ${constraint}`);
+          if (table === 'customers') {
+            await tx.query('ALTER TABLE customers DROP CONSTRAINT customers_sane');
+          }
+          await tx.query(`ALTER TABLE ${table} DISABLE TRIGGER USER`);
+          await tx.query(`UPDATE ${table} SET ${set} WHERE id = $1`, [id]);
+          throw new Found(await checkInvariants(tx, b.tenant.id));
+        })
+        .catch((error: unknown) => (error as Found).violations);
+      expect(
+        found.map((v) => v.invariant),
+        set,
+      ).toContain('every number is one');
+    }
   });
 
   it('something that was ignored although it moved something', async () => {

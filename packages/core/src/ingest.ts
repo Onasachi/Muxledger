@@ -122,6 +122,8 @@ export function unlistedSink(db: Database, tenantId: string) {
 
     async commit(batch: IngestBatch): Promise<boolean> {
       return db.tx(async (tx) => {
+        assertWithin(batch);
+        await assertPlausible(tx, tenantId, batch);
         const moved = await advanceCursor(tx, {
           tenantId,
           stream: 'unlisted',

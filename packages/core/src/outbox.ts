@@ -1,5 +1,5 @@
 import type { Queryable, Tx } from './db.js';
-import { derivedEventId, eventId } from './ids.js';
+import { derivedEventId } from './ids.js';
 
 export type WebhookEventType =
   | 'deposit.credited'
@@ -31,16 +31,16 @@ export async function enqueue(
   data: Record<string, unknown>,
   subject?: string,
 ): Promise<string> {
-  const id = subject === undefined ? eventId() : derivedEventId(tenantId, type, subject);
-  await tx.query(
+  // The database gives it its name, so that nobody can take that for something else.
+  const { rows } = await tx.query<{ event_id: string }>(
     `WITH queued AS (
-       INSERT INTO outbox (event_id, tenant_id, event_type, payload) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (event_id) DO NOTHING RETURNING 1
+       INSERT INTO outbox (tenant_id, event_type, subject, payload) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (event_id) DO NOTHING RETURNING event_id
      )
-     SELECT pg_notify('muxledger_outbox', '') FROM queued`,
-    [id, tenantId, type, JSON.stringify(data)],
+     SELECT event_id, pg_notify('muxledger_outbox', '') FROM queued`,
+    [tenantId, type, subject ?? null, JSON.stringify(data)],
   );
-  return id;
+  return rows[0]?.event_id ?? derivedEventId(tenantId, type, subject!);
 }
 
 export interface OutboxItem {
@@ -91,7 +91,7 @@ export async function leaseOutbox(
   const { rows } = await db.query<OutboxRow>(
     `UPDATE outbox o
         SET lease_until = now() + make_interval(secs => $2),
-            attempts = attempts + 1,
+            attempts = LEAST(attempts, 1000) + 1,
             first_try_at = COALESCE(first_try_at, now())
        FROM (
          SELECT id FROM (

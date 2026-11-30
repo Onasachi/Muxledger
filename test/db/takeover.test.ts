@@ -6,10 +6,17 @@ import {
   accountId,
   checkInvariants,
   type Database,
+  derivedEventId,
+  failWithdrawal,
   getCursor,
   isBacked,
+  listUnexpectedOutflows,
+  liveAttempt,
   type PoolEvent,
   rewindCursor,
+  setAssetEnabled,
+  setCustomerStatus,
+  spentElsewhere,
   transfer,
   voidEvent,
   type Withdrawal,
@@ -402,6 +409,25 @@ describe('the ingestor', () => {
         ]);
       }),
     ).rejects.toThrow(/terms cannot change|from here/);
+    for (const ledger of [payout.ledger - 1, never, null]) {
+      await expect(
+        as('ingestor').tx(async (tx) => {
+          await insertEvent(tx, b, payout, {
+            status: 'settled',
+            customer: victim.id,
+            withdrawal: w.id,
+            nonces: [w.nonce],
+          });
+          await confirm(tx, w, payout);
+          const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger };
+          await insertLegs(tx, b, [
+            { ...paid, account: of(victim), amount: -600n },
+            { ...paid, account: world, amount: 600n },
+          ]);
+        }),
+        String(ledger),
+      ).rejects.toThrow('nothing happened that this');
+    }
     await s.ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     for (const change of [
@@ -438,11 +464,32 @@ describe('the ingestor', () => {
         change,
       ).rejects.toThrow('cannot be that from here');
     }
-    happens(s, b.payoutEvent(live, live.nonce));
+    const payout = b.payoutEvent(live, live.nonce);
+    happens(s, payout);
+    // Not even when it is over: it may turn out not to have been made.
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, payout, {
+          status: 'settled',
+          customer: victim.id,
+          withdrawal: live.id,
+          nonces: [live.nonce],
+        });
+        await tx.query(
+          `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3,
+                                  lease_until = 'infinity' WHERE id = $1`,
+          [live.id, payout.txHash, payout.ledger],
+        );
+      }),
+    ).rejects.toThrow('from here');
     await ingest.pollOnce();
     // Signatures that nobody has made.
+    const settled = payout.ledger;
     for (const [signed, until, func] of [
       [1, '2000000000', ''],
+      [settled, '2000000000', ''],
+      [1, String(settled), ''],
+      [settled, String(settled), 'f'],
       [1, '9000000000000000000', ''],
       [b.ledger, String(b.ledger), 'f'],
       [b.ledger - 1, String(b.ledger - 1), ''],
@@ -458,23 +505,181 @@ describe('the ingestor', () => {
         until,
       ).rejects.toThrow('cannot be that from here');
     }
-    // And if there were some, they would not count.
-    await db.query(
-      `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
-         expiration_ledger, func_xdr, auth_xdr, state, closed_at)
-       VALUES (gen_random_uuid(), $1, $2, $3, 1, 2000000000, '', '', 'landed', now())`,
-      [b.tenant.id, live.id, live.nonce.toString()],
+    await expect(
+      as('ingestor').query(
+        `UPDATE withdrawal_attempts SET closed_at = 'infinity' WHERE withdrawal_id = $1`,
+        [live.id],
+      ),
+    ).rejects.toThrow('cannot be that from here');
+    // And those that could be said before that was so do not count.
+    const old = (set: string) =>
+      owner.tx(async (tx) => {
+        await tx.query('ALTER TABLE withdrawal_attempts DISABLE TRIGGER USER');
+        await tx.query(`UPDATE withdrawal_attempts SET ${set} WHERE withdrawal_id = $1`, [live.id]);
+        await tx.query('ALTER TABLE withdrawal_attempts ENABLE TRIGGER USER');
+      });
+    const { rows: now } = await db.query<{ signed_ledger: string; expiration_ledger: string }>(
+      'SELECT signed_ledger, expiration_ledger FROM withdrawal_attempts WHERE withdrawal_id = $1',
+      [live.id],
     );
+    const was = `signed_ledger = ${now[0]!.signed_ledger},
+                 expiration_ledger = ${now[0]!.expiration_ledger}`;
+    const never = 'signed_ledger = 1, expiration_ledger = 2000000000';
     await db.query(
       `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
       [b.tenant.id, b.ledger - 200],
     );
+    await old(never);
+    expect(await b.fail(open)).toMatchObject({ until: expect.any(Number) });
+    await old(`func_xdr = '', ${never}`);
     expect(await b.fail(open)).toBe('failed');
-    await owner.tx(async (tx) => {
-      await tx.query('ALTER TABLE withdrawal_attempts DISABLE TRIGGER USER');
-      await tx.query('DELETE FROM withdrawal_attempts WHERE expiration_ledger = 2000000000');
-      await tx.query('ALTER TABLE withdrawal_attempts ENABLE TRIGGER USER');
-    });
+    await old(`func_xdr = 'f', ${was}`);
+  });
+
+  it('cannot open a payout again, also if it was undone when that did not open it', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    happens(s, b.payoutEvent(await b.reload(w), w.nonce));
+    await s.ingest.pollOnce();
+    const triggers = (what: string, tables: string[]) =>
+      tables.map((table) => `ALTER TABLE ${table} ${what} TRIGGER USER`).join(';');
+    const open = (role: RoleName) =>
+      as(role).query(
+        `UPDATE withdrawals SET status = 'pending', tx_hash = NULL, settled_ledger = NULL
+          WHERE id = $1`,
+        [w.id],
+      );
+    await owner.query(triggers('DISABLE', ['chain_events']));
+    await owner.query(`UPDATE chain_events SET status = 'void' WHERE withdrawal_id = $1`, [w.id]);
+    await owner.query(triggers('ENABLE', ['chain_events']));
+    for (const role of ['api', 'ingestor', 'withdrawals', 'reconciler', 'webhooks'] as const) {
+      await expect(open(role), role).rejects.toThrow(/already confirmed|from here|denied/);
+      await expect(
+        as(role).query(`UPDATE withdrawal_attempts SET state = 'live' WHERE withdrawal_id = $1`, [
+          w.id,
+        ]),
+        role,
+      ).rejects.toThrow(/already landed|from here|denied/);
+    }
+    await owner.query(triggers('DISABLE', ['chain_events']));
+    await owner.query(`UPDATE chain_events SET status = 'settled' WHERE withdrawal_id = $1`, [
+      w.id,
+    ]);
+    await owner.query(triggers('ENABLE', ['chain_events']));
+  });
+
+  it('cannot settle a payout and leave its signature out', async () => {
+    const s = await scene(db);
+    const { b, thief } = s;
+    const w = await signedPayout(s);
+    const lie = b.payoutEvent(w, w.nonce);
+    const { world, of } = await accountsOf(s);
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, lie, {
+          status: 'settled',
+          customer: thief.id,
+          withdrawal: w.id,
+          nonces: [w.nonce],
+        });
+        await tx.query(
+          `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3
+            WHERE id = $1`,
+          [w.id, lie.txHash, lie.ledger],
+        );
+        const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger: lie.ledger };
+        await insertLegs(tx, b, [
+          { ...paid, account: of(thief), amount: -600n },
+          { ...paid, account: world, amount: 600n },
+        ]);
+      }),
+    ).rejects.toThrow('has a signature out');
+  });
+
+  it('cannot have a deposit be nobody’s that is somebody’s', async () => {
+    const s = await scene(db);
+    const { b, victim, ingest } = s;
+    const { world, suspense } = await accountsOf(s);
+    const book = (event: PoolEvent) =>
+      as('ingestor').tx(async (tx) => {
+        const id = await insertEvent(tx, b, event, { status: 'suspense' });
+        const got = { reason: 'deposit', type: 'chain_event', id, ledger: event.ledger };
+        await insertLegs(tx, b, [
+          { ...got, account: world, amount: -event.amount },
+          { ...got, account: suspense, amount: event.amount },
+        ]);
+      });
+    const real = b.event({ amount: 500n, toMuxedId: victim.muxedId });
+    await expect(book(real)).rejects.toThrow('cannot be suspense');
+    happens(s, real);
+    await ingest.pollOnce();
+    expect(await balanceOf(s, victim)).toBe(1_500n);
+    // If they cannot have it, it is.
+    const disable = (status: 'active' | 'disabled') =>
+      as('api').tx((tx) => setCustomerStatus(tx, b.tenant.id, victim.id, status, 'api_key:1'));
+    await disable('disabled');
+    const later = b.event({ amount: 7n, toMuxedId: victim.muxedId });
+    happens(s, later);
+    await book(later);
+    await disable('active');
+    await db.tx((tx) => setAssetEnabled(tx, b.tenant.id, b.asset.id, false));
+    const last = b.event({ amount: 8n, toMuxedId: victim.muxedId });
+    happens(s, last);
+    await book(last);
+    await db.tx((tx) => setAssetEnabled(tx, b.tenant.id, b.asset.id, true));
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('cannot say what is no value', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const event = b.event({ amount: 5n, toMuxedId: null });
+    const opening = inLedger(event, 900);
+    const out = b.event({ from: b.tenant.account, to: accountAddress(), amount: 5n });
+    const tries: [string, PoolEvent, Record<string, unknown>][] = [
+      ['an amount', event, { amount: 'NaN' }],
+      ['an amount before the opening', opening, { amount: 'NaN', status: 'ignored' }],
+      ['an ID', event, { to_muxed_id: 'NaN' }],
+      ['an ID below zero', event, { to_muxed_id: '-1' }],
+      ['an ID that is too large', event, { to_muxed_id: '18446744073709551616' }],
+      ['a time', event, { closed_at: 'infinity' }],
+      ['a time in the past', event, { closed_at: '-infinity' }],
+      ['a time that no clock shows', event, { closed_at: '200000-01-01' }],
+      ['a nonce', out, { status: 'unexpected', spent_nonces: '{NULL}' }],
+      ['one nonce of two', out, { status: 'unexpected', spent_nonces: '{5,NULL}' }],
+      ['a table of nonces', out, { status: 'unexpected', spent_nonces: '{{5,6},{7,8}}' }],
+      ['nonces that start somewhere', out, { status: 'unexpected', spent_nonces: '[0:1]={5,6}' }],
+    ];
+    for (const [what, e, more] of tries) {
+      await expect(
+        as('ingestor').tx((tx) => insertEvent(tx, b, e, { status: 'suspense', more })),
+        what,
+      ).rejects.toThrow(/violates check constraint|multidimensional/);
+    }
+    for (const set of [
+      `slack = 'NaN'`,
+      `slack = 'Infinity'`,
+      'slack = 1000',
+      `polled_at = 'infinity'`,
+      `latest_ledger = 5000000000`,
+    ]) {
+      await expect(
+        as('ingestor').query(`UPDATE ingest_cursor SET ${set} WHERE tenant_id = $1`, [b.tenant.id]),
+        set,
+      ).rejects.toThrow('violates check constraint');
+    }
+    // A clock that is ahead would have no ledger close before it.
+    await as('ingestor').query(
+      `UPDATE ingest_cursor SET advanced_at = '9000-01-01' WHERE tenant_id = $1`,
+      [b.tenant.id],
+    );
+    await follows(s, 1);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    void victim;
   });
 
   it('cannot leave out what an outflow spent', async () => {
@@ -642,7 +847,7 @@ describe('the ingestor', () => {
     const before = await b.withdraw(victim, 1n);
     const never = 2_000_000_000;
     await as('ingestor').query(
-      `UPDATE ingest_cursor SET ledger_seq = $2, cursor = $3, latest_ledger = $2, slack = 1e9
+      `UPDATE ingest_cursor SET ledger_seq = $2, cursor = $3, latest_ledger = $2, slack = 100
         WHERE tenant_id = $1 AND stream = 'main'`,
       [b.tenant.id, never, endOfLedgerCursor(never)],
     );
@@ -785,27 +990,42 @@ describe('the ingestor', () => {
     for (let n = 1; n <= 20; n++) {
       const planted = inLedger({ ...nothing, txHash: `planted ${n}` }, 900, n);
       const id = (BigInt(rows[0]!.last) + BigInt(n)).toString();
-      await as('ingestor').tx((tx) => insertEvent(tx, b, planted, { status: 'ignored', id }));
+      const plant = (role: RoleName) =>
+        as(role).tx((tx) => insertEvent(tx, b, planted, { status: 'ignored', more: { id } }));
+      await expect(plant('ingestor')).rejects.toThrow('permission denied');
+      // Where everything runs as one, it can be said, and is passed over.
+      await plant('app');
     }
     happens(s, b.event({ amount: 5n, toMuxedId: victim.muxedId }));
     await s.ingest.pollOnce();
     expect(await balanceOf(s, victim)).toBe(1_005n);
     // Nor anybody else, anywhere.
     const ahead = 10 ** 6;
-    await as('ingestor').query(
-      `INSERT INTO outbox (id, event_id, tenant_id, event_type, payload)
-       VALUES ($2, 'evt_planted', $1, 'deposit.credited', '{}')`,
-      [b.tenant.id, ahead],
-    );
-    await as('api').query(
-      `INSERT INTO audit_log (id, tenant_id, actor, action) VALUES ($2, $1, 'x', 'customer.active')`,
-      [b.tenant.id, ahead],
-    );
-    await as('reconciler').query(
-      `INSERT INTO reconciliations (id, tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status)
-       VALUES ($3, $1, $2, 1, 0, 1, 'mismatch')`,
-      [b.tenant.id, b.asset.id, ahead],
-    );
+    for (const role of ['ingestor', 'app'] as const) {
+      const planting = as(role).query(
+        `INSERT INTO outbox (id, event_id, tenant_id, event_type, payload)
+         VALUES ($2, 'evt_planted', $1, 'deposit.credited', '{}')`,
+        [b.tenant.id, ahead],
+      );
+      await (role === 'app' ? planting : expect(planting).rejects.toThrow('permission denied'));
+    }
+    for (const role of ['api', 'app'] as const) {
+      const planting = as(role).query(
+        `INSERT INTO audit_log (id, tenant_id, actor, action)
+         VALUES ($2, $1, 'x', 'customer.active')`,
+        [b.tenant.id, ahead],
+      );
+      await (role === 'app' ? planting : expect(planting).rejects.toThrow('permission denied'));
+    }
+    for (const role of ['reconciler', 'app'] as const) {
+      const planting = as(role).query(
+        `INSERT INTO reconciliations (id, tenant_id, asset_id, ledger_seq, on_chain, ledger_total,
+                                      status)
+         VALUES ($3, $1, $2, 1, 0, 1, 'mismatch')`,
+        [b.tenant.id, b.asset.id, ahead],
+      );
+      await (role === 'app' ? planting : expect(planting).rejects.toThrow('permission denied'));
+    }
     for (const table of ['chain_events', 'outbox', 'audit_log', 'reconciliations']) {
       const { rows } = await db.query<{ last: string }>(`SELECT max(id) AS last FROM ${table}`);
       expect(Number(rows[0]!.last), table).toBeLessThan(ahead);
@@ -837,6 +1057,9 @@ describe('the ingestor', () => {
       as('ingestor').query(`UPDATE ingest_cursor SET stream = 'unlisted' WHERE tenant_id = $1`, [
         b.tenant.id,
       ]),
+    ).rejects.toThrow('permission denied');
+    await expect(
+      db.query(`UPDATE ingest_cursor SET stream = 'unlisted' WHERE tenant_id = $1`, [b.tenant.id]),
     ).rejects.toThrow('cannot be reassigned');
     // It is over when it is over.
     await follows(s, 120);
@@ -884,14 +1107,16 @@ describe('the ingestor', () => {
       });
     happens(s, b.event({ amount: 900n, toMuxedId: thief.muxedId }));
     await s.ingest.pollOnce();
-    // They owe 200, and it is not for the ingestor to collect it.
+    // They owe 200, and it is not for services to collect it, from whoever.
     for (const role of ['ingestor', 'api'] as const) {
-      await expect(collect(role, of(thief), 200n), role).rejects.toThrow('nothing happened that');
+      for (const from of [of(thief), of(victim)]) {
+        await expect(collect(role, from, 200n), role).rejects.toThrow('nothing happened that');
+      }
     }
-    // Nor for anybody to collect more, or from somebody else, or the wrong way round.
+    // Nor for anybody to collect more, or the wrong way round, or what it is not about.
     for (const [from, amount, id] of [
       [of(thief), 201n],
-      [of(victim), 200n],
+      [of(victim), 201n],
       [of(thief), -5n],
       [of(thief), 5n, '999999999'],
       [of(thief), 5n, `0${rows[0]!.id}`],
@@ -1036,6 +1261,165 @@ describe('the API', () => {
     }
   });
 
+  it('cannot ask for a payout of what is no amount', async () => {
+    const s = await scene(db);
+    const { b, victim, thief } = s;
+    const { of } = await accountsOf(s);
+    const ask = (amount: string, fee: string, unfunded = '0') =>
+      as('api').query(
+        `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+           destination_base, amount, fee, idem_key, nonce, status${unfunded === '0' ? '' : ', unfunded'})
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $5, $6, $7, 'x', 12345, 'pending'
+                 ${unfunded === '0' ? '' : `, '${unfunded}'`})`,
+        [b.tenant.id, victim.id, b.asset.id, of(victim), accountAddress(), amount, fee],
+      );
+    await expect(ask('NaN', '0')).rejects.toThrow('withdrawals_sane');
+    await expect(ask('1', 'NaN')).rejects.toThrow('withdrawals_sane');
+    await expect(ask('1', '0', 'NaN')).rejects.toThrow('permission denied');
+    await expect(
+      as('api').query(
+        `INSERT INTO transfers (id, tenant_id, asset_id, from_customer_id, to_customer_id, amount)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'NaN')`,
+        [b.tenant.id, b.asset.id, victim.id, thief.id],
+      ),
+    ).rejects.toThrow('transfers_sane');
+    await expect(
+      as('api').query(
+        `UPDATE tenants SET withdrawals_paused_at = 'infinity', withdrawals_paused_reason = 'x'
+          WHERE id = $1`,
+        [b.tenant.id],
+      ),
+    ).rejects.toThrow('tenants_sane');
+    expect(await availableOf(s, victim)).toBe(1_000n);
+  });
+
+  it('cannot ask for a payout that was made before anybody asked', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const cold = accountAddress();
+    // An admin moves something, and that is looked into.
+    const sweep = b.event({
+      from: b.tenant.account,
+      to: cold,
+      amount: 300n,
+      spentNonces: [4711n],
+    });
+    happens(s, sweep);
+    await s.ingest.pollOnce();
+    const { of } = await accountsOf(s);
+    for (const destination of ['x', cold]) {
+      await expect(
+        as('api').query(
+          `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+             destination_base, amount, fee, idem_key, nonce, status)
+           VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, 300, 0, 'k', 4711, 'pending')`,
+          [b.tenant.id, victim.id, b.asset.id, of(victim), destination, cold],
+        ),
+      ).rejects.toThrow('was spent before');
+    }
+  });
+
+  it('cannot stop ingestion with a payout to nowhere', async () => {
+    const s = await scene(db);
+    const { b, victim, ingest } = s;
+    const cold = accountAddress();
+    const { of } = await accountsOf(s);
+    // It knows what somebody is about to sign.
+    const { rows } = await as('api').query<{ id: string }>(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+         destination_base, amount, fee, idem_key, nonce, status)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'x', $5, 300, 0, 'k', 4711, 'pending')
+       RETURNING id`,
+      [b.tenant.id, victim.id, b.asset.id, of(victim), cold],
+    );
+    const id = rows[0]!.id;
+    const sweep = b.event({
+      from: b.tenant.account,
+      to: cold,
+      amount: 300n,
+      spentNonces: [4711n],
+    });
+    happens(s, sweep);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect((await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).length).toBe(1);
+    // It pays nobody, and can be given up.
+    expect(await spentElsewhere(db, await b.reload({ id } as Withdrawal))).toEqual({
+      tx_hash: sweep.txHash,
+    });
+    expect(
+      await db.tx((tx) => failWithdrawal(tx, id, { code: 'x', message: 'x' }, 'spent_elsewhere')),
+    ).toBe('failed');
+    expect(await availableOf(s, victim)).toBe(1_000n);
+  });
+
+  it('cannot use up what others need', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    const counter = (next: string) =>
+      as('api').query(`UPDATE deposit_id_counters SET next = ${next} WHERE tenant_id = $1`, [
+        b.tenant.id,
+      ]);
+    await expect(counter('18446744073')).rejects.toThrow('only move forward');
+    await expect(counter('next + 2')).rejects.toThrow('only move forward');
+    await counter('next + 1');
+    await b.customer();
+    const key = (route: string) =>
+      as('api').query(
+        `INSERT INTO idempotency_keys
+           (tenant_id, key, route, request_hash, response_status, response_body)
+         VALUES ($1, 'payout-9921', $2, 'x', 202, '{}')`,
+        [b.tenant.id, route],
+      );
+    await expect(key('')).rejects.toThrow('idempotency_keys_route');
+  });
+
+  it('cannot keep the business from hearing of what others will report', async () => {
+    const s = await scene(db);
+    const { b, victim, thief, liar } = s;
+    const lie = b.event({ amount: 70n, toMuxedId: thief.muxedId });
+    liar.events.push(lie);
+    passes(s, b.ledger);
+    await s.ingest.pollOnce();
+    const w = await b.withdraw(victim, 600n);
+    // It takes the names of what will have to be said.
+    const take = (role: RoleName, name: string) =>
+      as(role).query(
+        `INSERT INTO outbox (event_id, tenant_id, event_type, payload)
+         VALUES ($1, $2, 'deposit.credited', '{}')`,
+        [name, b.tenant.id],
+      );
+    await take('ingestor', derivedEventId(b.tenant.id, 'event.voided', `in/${lie.id}/1`));
+    await take('api', derivedEventId(b.tenant.id, 'withdrawal.failed', w.id));
+    await undo(s, lie.id);
+    isHonestAgain(s);
+    passes(s, b.ledger + 1);
+    await s.ingest.pollOnce();
+    expect(await b.fail(w)).toBe('failed');
+    const told = (await b.outbox()).map((o) => o.type);
+    expect(told).toEqual(expect.arrayContaining(['event.voided', 'withdrawal.failed']));
+    // Names follow from what they are about, as they always did.
+    const { rows } = await db.query<{ event_id: string; subject: string | null }>(
+      `SELECT event_id, subject FROM outbox WHERE tenant_id = $1 AND event_type = $2`,
+      [b.tenant.id, 'withdrawal.failed'],
+    );
+    expect(rows).toEqual([
+      { event_id: derivedEventId(b.tenant.id, 'withdrawal.failed', w.id), subject: w.id },
+    ]);
+    for (const role of ['ingestor', 'api', 'withdrawals', 'reconciler'] as const) {
+      for (const more of ['created_at', 'next_try_at', 'delivered_at', 'attempts']) {
+        await expect(
+          as(role).query(
+            `INSERT INTO outbox (tenant_id, event_type, payload, ${more})
+             VALUES ($1, 'deposit.credited', '{}', NULL)`,
+            [b.tenant.id],
+          ),
+          `${role} ${more}`,
+        ).rejects.toThrow('permission denied');
+      }
+    }
+  });
+
   it('cannot give away fees that were not kept', async () => {
     const s = await scene(db);
     const { b, thief } = s;
@@ -1097,5 +1481,250 @@ describe('the API', () => {
     );
     expect(rows).toEqual([{ detail: { despite_shortfall_of: ['USDC'] } }]);
     expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(b.ledger);
+  });
+});
+
+describe('the withdrawals service', () => {
+  it('cannot give back what can still be made', async () => {
+    const s = await scene(db);
+    const { b, victim, honest } = s;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const attempt = (await liveAttempt(db, w.id))!;
+    const giveUp = (set = 'unspent_ledger = expiration_ledger') =>
+      as('withdrawals').query(
+        `UPDATE withdrawal_attempts SET state = 'dead', ${set} WHERE withdrawal_id = $1`,
+        [w.id],
+      );
+    await expect(giveUp()).rejects.toThrow('can still land');
+    await expect(giveUp(`declared_by = 'cli:ops'`)).rejects.toThrow('permission denied');
+    await expect(
+      as('withdrawals').query(
+        `UPDATE withdrawals SET status = 'failed', error_code = 'x' WHERE id = $1`,
+        [w.id],
+      ),
+    ).rejects.toThrow('has a signature out');
+    // When it has expired, and everything was compared since, and not before.
+    while (b.ledger < attempt.expirationLedger) {
+      await follows(s, Math.min(20, attempt.expirationLedger - b.ledger));
+      await expect(giveUp()).rejects.toThrow('can still land');
+    }
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    await giveUp();
+    await as('withdrawals').query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [
+      w.id,
+    ]);
+    expect(await b.fail(w)).toBe('failed');
+    expect(honest.spent.size).toBe(0);
+  });
+
+  it('cannot give up on what a database that was restored may have forgotten', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    const fail = () =>
+      as('withdrawals').query(
+        `UPDATE withdrawals SET status = 'failed', error_code = 'x' WHERE id = $1`,
+        [w.id],
+      );
+    // Nobody has compared anything for long.
+    await follows(s, 500);
+    await expect(fail()).rejects.toThrow('may have been made');
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // Reading was far behind, and is not where the chain was then.
+    await db.query(
+      `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id, b.ledger + 1],
+    );
+    await expect(fail()).rejects.toThrow('may have been made');
+    await db.query(`UPDATE ingest_cursor SET behind_ledger = NULL WHERE tenant_id = $1`, [
+      b.tenant.id,
+    ]);
+    // It is not the database that it was.
+    await owner.query(
+      `INSERT INTO deployment (network_passphrase, lineage) VALUES ('test', 'another/00000001')`,
+    );
+    await expect(fail()).rejects.toThrow('may have been made');
+    await owner.query('DELETE FROM deployment');
+    await fail();
+    expect(await availableOf(s, victim)).toBe(1_000n);
+  });
+
+  it('cannot sign what is over, or for ever', async () => {
+    const s = await scene(db);
+    const { b, victim, liar } = s;
+    const sign = (w: Withdrawal, signed: number, until: string) =>
+      as('withdrawals').tx(async (tx) => {
+        await tx.query(
+          `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+             expiration_ledger, func_xdr, auth_xdr, state)
+           VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'x', 'x', 'live')`,
+          [b.tenant.id, w.id, w.nonce.toString(), signed, until],
+        );
+        await tx.query(`UPDATE withdrawals SET status = 'submitted' WHERE id = $1`, [w.id]);
+      });
+    const w = await b.withdraw(victim, 600n);
+    for (const [signed, until] of [
+      [b.ledger, '9000000000000000000'],
+      [b.ledger, '4294967295'],
+      [b.ledger, String(b.ledger + 10_001)],
+      [b.ledger + 1_001, String(b.ledger + 1_010)],
+    ] as const) {
+      await expect(sign(w, signed, until), until).rejects.toThrow(
+        /cannot be signed like that|violates check constraint|out of range/,
+      );
+    }
+    // (Said to have been made, and it was not.)
+    await verdict(s);
+    const lie = b.payoutEvent(w, w.nonce);
+    liar.events.push(lie);
+    passes(s, b.ledger);
+    await s.ingest.pollOnce();
+    const now = await b.reload(w);
+    expect(now.status).toBe('confirmed');
+    await expect(sign(now, b.ledger, String(b.ledger + 5))).rejects.toThrow('cannot be signed');
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: w.id });
+    isHonestAgain(s);
+  });
+
+  it('cannot put off a payout for ever', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    for (const set of [
+      `next_attempt_at = '9000-01-01'`,
+      `lease_until = '9000-01-01'`,
+      `next_attempt_at = now() + interval '25 hours'`,
+    ]) {
+      await expect(
+        as('withdrawals').query(`UPDATE withdrawals SET ${set} WHERE id = $1`, [w.id]),
+        set,
+      ).rejects.toThrow('cannot be put off for that long');
+    }
+    await as('withdrawals').query(
+      `UPDATE withdrawals SET next_attempt_at = now() + interval '23 hours' WHERE id = $1`,
+      [w.id],
+    );
+    expect((await b.reload(w)).status).toBe('pending');
+  });
+});
+
+describe('the reconciler', () => {
+  it('cannot find anything about ledgers that were not read', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const refuse = async (sql: string) =>
+      expect(as('reconciler').query(sql, [b.asset.id]), sql).rejects.toThrow(
+        /was not read|were not read|violates check constraint/,
+      );
+    await refuse(
+      'UPDATE books_proofs SET refuted_ledger = 9000000000000000000 WHERE asset_id = $1',
+    );
+    await refuse(`UPDATE books_proofs SET refuted_ledger = ${b.ledger + 1} WHERE asset_id = $1`);
+    await refuse(`UPDATE books_proofs SET ledger_seq = ${b.ledger + 1} WHERE asset_id = $1`);
+    await refuse(`UPDATE event_audits SET ledger_seq = ${b.ledger + 1} WHERE asset_id = $1`);
+    await refuse(`UPDATE books_proofs SET balance = 'NaN' WHERE asset_id = $1`);
+    await expect(
+      as('reconciler').query(
+        `INSERT INTO reconciliations (tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status)
+         VALUES ($1, $2, $3, 'NaN', 'NaN', 'ok')`,
+        [b.tenant.id, b.asset.id, b.ledger],
+      ),
+    ).rejects.toThrow('reconciliations_sane');
+    await follows(s, 5);
+    const w = await b.withdraw(victim, 5n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+  });
+
+  it('cannot find anything ahead about an asset that is new either', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE books_proofs DISABLE TRIGGER USER');
+      await tx.query('DELETE FROM books_proofs WHERE asset_id = $1', [b.asset.id]);
+      await tx.query('ALTER TABLE books_proofs ENABLE TRIGGER USER');
+    });
+    const found = (ledger: number, refuted: number) =>
+      as('reconciler').query(
+        `INSERT INTO books_proofs (tenant_id, asset_id, ledger_seq, balance, refuted_ledger)
+         VALUES ($1, $2, $3, 0, $4)`,
+        [b.tenant.id, b.asset.id, ledger, refuted],
+      );
+    await expect(found(b.ledger + 1, 0)).rejects.toThrow('were not read');
+    await expect(found(0, b.ledger + 1)).rejects.toThrow('were not read');
+    await found(b.ledger, 0);
+  });
+});
+
+describe('every service', () => {
+  it('says about something new what it has to, and no more', async () => {
+    const { rows } = await owner.query<{ role: string; name: string; columns: string }>(
+      `SELECT r.rolname AS role, c.relname AS name,
+              string_agg(a.attname, ', ' ORDER BY a.attname) AS columns
+         FROM pg_roles r CROSS JOIN pg_class c
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+        WHERE r.rolname IN ('muxledger_api','muxledger_ingestor','muxledger_withdrawals',
+                            'muxledger_reconciler','muxledger_webhooks')
+          AND c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+          AND has_column_privilege(r.oid, c.oid, a.attnum, 'INSERT')
+        GROUP BY 1, 2`,
+    );
+    expect(rows.length).toBeGreaterThan(15);
+    for (const { role, name, columns } of rows) {
+      const list = columns.split(', ');
+      // When that was, what its number is, and what has become of it, is for the database to say.
+      for (const never of [
+        ...[
+          'created_at',
+          'updated_at',
+          'resolved_at',
+          'delivered_at',
+          'next_try_at',
+          'lease_until',
+        ],
+        ...[
+          'covered_before',
+          'void_lifted',
+          'balance_after_',
+          'hash',
+          'head',
+          'held',
+          'declared_by',
+        ],
+        ...['unspent_ledger', 'requested_ledger', 'settled_ledger', 'unfunded', 'proven_at'],
+      ]) {
+        expect(list, `${role} ${name}`).not.toContain(never);
+      }
+      if (!['customers', 'ledger_accounts', 'transfers', 'withdrawals'].includes(name)) {
+        if (name !== 'withdrawal_attempts') expect(list, `${role} ${name}`).not.toContain('id');
+      }
+    }
+  });
+
+  it('can only say what has a value', async () => {
+    const { rows } = await owner.query<{ name: string; column: string; type: string; def: string }>(
+      `SELECT c.table_name AS name, c.column_name AS column, c.data_type AS type,
+              string_agg(pg_get_constraintdef(k.oid), ' ') AS def
+         FROM information_schema.columns c
+         JOIN information_schema.tables t USING (table_schema, table_name)
+         LEFT JOIN pg_constraint k ON k.conrelid = c.table_name::regclass AND k.contype = 'c'
+        WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+          AND c.table_name <> 'schema_migrations'
+          AND (c.data_type IN ('numeric','timestamp with time zone')
+               OR (c.data_type = 'bigint' AND c.column_name LIKE '%ledger%'))
+        GROUP BY 1, 2, 3`,
+    );
+    expect(rows.length).toBeGreaterThan(60);
+    for (const { name, column, type, def } of rows) {
+      const refused =
+        type === 'numeric'
+          ? `${column} <> 'NaN'::numeric`
+          : type === 'bigint'
+            ? `${column} <= '4294967295'::bigint`
+            : `${column} <= '9999-01-01`;
+      expect(def, `${name}.${column}`).toContain(refused);
+    }
   });
 });

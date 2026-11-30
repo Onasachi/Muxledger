@@ -1,5 +1,6 @@
 import {
   type Attempt,
+  addressOf,
   attemptFate,
   beginAttempt,
   closeDeadAttempt,
@@ -35,9 +36,7 @@ import {
   checkPayout,
   type Ed25519Signer,
   hostFunction,
-  InvalidAddressError,
   type PayoutRefusal,
-  parseAddress,
   type RpcClient,
   readContextRules,
   readNonce,
@@ -243,7 +242,7 @@ export class WithdrawalWorker {
     }
 
     // What is signed is where it goes. What is recognised is this.
-    if (baseOf(withdrawal.destination) !== withdrawal.destinationBase) {
+    if (addressOf(withdrawal.destination)?.base !== withdrawal.destinationBase) {
       logger.error({ withdrawal: withdrawal.id }, 'the destination is not what it says it is');
       return releaseWithdrawal(db, withdrawal.id, 300);
     }
@@ -716,16 +715,6 @@ function nextLook(outcome: SubmitOutcome): number {
       return 5;
     default:
       return 10;
-  }
-}
-
-/** Where an address leads, if it is one. */
-function baseOf(address: string): string | null {
-  try {
-    return parseAddress(address).base;
-  } catch (error) {
-    if (!(error instanceof InvalidAddressError)) throw error;
-    return null;
   }
 }
 

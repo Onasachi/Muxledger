@@ -4,9 +4,10 @@
  */
 import {
   assignSuspense,
+  bookedElsewhere,
   Database,
   failWithdrawal,
-  listDebts,
+  listLosses,
   transfer,
   voidEvent,
   type Withdrawal,
@@ -101,16 +102,17 @@ it('what an operation reads does not depend on how much there is', async () => {
     );
     const wrong = await b.deposit(d, 3n);
     const said = { reason: 'x', actor: 'x' };
-    const undo = (eventId: string, direction: 'in' | 'out') =>
-      db.tx((tx) => voidEvent(tx, b.tenant.id, { eventId, direction, ...said }));
+    const undo = (eventId: string, direction: 'in' | 'out', madeIn: string | null = null) =>
+      db.tx((tx) => voidEvent(tx, b.tenant.id, { eventId, direction, madeIn, ...said }));
     await measure('void', () => undo(wrong.id, 'in'));
-    await measure('what is owed', () => listDebts(db, b.tenant.id));
+    await measure('what is owed', () => listLosses(db, b.tenant.id));
     // Said to have been made, and really made in something that was booked as something else.
     const paid = await b.withdraw(c, 2n);
     const [lie, real] = [b.payoutEvent(paid, paid.nonce), b.payoutEvent(paid, paid.nonce)];
     await b.ingest([lie, real]);
     await measure('reopening', async () => {
-      expect(await undo(lie.id, 'out')).toMatchObject({ madeIn: real.id });
+      expect(await bookedElsewhere(db, paid)).toBe(real.id);
+      expect(await undo(lie.id, 'out', real.id)).toMatchObject({ madeIn: real.id });
     });
   };
   // Enough times for plans to be kept.

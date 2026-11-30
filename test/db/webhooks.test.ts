@@ -9,7 +9,7 @@ import {
 } from '@muxledger/core';
 import { WebhookDispatcher } from '@muxledger/webhooks';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
-import { createDatabase } from '../helpers/db.js';
+import { createDatabase, type RoleName } from '../helpers/db.js';
 import { Books } from '../helpers/fixtures.js';
 import { eventually } from '../helpers/system.js';
 
@@ -17,10 +17,11 @@ const box = new SecretBox('11'.repeat(32));
 const silent = { info() {}, warn() {}, error() {} };
 
 let db: Database;
+let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 const servers: Server[] = [];
 beforeEach(async () => {
-  ({ db, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterEach(async () => {
   for (const server of servers.splice(0)) {
@@ -151,4 +152,55 @@ it('payouts of tenants take turns, too', async () => {
     new Set([busy.books.tenant.id, calm.books.tenant.id]),
   );
   expect(await leaseWithdrawals(db, { limit: 10, leaseSeconds: 60 })).toHaveLength(10);
+});
+
+describe('whoever took over a service', () => {
+  it.each([
+    ['ingestor', 'deposit.credited'],
+    ['api', 'deposit.credited'],
+    ['withdrawals', 'withdrawal.failed'],
+    ['reconciler', 'reconciliation.mismatch'],
+  ] as const)('cannot stop what others are told, as the %s', async (role, type) => {
+    const [a, other] = [await business(true), await business(true)];
+    const report = (more: Record<string, string>) =>
+      as(role).query(
+        `INSERT INTO outbox (tenant_id, event_type, payload${Object.keys(more)
+          .map((name) => `, ${name}`)
+          .join('')})
+         VALUES ($1, $2, '{}'${Object.values(more)
+           .map((value) => `, '${value}'`)
+           .join('')})`,
+        [a.books.tenant.id, type],
+      );
+    const tries: Record<string, string>[] = [
+      { created_at: 'infinity' },
+      { next_try_at: '2020-01-01' },
+      { attempts: '2147483647' },
+    ];
+    for (const more of tries) {
+      await expect(report(more), JSON.stringify(more)).rejects.toThrow('permission denied');
+    }
+    for (let i = 0; i < 20; i++) await report({});
+    for (let i = 0; i < 10; i++) await other.books.deposit(null, 1n);
+    const own = dispatcher();
+    for (let i = 0; i < 20; i++) await own.dispatchOnce();
+    expect(other.seen).toHaveLength(10);
+  });
+
+  it('cannot leave webhooks that are never due, or that fail whoever takes them', async () => {
+    const { books, seen } = await business(true);
+    for (let i = 0; i < 3; i++) await books.deposit(null, 1n);
+    const set = (sql: string) => as('webhooks').query(`UPDATE outbox SET ${sql}`);
+    for (const sql of [
+      `next_try_at = 'infinity'`,
+      `lease_until = 'infinity'`,
+      `first_try_at = '-infinity'`,
+      `next_try_at = '200000-01-01'`,
+    ]) {
+      await expect(set(sql), sql).rejects.toThrow('outbox_sane');
+    }
+    await set('attempts = 2147483647');
+    await dispatcher().dispatchOnce();
+    expect(seen).toHaveLength(3);
+  });
 });

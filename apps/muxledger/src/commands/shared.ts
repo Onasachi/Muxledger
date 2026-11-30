@@ -1,6 +1,6 @@
 import { Database, getTenant, isUuid, listTenants, type Tenant } from '@muxledger/core';
 import { UsageError } from '../args.js';
-import { required } from '../config.js';
+import { read, required } from '../config.js';
 
 export type Command = (argv: string[]) => Promise<void>;
 
@@ -35,5 +35,5 @@ export async function findTenant(db: Database, ref: string): Promise<Tenant> {
 
 /** The human running the command, for the audit log. */
 export function operator(): string {
-  return `cli:${process.env['USER'] ?? 'unknown'}`;
+  return `cli:${read(process.env, 'MUXLEDGER_OPERATOR') ?? read(process.env, 'USER') ?? 'unknown'}`;
 }

@@ -5,7 +5,7 @@ import type { Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { derivedUuid, uuid } from './ids.js';
 import { type AccountKind, accountId, lockAvailable, post } from './ledger.js';
-import { repay } from './repayments.js';
+import { bear } from './repayments.js';
 import { FEES, insufficient } from './transfers.js';
 
 export const SUSPENSE = 'suspense';
@@ -15,7 +15,8 @@ export const SUSPENSE = 'suspense';
  * changes, and `world` is out of reach: only the chain can say what the pool holds.
  *
  * This is how the shortfall after a clawback finds someone to bear it, and an opening
- * balance its owner.
+ * balance its owner. What is paid into suspense settles what was lost: what the payer owes
+ * first, then what has been missing longest, or what was said.
  */
 export async function adjust(
   tx: Tx,
@@ -30,8 +31,16 @@ export async function adjust(
     actor: Actor;
     /** Done once, however often it is asked for. */
     key?: string;
+    /** The event whose loss is borne. */
+    for?: string;
   },
-): Promise<{ txnId: string; repeated: boolean; repaid: bigint }> {
+): Promise<{
+  txnId: string;
+  repeated: boolean;
+  /** What of it has settled losses, and of which events. */
+  repaid: bigint;
+  settled: { eventId: string; amount: bigint }[];
+}> {
   if (params.from === params.to) {
     throw new LedgerError('invalid_request', 'both sides are the same account');
   }
@@ -57,14 +66,24 @@ export async function adjust(
     from: params.from,
     to: params.to,
     amount: params.amount.toString(),
+    ...(params.for !== undefined && { for: params.for }),
   };
-  const { rows: before } = await tx.query<{ same: boolean; repaid: string | null }>(
-    `SELECT detail @> $2::jsonb AS same, detail ->> 'repaid' AS repaid FROM audit_log
-      WHERE action = 'ledger.adjusted' AND target = $1`,
-    [txnId, JSON.stringify(what)],
+  const { rows: before } = await tx.query<{
+    same: boolean;
+    repaid: string | null;
+    settled: { event_id: string; amount: string }[] | null;
+  }>(
+    `SELECT detail @> $2::jsonb AND (detail ->> 'for') IS NOT DISTINCT FROM $3 AS same,
+            detail ->> 'repaid' AS repaid, detail -> 'settled' AS settled
+       FROM audit_log WHERE action = 'ledger.adjusted' AND target = $1`,
+    [txnId, JSON.stringify(what), params.for ?? null],
   );
   if (before[0]?.same) {
-    return { txnId, repeated: true, repaid: BigInt(before[0].repaid ?? 0) };
+    const settled = (before[0].settled ?? []).map((s) => ({
+      eventId: s.event_id,
+      amount: BigInt(s.amount),
+    }));
+    return { txnId, repeated: true, repaid: BigInt(before[0].repaid ?? 0), settled };
   }
   if (before.length > 0) {
     throw new LedgerError('invalid_request', 'this key was used for something else');
@@ -72,28 +91,36 @@ export async function adjust(
 
   let available = await lockAvailable(tx, source);
   if (params.from === SUSPENSE) {
-    // What is waiting to be assigned belongs to whoever sent it.
-    const { rows } = await tx.query<{ waiting: string }>(
-      `SELECT COALESCE(sum(amount), 0) AS waiting FROM chain_events
-        WHERE tenant_id = $1 AND asset_id = $2 AND direction = 'in' AND status = 'suspense'`,
+    // What is waiting to be assigned belongs to whoever sent it. What was lost is missing from
+    // what is there, and is not made up for by it.
+    const { rows } = await tx.query<{ waiting: string; lost: string }>(
+      `SELECT (SELECT COALESCE(sum(amount), 0) FROM chain_events
+                WHERE tenant_id = $1 AND asset_id = $2 AND direction = 'in'
+                  AND status = 'suspense') AS waiting,
+              (SELECT COALESCE(sum(short), 0) FROM losses($1) WHERE asset = $2) AS lost`,
       [tenantId, asset.id],
     );
-    available -= BigInt(rows[0]!.waiting);
+    available += BigInt(rows[0]!.lost) - BigInt(rows[0]!.waiting);
   }
   if (available < params.amount) throw insufficient(available);
 
-  // Whoever owes something pays that back first.
-  const repaid =
-    params.to === SUSPENSE && params.from !== FEES
-      ? await repay(tx, {
+  const borne =
+    params.to === SUSPENSE
+      ? await bear(tx, {
           tenantId,
           assetId: asset.id,
-          customerId: params.from,
+          customerId: params.from === FEES ? null : params.from,
           account: source,
           suspense: target,
           most: params.amount,
+          ...(params.for !== undefined && { of: params.for }),
         })
-      : 0n;
+      : [];
+  if (params.for !== undefined && borne.length === 0) {
+    throw new LedgerError('invalid_request', `nothing is missing of event ${params.for}`);
+  }
+  const settled = borne.map(({ eventId, amount }) => ({ eventId, amount }));
+  const repaid = settled.reduce((total, { amount }) => total + amount, 0n);
   const amount = params.amount - repaid;
   if (amount > 0n) {
     await post(tx, {
@@ -116,8 +143,11 @@ export async function adjust(
     detail: {
       ...what,
       reason: params.reason,
-      ...(repaid > 0n && { repaid: repaid.toString() }),
+      ...(repaid > 0n && {
+        repaid: repaid.toString(),
+        settled: settled.map((s) => ({ event_id: s.eventId, amount: s.amount.toString() })),
+      }),
     },
   });
-  return { txnId, repeated: false, repaid };
+  return { txnId, repeated: false, repaid, settled };
 }

@@ -30,6 +30,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vi
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc, ingestor, payouts, reconciler } from '../helpers/fake-rpc.js';
 import { accountAddress, another, Books } from '../helpers/fixtures.js';
+import { insertEvent } from '../helpers/two-rpcs.js';
 
 let db: Database;
 let as: (role: RoleName) => Database;
@@ -690,52 +691,6 @@ describe('the reconciler', () => {
 
 type Queries = { query: Database['query'] };
 
-async function insertEvent(
-  tx: Queries,
-  b: Books,
-  e: PoolEvent,
-  what: {
-    status: string;
-    customer?: string;
-    withdrawal?: string;
-    nonces?: bigint[];
-    direction?: 'in' | 'out';
-    resolved?: boolean;
-    asset?: string;
-  },
-): Promise<string> {
-  const { rows } = await tx.query<{ id: string }>(
-    `INSERT INTO chain_events
-       (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
-        token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, customer_id,
-        withdrawal_id, spent_nonces, resolved_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING id`,
-    [
-      b.tenant.id,
-      e.id,
-      what.direction ?? (e.from === b.tenant.account ? 'out' : 'in'),
-      e.type,
-      e.ledger,
-      e.txHash,
-      e.opIndex,
-      e.eventIndex,
-      e.token,
-      what.asset ?? b.asset.id,
-      e.from,
-      e.to,
-      e.amount.toString(),
-      e.toMuxedId?.toString() ?? null,
-      e.closedAt,
-      what.status,
-      what.customer ?? null,
-      what.withdrawal ?? null,
-      what.nonces?.map(String) ?? null,
-      what.resolved ? new Date() : null,
-    ],
-  );
-  return rows[0]!.id;
-}
-
 /** Tries something as a service, and undoes it. */
 async function attempt(role: RoleName, work: (tx: Queries) => Promise<unknown>): Promise<void> {
   await as(role).tx(async (tx) => {
@@ -860,8 +815,12 @@ describe('whoever took over the ingestor', () => {
       ['to somebody else', incoming, { ...credited, customer: thief.id }],
       ['to nobody', incoming, { status: 'credited' }],
       ['without an ID', { ...incoming, toMuxedId: null }, credited],
-      ['as assigned', incoming, { ...credited, resolved: true }],
-      ['as assigned from suspense', incoming, { status: 'suspense', resolved: true }],
+      ['as assigned', incoming, { ...credited, more: { resolved_at: new Date() } }],
+      [
+        'as assigned from suspense',
+        incoming,
+        { status: 'suspense', more: { resolved_at: new Date() } },
+      ],
       ['as going out', incoming, { ...credited, direction: 'out' }],
       ['as void', incoming, { ...credited, status: 'void' }],
       ['of another ledger', { ...incoming, ledger: incoming.ledger + 1 }, credited],
@@ -879,7 +838,7 @@ describe('whoever took over the ingestor', () => {
     ];
     for (const [how, event, what] of tries) {
       const tried = attempt('ingestor', (tx) => insertEvent(tx, b, event, what));
-      await expect(tried, how).rejects.toThrow(/cannot be|is not of|violates/);
+      await expect(tried, how).rejects.toThrow(/cannot be|is not of|violates|permission denied/);
     }
     // And what it may do, it may.
     for (const [event, what] of [
@@ -1058,7 +1017,16 @@ describe('whoever took over the ingestor', () => {
           [b.tenant.id, next.id, next.nonce.toString(), state],
         ),
       );
-      await expect(insert, state).rejects.toThrow(/cannot start|not seen on the chain/);
+      await expect(insert, state).rejects.toThrow('permission denied');
+      const without = attempt('ingestor', (tx) =>
+        tx.query(
+          `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+             expiration_ledger, func_xdr, auth_xdr, state)
+           VALUES (gen_random_uuid(), $1, $2, $3, 1, 1, '', '', $4)`,
+          [b.tenant.id, next.id, next.nonce.toString(), state],
+        ),
+      );
+      await expect(without, state).rejects.toThrow(/cannot start|not seen on the chain/);
     }
   });
 

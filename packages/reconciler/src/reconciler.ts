@@ -388,7 +388,8 @@ export class Reconciler {
       return `the RPC is at ledger ${ledger}, ${ledgerSeq - ledger} behind ingestion`;
     }
     const tip = closeTime((await this.#o.rpc.getHealth(signal)).latestLedgerCloseTime);
-    const age = tip === null ? 0 : Date.now() - tip.getTime();
+    if (!tip) return 'the RPC does not say when its latest ledger closed';
+    const age = Date.now() - tip.getTime();
     return age > MAX_AGE_MS
       ? `the latest ledger of the RPC closed ${Math.round(age / 1_000)} seconds ago`
       : null;

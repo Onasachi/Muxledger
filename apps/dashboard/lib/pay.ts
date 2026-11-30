@@ -121,6 +121,9 @@ export async function preparePayment(params: {
   }
 }
 
+/** By then a transaction that was taken before is there, if it was taken. */
+const LEDGERS_LATER = 2;
+
 /** A payment of ours is far below this. */
 const MAX_XDR = 20_000;
 
@@ -164,17 +167,19 @@ async function send(hash: string, signed: string): Promise<Receipt> {
   if (sent?.status === 'TRY_AGAIN_LATER') {
     throw new PayError('The network is busy. Nothing was sent. Try again in a moment.');
   }
-  if (sent?.status === 'ERROR') {
-    // Also the answer about a transaction that was sent before, and has happened since.
-    const result = await look();
-    if (result?.status === 'SUCCESS') return { hash, ledger: result.ledger! };
-    if (result === null) throw unknown();
-    throw new PayError('The network refused this transaction. Nothing was sent.');
-  }
+  // Also the answer about a transaction that was sent before, and is happening or has happened.
+  const refused = sent?.status === 'ERROR';
+  let seen: number | null = null;
   for (let i = 0; i < 60; i++) {
     const result = await look();
     if (result?.status === 'SUCCESS') return { hash, ledger: result.ledger! };
     if (result?.status === 'FAILED') throw new PayError('The payment failed. Nothing was sent.');
+    if (refused && result) {
+      seen ??= result.latestLedger;
+      if (result.latestLedger >= seen + LEDGERS_LATER) {
+        throw new PayError('The network refused this transaction. Nothing was sent.');
+      }
+    }
     await sleep(1_000);
   }
   throw unknown();

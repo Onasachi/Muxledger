@@ -62,6 +62,9 @@ export function movements(
   ];
 }
 
+/** Events that are booked and did not happen, of which so many are looked at. */
+const BEYOND = 1_000;
+
 /** Every event up to this ledger was found to be the one on the chain. */
 export async function comparedThrough(db: Queryable, asset: Asset): Promise<number> {
   const { rows } = await db.query<{ ledger_seq: string }>(
@@ -98,16 +101,21 @@ export async function compareEvents(
       [asset.tenantId, seen.through],
     );
     if (!reached) return 'behind';
+    // What is booked beyond what happened is not read to its end. Enough of it is.
+    const most = seen.movements.length + BEYOND;
     const { rows } = await tx.query<BookedRow>(
       `SELECT ${BOOKED} FROM chain_events
         WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void'
-          AND event_id >= $3 AND event_id < $4 AND ledger_seq > $5 AND ledger_seq <= $6`,
+          AND event_id >= $3 AND event_id < $4 AND ledger_seq > $5 AND ledger_seq <= $6
+        ORDER BY event_id LIMIT $7`,
       [
         ...[asset.tenantId, asset.id, startOfLedger(seen.from + 1)],
-        ...[startOfLedger(seen.through + 1), seen.from, seen.through],
+        ...[startOfLedger(seen.through + 1), seen.from, seen.through, most + 1],
       ],
     );
-    const differences = differ(rows.map(fromBooked), seen.movements);
+    const all = differ(rows.map(fromBooked), seen.movements);
+    const differences =
+      rows.length > most ? all.filter(({ what }) => what === 'not_on_chain') : all;
     if (differences.length === 0) {
       await tx.query(
         `UPDATE event_audits SET ledger_seq = $3, compared_at = now()

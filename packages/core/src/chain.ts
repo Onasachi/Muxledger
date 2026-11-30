@@ -1,4 +1,4 @@
-import { endOfLedgerCursor, parseAddress, type TokenEvent } from '@muxledger/stellar';
+import { endOfLedgerCursor, type TokenEvent } from '@muxledger/stellar';
 import type { Asset } from './assets.js';
 import { type Customer, findByMuxedIds } from './customers.js';
 import type { Queryable, Tx } from './db.js';
@@ -7,7 +7,7 @@ import { accountId, customerAccounts, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { repay } from './repayments.js';
 import { raiseAlert, type Tenant } from './tenants.js';
-import { settleWithdrawal } from './withdrawals.js';
+import { addressOf, settleWithdrawal } from './withdrawals.js';
 
 /** A token event that touched a pool, ready to be booked. */
 export interface PoolEvent extends TokenEvent {
@@ -321,9 +321,10 @@ async function formerWithdrawal(tx: Tx, tenant: Tenant, event: PoolEvent) {
 /** Whether the event's ID is the one in the address that was to be paid. */
 function pays(event: PoolEvent, destination: string): boolean {
   // A burn event carries no ID.
-  if (event.type === 'burn') return true;
+  if (event.type === 'burn') return addressOf(destination) !== null;
+  const address = addressOf(destination);
   return (
-    !event.hasUnusableMuxedId && event.toMuxedId === (parseAddress(destination).muxedId ?? null)
+    address !== null && !event.hasUnusableMuxedId && event.toMuxedId === (address.muxedId ?? null)
   );
 }
 
@@ -601,6 +602,12 @@ export async function rewindCursor(
     [tenantId, endOfLedgerCursor(toLedger), toLedger, tip ?? null],
   );
   if (!rowCount) return false;
+  // What is not listed is counted, so it is not read twice. But it may have gone too far as well.
+  await tx.query(
+    `UPDATE ingest_cursor SET cursor = $2, ledger_seq = $3, latest_ledger = $3, behind_ledger = NULL
+      WHERE tenant_id = $1 AND stream = 'unlisted' AND ledger_seq > $3`,
+    [tenantId, endOfLedgerCursor(tip ?? 0), tip ?? null],
+  );
   await compareAgain(tx, tenantId, toLedger);
   await tx.query(
     `UPDATE books_proofs SET ledger_seq = LEAST(ledger_seq, $2),
@@ -750,7 +757,8 @@ export async function countUnlisted(tx: Tx, tenantId: string, event: PoolEvent):
         last_from, last_amount, last_muxed_id)
      VALUES ($1, $2, $3, 1, $4, $4, $5, $6, $7, $8, $9)
      ON CONFLICT (tenant_id, token_c) DO UPDATE SET
-       events = unlisted_tokens.events + 1, last_ledger = EXCLUDED.last_ledger,
+       events = LEAST(unlisted_tokens.events, 9000000000000000000) + 1,
+       last_ledger = EXCLUDED.last_ledger,
        last_event_id = EXCLUDED.last_event_id, last_tx_hash = EXCLUDED.last_tx_hash,
        last_from = EXCLUDED.last_from, last_amount = EXCLUDED.last_amount,
        last_muxed_id = EXCLUDED.last_muxed_id, seen_at = now()
