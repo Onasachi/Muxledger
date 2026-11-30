@@ -1,0 +1,81 @@
+# On Render
+
+For Testnet. All of MuxLedger runs in one process there, with one role in the database, and the operator key is
+an environment variable. For Mainnet, see [Self-hosting](self-hosting.md): services with roles of their own, and
+keys in a KMS or Vault.
+
+## What it makes
+
+[`render.yaml`](../render.yaml) is a [Blueprint](https://render.com/docs/infrastructure-as-code). In November 2026:
+
+| What                  |                                                         | US$ a month |
+| --------------------- | ------------------------------------------------------- | ----------- |
+| `muxledger`           | API, ingestor, payouts, reconciler, webhooks. Always on | 7           |
+| `muxledger-db`        | Postgres 17, 1 GB of disk, not reachable from outside   | 6.30        |
+| `muxledger-dashboard` | For who has an API key. Sleeps when nobody visits       | 0           |
+| `muxledger-pay`       | The pay page, for strangers. Sleeps when nobody visits  | 0           |
+
+Not on a free plan: that one [sleeps](https://render.com/docs/free) after 15 minutes without a visitor, and what
+sleeps neither credits deposits nor makes payouts. A free database is deleted after 30 days, and a grace period.
+
+Whoever owns the database migrates it, at every start. What serves connects as `muxledger_app`, which can neither
+change tables nor switch off triggers, and the owner's password is not in its environment.
+
+## Making it
+
+1. A Render account, with a way to pay. Connect Bitbucket (or wherever your copy of this repository is).
+2. **New → Blueprint**, this repository, branch `main`. Render shows what it will make, and asks for three secrets:
+
+   | Secret                     |                                                                                          |
+   | -------------------------- | ---------------------------------------------------------------------------------------- |
+   | `MUXLEDGER_ENCRYPTION_KEY` | 32 random bytes (`openssl rand -hex 32`), or the one of a database that is brought along |
+   | `SUBMITTER_SECRET_KEYS`    | `S...` of a funded account that pays the fees                                            |
+   | `TESTNET_OPERATOR_SEED`    | `S...` of the operator, for a tenant with `--operator-key local:TESTNET_OPERATOR_SEED`   |
+
+3. **Deploy Blueprint**, and wait until `muxledger` is live. In its settings, set the Blueprint's **Auto Sync** to
+   off, if nobody who pushes should change what runs.
+
+Then, in the **Shell** of `muxledger`: `muxledger doctor`, and the rest of [Self-hosting](self-hosting.md) with
+`muxledger ...` instead of `docker compose ... cli ...`. The API is at `https://<name>.onrender.com/v1/...`.
+
+The callers' addresses, which rate limits without an API key go by: the request log says `remoteAddress`. If it is
+not yours when you call, raise `TRUST_PROXY` to 2, or 3, until it is. Not further: whoever calls could say anything
+then.
+
+## Bringing a database along
+
+Only one of them may make payouts. Once `muxledger` has been live (that makes its role), and the old one is stopped:
+
+1. Suspend `muxledger`.
+2. Put your own address into the access list of `muxledger-db`, and nobody else's.
+3. With the _external_ URL of `muxledger-db`:
+
+   ```sh
+   pg_dump -U muxledger -d muxledger --no-owner --no-privileges --clean --if-exists > old.sql
+   psql -X -q -v ON_ERROR_STOP=1 --single-transaction -f old.sql "<external URL>?sslmode=verify-full&sslrootcert=system"
+   ```
+
+4. Take your address out again, and resume `muxledger`. It gives the roles what they need when it starts.
+5. `muxledger doctor`, and `muxledger verify`.
+
+`MUXLEDGER_ENCRYPTION_KEY` has to be the old one. MuxLedger notices that the database is another one, and for some
+minutes no payout fails that a forgotten signature could still make.
+
+## A new version
+
+**Manual Deploy → Deploy latest commit**, of `muxledger` first. The old one runs until the new one is ready; two at
+once do not get in each other's way.
+
+## Backups
+
+Render keeps what is needed to go back [three days](https://render.com/docs/postgresql-backups). Keep another
+one somewhere else (as above, or **Export**), and the three secrets apart from it. After going back, see
+[Operations](operations.md#the-database-was-restored).
+
+## What was tried
+
+The images as Render builds them, with 512 MB and half a processor, on a Postgres 17 whose owner is not a
+superuser: all migrations, a database that was brought along (`verify` content, books that match the chain), and
+two versions at once. The blueprint against Render's schema. Not tried, without an account: Render itself. Its
+documentation says that the dashboard, on a free plan, reaches the API in the private network. How many proxies
+are in front, it does not say.

@@ -63,6 +63,7 @@ await mux.withdrawals.create(
 | [API](docs/api.md)                   | Endpoints, errors, webhooks                                            |
 | [Self-hosting](docs/self-hosting.md) | From nothing to a running business                                     |
 | [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
+| [On Render](docs/render.md)          | Testnet, without a server of one's own                                 |
 | [Operations](docs/operations.md)     | Alerts and runbooks                                                    |
 | [Security](docs/security.md)         | Who can do what, limits, checklist for Mainnet                         |
 | [Testing](docs/testing.md)           | What is tested and how to run it                                       |

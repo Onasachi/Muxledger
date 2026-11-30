@@ -2,6 +2,9 @@
 #
 #   docker build -f deploy/Dockerfile --target app -t muxledger .
 #   docker build -f deploy/Dockerfile --target dashboard -t muxledger-dashboard .
+#
+# Who cannot name a target (Render) names it here: app, dashboard, render, or render-dashboard.
+ARG MUXLEDGER_IMAGE=app
 
 FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
@@ -68,3 +71,20 @@ COPY --from=build-dashboard /repo/apps/dashboard/.next/static ./apps/dashboard/.
 USER node
 EXPOSE 3000
 CMD ["node", "apps/dashboard/server.js"]
+
+# ---------------------------------------------------------------- everything in one process: docs/render.md
+FROM app AS render
+COPY --chown=root:root deploy/render/start.sh deploy/render/database.mjs ./
+USER root
+RUN printf '#!/bin/sh\nexec sh /app/start.sh "$@"\n' > /usr/local/bin/muxledger \
+ && chmod 755 /usr/local/bin/muxledger
+USER node
+ENTRYPOINT ["sh", "start.sh"]
+CMD ["serve"]
+
+# Render says where the API is in its private network as host:port.
+FROM dashboard AS render-dashboard
+CMD ["sh", "-c", "export MUXLEDGER_API_URL=\"http://$MUXLEDGER_API_HOSTPORT\"; exec node apps/dashboard/server.js"]
+
+# The one that was named.
+FROM ${MUXLEDGER_IMAGE}

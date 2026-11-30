@@ -10,7 +10,7 @@
 - Something that pays network fees: a funded account, or an OpenZeppelin Relayer.
 
 Try everything on Testnet first. Nothing below differs on Mainnet except the values. From an empty server to a
-running one with HTTPS, in short: [On one server](vps.md).
+running one with HTTPS, in short: [On one server](vps.md). Without a server of one's own: [On Render](render.md).
 
 ## 1. Configure
 
