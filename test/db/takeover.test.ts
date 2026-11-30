@@ -511,6 +511,15 @@ describe('the ingestor', () => {
         [live.id],
       ),
     ).rejects.toThrow('cannot be that from here');
+    // Nor a second one that landed, which would be as it should be.
+    await expect(
+      as('ingestor').query(
+        `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+           expiration_ledger, func_xdr, auth_xdr, state, tx_hash, closed_at)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $4, '', '', 'landed', $5, now())`,
+        [b.tenant.id, live.id, live.nonce.toString(), settled, payout.txHash],
+      ),
+    ).rejects.toThrow('withdrawal_attempts_landed');
     // And those that could be said before that was so do not count.
     const old = (set: string) =>
       owner.tx(async (tx) => {
@@ -597,6 +606,83 @@ describe('the ingestor', () => {
         ]);
       }),
     ).rejects.toThrow('has a signature out');
+    // Nor with another one that is said to have landed.
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, lie, {
+          status: 'settled',
+          customer: thief.id,
+          withdrawal: w.id,
+          nonces: [w.nonce],
+        });
+        await tx.query(
+          `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3
+            WHERE id = $1`,
+          [w.id, lie.txHash, lie.ledger],
+        );
+        await tx.query(
+          `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+             expiration_ledger, func_xdr, auth_xdr, state, tx_hash, closed_at)
+           VALUES (gen_random_uuid(), $1, $2, $3, $4, $4, '', '', 'landed', $5, now())`,
+          [b.tenant.id, w.id, w.nonce.toString(), lie.ledger, lie.txHash],
+        );
+        const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger: lie.ledger };
+        await insertLegs(tx, b, [
+          { ...paid, account: of(thief), amount: -600n },
+          { ...paid, account: world, amount: 600n },
+        ]);
+      }),
+    ).rejects.toThrow('has a signature out');
+  });
+
+  it('cannot settle a payout that was never signed, without saying so', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    const lie = b.payoutEvent(w, w.nonce);
+    const { world, of } = await accountsOf(s);
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, lie, {
+          status: 'settled',
+          customer: victim.id,
+          withdrawal: w.id,
+          nonces: [w.nonce],
+        });
+        await confirm(tx, w, lie);
+        const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger: lie.ledger };
+        await insertLegs(tx, b, [
+          { ...paid, account: of(victim), amount: -600n },
+          { ...paid, account: world, amount: 600n },
+        ]);
+      }),
+    ).rejects.toThrow('has a signature out');
+  });
+
+  it('cannot say that a loss was settled before', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    const theft = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 5n,
+      spentNonces: [],
+    });
+    const book = (role: RoleName) =>
+      as(role).tx((tx) =>
+        insertEvent(tx, b, theft, {
+          status: 'unexpected',
+          nonces: [],
+          more: { covered_before: '5' },
+        }),
+      );
+    await expect(book('ingestor')).rejects.toThrow('permission denied');
+    await expect(book('app')).rejects.toThrow('was settled before');
+    happens(s, theft);
+    await s.ingest.pollOnce();
+    await expect(
+      db.query(`UPDATE chain_events SET covered_before = 5 WHERE event_id = $1`, [theft.id]),
+    ).rejects.toThrow('chain events cannot change');
   });
 
   it('cannot have a deposit be nobody’s that is somebody’s', async () => {

@@ -626,6 +626,33 @@ it('what was credited again before there were repayments, and then charged, is s
   });
 });
 
+it('what somebody had paid was for what they owed, whatever else was missing longer', async () => {
+  await before(19, async (db, b, _, upgrade) => {
+    const was = old(db, b);
+    const [c, friend] = [await b.customer(), await b.customer()];
+    const theft = b.event({ from: b.tenant.account, to: 'G', amount: 400n, spentNonces: [] });
+    await b.deposit(friend, 1_000n);
+    await b.ingest([theft]);
+    const lie = await b.deposit(c, 300n);
+    await db.tx((tx) =>
+      transfer(tx, b.tenant.id, { from: c.id, to: friend.id, asset: b.asset.id, amount: 300n }),
+    );
+    await was.voided(lie.id, lie.ledger, [
+      ['world', 300],
+      ['suspense', -300],
+    ]);
+    await b.deposit(c, 500n);
+    await was.adjusted(c.id, 'suspense', 350);
+
+    await upgrade();
+    expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
+      [theft.id, 350n],
+    ]);
+    expect(await owedBy(db, await was.account(c.id))).toBe(0n);
+    expect(await checkInvariants(db)).toEqual([]);
+  });
+});
+
 it('what others had been charged for is settled, and nothing else is', async () => {
   await before(19, async (db, b, _, upgrade) => {
     const was = old(db, b);

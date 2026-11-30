@@ -640,6 +640,11 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     await s.ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(await spentElsewhere(db, again)).toEqual({ tx_hash: expect.any(String) });
+    // Whatever else this database has forgotten.
+    await db.query(
+      `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id, b.ledger + 1_000],
+    );
     expect(await sees({ ...s, w: again })).toBe(0);
     expect(await b.reload(again)).toMatchObject({ status: 'failed', errorCode: 'already_paid' });
   });

@@ -2,8 +2,11 @@
  * What was lost has to be borne by somebody, and somebody says by whom. Until then payouts stay
  * stopped, whatever else there is: money that happens to lie in suspense does not make up for it.
  */
+import { randomUUID } from 'node:crypto';
 import {
+  accountId,
   adjust,
+  audit,
   type Customer,
   checkInvariants,
   closeDeadAttempt,
@@ -31,6 +34,7 @@ import {
   balanceOf,
   follows,
   happens,
+  insertLegs,
   isHonestAgain,
   look,
   passes,
@@ -39,11 +43,12 @@ import {
 } from '../helpers/two-rpcs.js';
 
 let db: Database;
+let owner: Database;
 let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 
 beforeAll(async () => {
-  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterEach(async () => {
   expect(await checkInvariants(db)).toEqual([]);
@@ -364,7 +369,68 @@ describe('what was lost', () => {
     expect(await losses()).toEqual([]);
   });
 
-  it('includes what an opening balance was too high by, and fees below nothing', async () => {
+  it('is a fee that was given away, and that was none', async () => {
+    const s = await scene();
+    const { b, victim } = s;
+    const friend = await b.customer();
+    const w = await b.withdraw(victim, 40n, { fee: 7n });
+    const lie = await claimed(s, b.payoutEvent(w, w.nonce));
+    await as('api').tx((tx) =>
+      transfer(tx, b.tenant.id, {
+        from: 'fees',
+        to: friend.id,
+        asset: b.asset.id,
+        amount: 7n,
+      }),
+    );
+    expect(await undo(s, lie)).toMatchObject({ suspense: -7n, reopened: w.id });
+    expect((await listLosses(db, b.tenant.id)).map((l) => [l.what, l.customerId, l.short])).toEqual(
+      [['fee undone', null, 7n]],
+    );
+    expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 7n }]);
+    expect(await charge(s, friend.id, 'suspense', 7n, lie.id)).toMatchObject({ repaid: 7n });
+    expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    expect(await suspenseOf(s)).toBe(0n);
+  });
+
+  it('is not what was nobody’s, and never came', async () => {
+    const s = await scene();
+    const { b } = s;
+    const stray = await claimed(s, b.event({ amount: 60n }));
+    expect(await undo(s, stray)).toMatchObject({ suspense: -60n });
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+    expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    expect(await suspenseOf(s)).toBe(0n);
+  });
+
+  it('includes fees that are below nothing, from when that was possible', async () => {
+    const s = await scene();
+    const { b, victim } = s;
+    await db.tx((tx) =>
+      accountId(tx, { tenantId: b.tenant.id, assetId: b.asset.id, kind: 'fees' }),
+    );
+    const { fees, of } = await accountsOf(s);
+    await owner.query('ALTER TABLE ledger_accounts DISABLE TRIGGER ledger_account_guard');
+    await db.tx(async (tx) => {
+      const txn = { reason: 'adjust', type: 'adjustment', id: randomUUID() };
+      await insertLegs(tx, b, [
+        { ...txn, account: fees!, amount: -30n },
+        { ...txn, account: of(victim), amount: 30n },
+      ]);
+      await audit(tx, b.tenant.id, {
+        actor: 'cli:ops',
+        action: 'ledger.adjusted',
+        target: txn.id,
+        detail: {},
+      });
+    });
+    await owner.query('ALTER TABLE ledger_accounts ENABLE TRIGGER ledger_account_guard');
+    expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 30n }]);
+    await charge(s, victim.id, 'fees', 30n);
+    expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('includes what an opening balance was too high by', async () => {
     const b = await Books.create(db, { openingBalance: 500n });
     const c = await b.customer();
     await db.tx((tx) =>
