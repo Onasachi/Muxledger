@@ -3,6 +3,7 @@ import {
   checkInvariants,
   failWithdrawal,
   getCursor,
+  listLosses,
   rewindCursor,
   voidEvent,
 } from '@muxledger/core';
@@ -393,8 +394,11 @@ async function withSubmitter(
 }
 
 /** Somebody decides who bears what suspense is short of. */
-const charge = (c: Customer, amount: bigint) =>
-  system.db.tx((tx) =>
+/** For the only thing that is missing. */
+async function charge(c: Customer, amount: bigint) {
+  const missing = (await listLosses(system.db, acme.tenant.id)).filter((l) => l.short > 0n);
+  expect(missing.map((l) => l.short)).toEqual([amount]);
+  await system.db.tx((tx) =>
     adjust(tx, acme.tenant.id, {
       asset: 'USDX',
       from: c.customer_id,
@@ -402,8 +406,10 @@ const charge = (c: Customer, amount: bigint) =>
       amount,
       reason: 'test',
       actor: 'cli:ops',
+      for: missing[0]!.eventId,
     }),
   );
+}
 
 /** As the command line does, once the books match. */
 async function cancel(id: string) {

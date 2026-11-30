@@ -1,9 +1,4 @@
-import {
-  InvalidAddressError,
-  type ParsedAddress,
-  parseAddress,
-  payoutNonce,
-} from '@muxledger/stellar';
+import { InvalidAddressError, type ParsedAddress, parseAddress } from '@muxledger/stellar';
 import { assertEnabled, resolveAsset } from './assets.js';
 import { type Actor, audit } from './audit.js';
 import { MAX_APART, newsOf } from './chain.js';
@@ -14,7 +9,7 @@ import { isUuid, uuid } from './ids.js';
 import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { owedBy, repay } from './repayments.js';
-import { getTenant, type Tenant } from './tenants.js';
+import { getTenant } from './tenants.js';
 import { insufficient } from './transfers.js';
 
 export type WithdrawalStatus = 'pending' | 'submitted' | 'confirmed' | 'failed';
@@ -124,6 +119,20 @@ export async function requestWithdrawal(
   },
 ): Promise<Withdrawal> {
   const tenant = await getTenant(tx, tenantId);
+  // First of all, whatever else there is to say: whoever repeats a request wants to know this.
+  const nonce = await freeNonce(tx, tenantId, params.idempotencyKey);
+  const paid = await spentBy(tx, tenantId, nonce);
+  if (paid) {
+    // Only possible when this database has lost a payout: after a restore or a failover.
+    throw new LedgerError('already_paid', 'a payout with this key has already been made', paid);
+  }
+  const { rowCount: known } = await tx.query(
+    'SELECT 1 FROM withdrawals WHERE tenant_id = $1 AND idem_key = $2',
+    [tenantId, params.idempotencyKey],
+  );
+  if (known) {
+    throw new LedgerError('idempotency_key_reused', 'there is a payout with this key');
+  }
   if (tenant.withdrawalsPausedAt) {
     throw new LedgerError('withdrawals_paused', 'withdrawals are paused', {
       reason: tenant.withdrawalsPausedReason,
@@ -147,19 +156,12 @@ export async function requestWithdrawal(
   const available = await lockAvailable(tx, account);
   if (available < params.amount + fee) throw insufficient(available);
 
-  const nonce = await freeNonce(tx, tenant, params.idempotencyKey);
-  const paid = await spentBy(tx, tenantId, nonce);
-  if (paid) {
-    // Only possible when this database has lost a payout: after a restore or a failover.
-    throw new LedgerError('already_paid', 'a payout with this key has already been made', paid);
-  }
-
   const id = uuid();
   await tx.query(
-    // The trigger on this table places the hold.
+    // The triggers on this table place the hold, and give it its nonce.
     `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
-                              destination_base, amount, fee, idem_key, nonce, status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')`,
+                              destination_base, amount, fee, idem_key, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')`,
     [
       id,
       tenantId,
@@ -171,7 +173,6 @@ export async function requestWithdrawal(
       params.amount.toString(),
       fee.toString(),
       params.idempotencyKey,
-      nonce.toString(),
     ],
   );
   await tx.query(`SELECT pg_notify('muxledger_withdrawals', '')`);
@@ -179,23 +180,16 @@ export async function requestWithdrawal(
 }
 
 /**
- * The nonce for a payout. It depends on the account and the idempotency key only, so that a
- * payout which is requested again after a database lost it gets the one it had. (Two keys
+ * The nonce that a payout will have. It depends on the account and the idempotency key only, so
+ * that a payout which is requested again after a database lost it gets the one it had. (Two keys
  * of one tenant share their first choice about once in the lifetime of the universe.)
  */
-async function freeNonce(tx: Tx, tenant: Tenant, idempotencyKey: string): Promise<bigint> {
-  const { rows } = await tx.query<{ nonce_key: Buffer }>(
-    'SELECT nonce_key FROM tenants WHERE id = $1',
-    [tenant.id],
-  );
-  for (let salt = 0; ; salt++) {
-    const nonce = payoutNonce(rows[0]!.nonce_key, tenant.account, idempotencyKey, salt);
-    const { rowCount } = await tx.query(
-      'SELECT 1 FROM withdrawals WHERE tenant_id = $1 AND nonce = $2',
-      [tenant.id, nonce.toString()],
-    );
-    if (!rowCount) return nonce;
-  }
+async function freeNonce(tx: Tx, tenantId: string, idempotencyKey: string): Promise<bigint> {
+  const { rows } = await tx.query<{ nonce: string }>('SELECT free_nonce($1, $2) AS nonce', [
+    tenantId,
+    idempotencyKey,
+  ]);
+  return BigInt(rows[0]!.nonce);
 }
 
 /**
@@ -363,7 +357,10 @@ export async function listWithdrawals(
 
 // ---------------------------------------------------------------- processing
 
-/** Its money turned out never to have arrived, and has not arrived since. */
+/**
+ * Its money turned out never to have arrived, and they have not paid that back since. (That
+ * somebody else has borne it is no reason to pay it out.)
+ */
 const UNFUNDED = (w: string) =>
   `CASE WHEN ${w}.unfunded > 0 THEN owed(${w}.account_id) > 0 ELSE false END`;
 
@@ -862,6 +859,9 @@ async function mayHaveBeenMade(
   );
   const { behind_ledger: behind, known, longest } = rows[0]!;
   if (!known) return 'replaced';
+  if (!Number.isSafeInteger(unmade.signatureLedgers) || unmade.signatureLedgers < 0) {
+    throw new Error(`signatures cannot be valid for ${unmade.signatureLedgers} ledgers`);
+  }
   if ((await spentElsewhere(tx, withdrawal, unmade.despite)) !== 'no') return 'unproven';
   const valid = Math.max(Number(longest), unmade.signatureLedgers);
   const until = behind === null ? 0 : Number(behind) + valid + MAX_APART;
@@ -870,12 +870,23 @@ async function mayHaveBeenMade(
   return proven ? null : 'unproven';
 }
 
-/** Notices that this database was restored, or took over, when the chain was at a ledger. */
+/**
+ * Notices that this database was restored, or took over, when the chain was at a ledger. Both
+ * whoever compares and whoever signs have to, before a payout is given up on, and the later one
+ * counts: nobody's word is enough for when that was.
+ */
 export async function noticeLineage(db: Queryable, ledger: number): Promise<boolean> {
-  const { rows } = await db.query<{ noticed: boolean }>('SELECT notice_lineage($1) AS noticed', [
-    ledger,
-  ]);
+  const { rows } = await db.query<{ noticed: boolean }>(
+    'SELECT CASE WHEN lineage_is_known() THEN false ELSE notice_lineage($1) END AS noticed',
+    [ledger],
+  );
   return rows[0]!.noticed;
+}
+
+/** Whether this is the database that it was. */
+export async function lineageIsKnown(db: Queryable): Promise<boolean> {
+  const { rows } = await db.query<{ known: boolean }>('SELECT lineage_is_known() AS known');
+  return rows[0]!.known;
 }
 
 /**

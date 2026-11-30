@@ -104,8 +104,8 @@ describe('with many customers', () => {
     // Enough that the planner prefers an index, and that reading all of them shows.
     await owner.query(
       `WITH many AS (
-         INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
-         SELECT gen_random_uuid(), $1, 'many_' || g, 10 + g, 'W' || g
+         INSERT INTO customers (id, tenant_id, external_ref, muxed_id)
+         SELECT gen_random_uuid(), $1, 'many_' || g, 10 + g
            FROM generate_series(1, 20000) g RETURNING id
        )
        INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind, customer_id)
@@ -1668,7 +1668,17 @@ describe('withdrawals', () => {
       spentNonces: [nonce],
     });
     expect(await restored.ingest([event])).toEqual(['unexpected']);
+    // Whoever asks hears that first, whatever else there is to say.
+    const asked = { code: 'already_paid' };
+    expect((await restored.tenantNow()).withdrawalsPausedAt).not.toBeNull();
+    await expect(restored.withdraw(customer, 40n, order)).rejects.toMatchObject(asked);
     await restored.resume({ despiteShortfall: true });
+    await expect(restored.withdraw(customer, 1_000n, order)).rejects.toMatchObject(asked);
+    const status = (to: 'active' | 'disabled') =>
+      db.tx((tx) => setCustomerStatus(tx, restored.tenant.id, customer.id, to, 'cli:ops'));
+    await status('disabled');
+    await expect(restored.withdraw(customer, 40n, order)).rejects.toMatchObject(asked);
+    await status('active');
 
     // With the same terms or with others: this key has paid.
     for (const amount of [40n, 41n]) {
@@ -2836,7 +2846,7 @@ describe('idempotency', () => {
 });
 
 describe('adjustments', () => {
-  const fix = (b: Books, from: string, to: string, amount: bigint) =>
+  const fix = (b: Books, from: string, to: string, amount: bigint, about?: string) =>
     db.tx((tx) =>
       adjust(tx, b.tenant.id, {
         asset: b.asset.id,
@@ -2845,6 +2855,7 @@ describe('adjustments', () => {
         amount,
         reason: 'INC-1',
         actor: 'cli:ops',
+        ...(about && { for: about }),
       }),
     );
   const refused = { code: 'insufficient_funds' };
@@ -2891,7 +2902,9 @@ describe('adjustments', () => {
     expect(await totals(b)).toMatchObject({ customers: 100n, suspense: waiting - 40n });
 
     await expect(fix(b, c.id, 'suspense', 101n)).rejects.toMatchObject(refused);
-    await fix(b, c.id, 'suspense', 40n);
+    // Nobody bears anything by accident.
+    await expect(fix(b, c.id, 'suspense', 40n)).rejects.toThrow('say which event this is for');
+    await fix(b, c.id, 'suspense', 40n, event.id);
     expect(await balanceOf(b, c.id)).toMatchObject({ balance: 60n });
     expect(await totals(b)).toMatchObject({ customers: 60n, suspense: waiting });
     expect((await b.reconcile()).status).toBe('ok');

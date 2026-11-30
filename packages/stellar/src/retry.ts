@@ -22,7 +22,7 @@ const RETRYABLE_CODES = new Set([
 ]);
 
 export function isTransient(error: unknown): boolean {
-  if (error instanceof RpcTransportError) return true;
+  if (error instanceof RpcTransportError) return !error.final;
   return error instanceof RpcError && RETRYABLE_CODES.has(error.code);
 }
 

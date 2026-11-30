@@ -8,6 +8,7 @@ import {
   listApiKeys,
   listAssets,
   listTenants,
+  nonceKeyOf,
   pauseWithdrawals,
   pinNetwork,
   resealWebhookSecrets,
@@ -30,6 +31,7 @@ import {
   eventsBetween,
   formatAsset,
   LedgerMetaSource,
+  MAX_ARCHIVE_BYTES,
   parseAsset,
   RpcClient,
   RpcEventSource,
@@ -51,6 +53,7 @@ export function chain(use: RpcUse = 'live') {
     rpc: new RpcClient({
       url: required(env, `${own}_RPC_URL`),
       headers: headers(env, `${own}_RPC_HEADERS`),
+      ...(use.endsWith('ackfill') && { maxBytes: MAX_ARCHIVE_BYTES }),
     }),
     networkPassphrase: required(env, 'STELLAR_NETWORK_PASSPHRASE'),
   };
@@ -89,9 +92,18 @@ export async function archiveSource(): Promise<LedgerMetaSource | null> {
 export const tenantCreate: Command = async (argv) => {
   const { options } = parse(
     argv,
-    { name: {}, account: {}, 'operator-key': { optional: true } },
+    {
+      name: {},
+      account: {},
+      'operator-key': { optional: true },
+      'nonce-key': { optional: true },
+    },
     [],
   );
+  const given = options['nonce-key'];
+  if (given !== undefined && !/^[0-9a-f]{64}$/.test(given)) {
+    throw new UsageError('--nonce-key must be 64 hex digits, as tenant create has printed them');
+  }
   const { rpc, networkPassphrase } = await connect();
   const { protocolVersion } = await rpc.getNetwork();
   if (protocolVersion < 30) {
@@ -108,10 +120,20 @@ export const tenantCreate: Command = async (argv) => {
         name: options.name,
         account: options.account,
         startLedger,
+        actor: operator(),
         ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
+        ...(given && { nonceKey: Buffer.from(given, 'hex') }),
       }),
     );
-    print({ tenant_id: tenant.id, name: tenant.name, account: tenant.account });
+    print({
+      tenant_id: tenant.id,
+      name: tenant.name,
+      account: tenant.account,
+      nonce_key: (await nonceKeyOf(db, tenant.id)).key.toString('hex'),
+      note:
+        'keep the nonce key until there is a backup with this business in it: without it, a ' +
+        'database that has lost the business cannot recognise its payouts',
+    });
   });
 };
 
@@ -216,6 +238,20 @@ export const assetAdd: Command = async (argv) => {
       after: asOf,
       through: balance.ledger,
     });
+    if (options['despite-payouts'] !== 'yes' && !(await nonceKeyOf(db, tenant.id)).given) {
+      // Whoever asks for one of these again is paid again: nothing here knows what it was called.
+      const earlier = before.out.filter((e) => e.closedAt < tenant.createdAt);
+      const lost = await lastPayout({ ...before, out: earlier }, tenant.account);
+      if (asOf !== null && lost) {
+        throw new UsageError(
+          `this pool has paid ${formatAsset(identity)} out before this business was created, last ` +
+            `in ledger ${lost.ledger}, in ${lost.txHash}. If that was this business, in a database ` +
+            'that has lost it: create it with the --nonce-key that it had. If that is lost as well, ' +
+            'and it will use other idempotency keys from now on, or if the pool was used for ' +
+            'something else: --despite-payouts yes',
+        );
+      }
+    }
     if (asOf === null && options['despite-payouts'] !== 'yes') {
       const last = await lastPayout(before, tenant.account);
       if (last) {

@@ -102,6 +102,7 @@ describe('a payment from the pay page', () => {
     ['it is not found in time', pending, nowhere],
     ['it is refused and nobody can say more', () => ({ status: 'ERROR' }), lost],
     ['it is refused and the node stands still', () => ({ status: 'ERROR' }), nowhere],
+    ['the network is busy, and nobody can say more', () => ({ status: 'TRY_AGAIN_LATER' }), lost],
   ])(
     'is never said not to have been sent when %s',
     async (_, send, look) => {
@@ -122,10 +123,31 @@ describe('a payment from the pay page', () => {
     };
     await expect(submitPayment(info, signed)).rejects.toThrow('refused this transaction');
     answers = {
+      sendTransaction: () => ({ status: 'TRY_AGAIN_LATER' }),
+      getTransaction: then(at(77), at(79)),
+    };
+    await expect(submitPayment(info, payment().signed)).rejects.toThrow('network is busy');
+    answers = {
       sendTransaction: pending,
       getTransaction: () => ({ status: 'FAILED', latestLedger: 1 }),
     };
     await expect(submitPayment(info, payment().signed)).rejects.toThrow('Nothing was sent');
+  });
+
+  it('is found although another node was busy, after the first answer had got lost', async () => {
+    // Nothing is sent again behind its back: what the second node says is not about the first copy.
+    const { signed, hash } = payment();
+    answers = {
+      sendTransaction: then(lost as () => never, () => ({ status: 'TRY_AGAIN_LATER' })),
+      getTransaction: landed,
+    };
+    expect(await submitPayment(info, signed)).toEqual({ hash, ledger: 77 });
+    expect(calls.filter((c) => c === 'sendTransaction')).toHaveLength(1);
+    answers = {
+      sendTransaction: () => ({ status: 'TRY_AGAIN_LATER' }),
+      getTransaction: then(at(77), at(78), landed),
+    };
+    expect(await submitPayment(info, payment().signed)).toMatchObject({ ledger: 77 });
   });
 
   it('is sent once, however often the button is pressed', async () => {

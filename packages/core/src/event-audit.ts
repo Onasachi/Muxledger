@@ -64,6 +64,8 @@ export function movements(
 
 /** Events that are booked and did not happen, of which so many are looked at. */
 const BEYOND = 1_000;
+/** Of what it spent, so much is shown. */
+const NONCES_SHOWN = 20;
 
 /** Every event up to this ledger was found to be the one on the chain. */
 export async function comparedThrough(db: Queryable, asset: Asset): Promise<number> {
@@ -189,7 +191,7 @@ const difference = (what: EventDifference['what']) => (m: Movement) => ({
   to: m.to,
   amount: m.amount.toString(),
   muxed_id: m.muxedId?.toString() ?? null,
-  spent_nonces: m.spentNonces?.map(String) ?? null,
+  spent_nonces: m.spentNonces?.slice(0, NONCES_SHOWN).map(String) ?? null,
 });
 
 /**

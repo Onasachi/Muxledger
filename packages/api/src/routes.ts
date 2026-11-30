@@ -430,7 +430,11 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     (request, reply) =>
       mutate(request, reply, async (tx) => {
         const { tenantId } = request.apiKey;
-        await resumeWithdrawals(tx, tenantId, actor(request), new Date(request.body.since));
+        const since = new Date(request.body.since);
+        if (Number.isNaN(since.getTime())) {
+          throw new LedgerError('invalid_request', 'since must be a time');
+        }
+        await resumeWithdrawals(tx, tenantId, actor(request), since);
         return { status: 200, body: present.pauseState(await getTenant(tx, tenantId)) };
       }),
   );

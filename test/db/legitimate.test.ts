@@ -13,6 +13,7 @@ import {
   type Database,
   getTenant,
   getWithdrawal,
+  listLosses,
   listSuspense,
   type PoolEvent,
   reinstateEvent,
@@ -107,16 +108,22 @@ async function pay(s: Scene, destination: string, amount: bigint, fee = 0n): Pro
 /** What suspense is short of is charged to somebody, and payouts are started again. */
 async function cover(s: Scene, amount: bigint): Promise<void> {
   const { b, c } = s;
-  await db.tx((tx) =>
-    adjust(tx, b.tenant.id, {
-      asset: 'USDC',
-      from: c.id,
-      to: 'suspense',
-      amount,
-      reason: 'x',
-      actor: 'cli:ops',
-    }),
-  );
+  let covered = 0n;
+  for (const { eventId, short } of await listLosses(db, b.tenant.id)) {
+    await db.tx((tx) =>
+      adjust(tx, b.tenant.id, {
+        asset: 'USDC',
+        from: c.id,
+        to: 'suspense',
+        amount: short,
+        reason: 'x',
+        actor: 'cli:ops',
+        for: eventId,
+      }),
+    );
+    covered += short;
+  }
+  expect(covered).toBe(amount);
   await as('api').tx(async (tx) => {
     const { withdrawalsPausedAt: seen } = await getTenant(tx, b.tenant.id);
     expect(await resumeWithdrawals(tx, b.tenant.id, 'api_key:1', seen!)).toBe(true);

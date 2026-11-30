@@ -15,6 +15,9 @@ type Values<S extends Spec> = {
       : string;
 };
 
+/** What is said is written down, and sent to the business. */
+const LONGEST = 2_000;
+
 /** Parses `--name value` options and exactly `positionals.length` positional arguments. */
 export function parse<const S extends Spec, const P extends readonly string[]>(
   argv: string[],
@@ -39,6 +42,9 @@ export function parse<const S extends Spec, const P extends readonly string[]>(
   const values: Record<string, unknown> = {};
   for (const [name, { multiple, optional, default: fallback }] of Object.entries(spec)) {
     const value = parsed.values[name] ?? fallback;
+    if ([value].flat().some((v) => typeof v === 'string' && v.length > LONGEST)) {
+      throw new UsageError(`--${name} is longer than ${LONGEST} characters`);
+    }
     if (value === undefined && multiple) values[name] = [];
     else if (value === undefined && !optional) throw new UsageError(`--${name} is required`);
     else values[name] = value;

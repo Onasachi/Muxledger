@@ -145,6 +145,9 @@ export async function voidEvent(
     : takeBack(tx, tenantId, event, params);
 }
 
+/** So many are named where they are written down. */
+const LISTED = 100;
+
 /** What was received, or left, and was not a payout. */
 async function takeBack(
   tx: Tx,
@@ -191,7 +194,7 @@ async function takeBack(
     refType: 'chain_event',
     refId: event.row,
     ledgerSeq: event.ledger,
-    note: params.reason,
+    note: params.reason.slice(0, 500),
     legs: [
       { account: world, amount: -back },
       ...(customer && fromCustomer > 0n ? [{ account: customer, amount: -fromCustomer }] : []),
@@ -214,7 +217,10 @@ async function takeBack(
   await markVoid(tx, tenantId, event, params, {
     from_customer: fromCustomer.toString(),
     suspense: inSuspense.toString(),
-    ...(unfunded.length > 0 && { unfunded_payouts: unfunded }),
+    ...(unfunded.length > 0 && {
+      unfunded_payouts: unfunded.slice(0, LISTED),
+      payouts_without_money: unfunded.length,
+    }),
   });
   if (spent > 0n) {
     // Whoever it was passed on to can ask for it, and there is nothing to pay it with.
@@ -260,7 +266,7 @@ async function reopen(
     refType: 'chain_event',
     refId: event.row,
     ledgerSeq: event.ledger,
-    note: params.reason,
+    note: params.reason.slice(0, 500),
     legs: [
       { account: world, amount: -event.amount },
       { account, amount: event.amount + fee },
@@ -530,7 +536,7 @@ export async function correctOpening(
     refType: 'asset',
     refId: asset.id,
     ledgerSeq: asset.openingLedger,
-    note: params.reason,
+    note: params.reason.slice(0, 500),
     legs: [
       { account: world, amount: -difference },
       { account: suspense, amount: difference },

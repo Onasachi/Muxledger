@@ -1,4 +1,4 @@
-import { Address, xdr } from '@stellar/stellar-sdk';
+import { Address, StrKey, xdr } from '@stellar/stellar-sdk';
 import { EventWindowExpiredError, RpcBehindError, RpcError } from './errors.js';
 import { cursorScannedThrough, endOfLedgerCursor, parseEventId } from './event-id.js';
 import { closeTime, type RawEvent, type RpcClient, type TopicFilter } from './rpc.js';
@@ -209,6 +209,13 @@ export async function eventsBetween(
 
 export function parseRawEvent(raw: RawEvent): ContractEvent {
   const { op, event, ledger } = parseEventId(raw.id);
+  // Not up to contracts, but to the RPC alone.
+  if (!/^[0-9a-f]{64}$/.test(raw.txHash)) {
+    throw new Error(`the RPC served event ${raw.id} without the hash of a transaction`);
+  }
+  if (!StrKey.isValidContract(raw.contractId)) {
+    throw new Error(`the RPC served event ${raw.id} of no contract`);
+  }
   // What one contract emits must not stop us from reading what others do. An event that
   // cannot be decoded has no topics, and whoever needs it finds out.
   let topics: xdr.ScVal[] = [];

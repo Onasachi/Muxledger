@@ -886,6 +886,8 @@ describe('a deposit that was spent before it was undone', () => {
         customerId: thief.id,
         externalRef: thief.externalRef,
         short: expect.any(BigInt),
+        owed: loss.short,
+        payouts: [],
       });
     }
     isHonestAgain(s);
@@ -994,7 +996,7 @@ describe('a deposit that was spent before it was undone', () => {
     happens(s, b.event({ amount: 1_000n, toMuxedId: thief.muxedId }));
     await ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
-    const charge = (amount: bigint, key: string) =>
+    const charge = (amount: bigint, key: string, about?: string) =>
       db.tx((tx) =>
         adjust(tx, b.tenant.id, {
           asset: 'USDC',
@@ -1004,17 +1006,20 @@ describe('a deposit that was spent before it was undone', () => {
           reason: 'INC-40',
           actor: 'cli:ops',
           key,
+          ...(about && { for: about }),
         }),
       );
-    expect(await charge(500n, 'a')).toMatchObject({ repeated: false, repaid: 500n });
+    expect(await charge(500n, 'a', lie.id)).toMatchObject({ repeated: false, repaid: 500n });
     expect(await owedBy(db, w.accountId)).toBe(400n);
     // Asked for again, it is not done again, whatever it was.
-    expect(await charge(500n, 'a')).toMatchObject({ repeated: true, repaid: 500n });
-    await expect(charge(501n, 'a')).rejects.toThrow('used for something else');
-    expect(await charge(450n, 'b')).toMatchObject({ repeated: false, repaid: 400n });
-    expect(await charge(450n, 'b')).toMatchObject({ repeated: true, repaid: 400n });
+    expect(await charge(500n, 'a', lie.id)).toMatchObject({ repeated: true, repaid: 500n });
+    await expect(charge(501n, 'a', lie.id)).rejects.toThrow('used for something else');
+    await expect(charge(450n, 'b', lie.id)).rejects.toThrow('no more than 400');
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    expect(await charge(400n, 'b', lie.id)).toMatchObject({ repeated: false, repaid: 400n });
+    expect(await charge(400n, 'b', lie.id)).toMatchObject({ repeated: true, repaid: 400n });
     expect(await owedBy(db, w.accountId)).toBe(0n);
-    expect(await balanceOf(s, thief)).toBe(950n);
+    expect(await balanceOf(s, thief)).toBe(1_000n);
     // So their payout is made.
     expect(await b.resume()).toBe(true);
     expect(await look(as('withdrawals'), s, w.id)).toBe(1);
@@ -1134,6 +1139,7 @@ describe('a deposit that was spent before it was undone', () => {
         amount: 100n,
         reason: 'INC-40',
         actor: 'cli:ops',
+        for: real.id,
       }),
     );
     expect(await b.resume()).toBe(true);
@@ -1166,6 +1172,7 @@ describe('a deposit that was spent before it was undone', () => {
         amount: 800n,
         reason: 'INC-40',
         actor: 'cli:ops',
+        for: invented.id,
       }),
     );
     expect(await b.resume()).toBe(true);
@@ -1182,7 +1189,7 @@ describe('the breaker', () => {
     const s = await scene(db);
     const { b, ingest } = s;
     /** Somebody says who bears it. */
-    const borne = (amount: bigint) =>
+    const borne = (amount: bigint, { id }: PoolEvent) =>
       db.tx((tx) =>
         adjust(tx, b.tenant.id, {
           asset: 'USDC',
@@ -1191,17 +1198,20 @@ describe('the breaker', () => {
           amount,
           reason: 'x',
           actor: 'x',
+          for: id,
         }),
       );
-    happens(s, theft(s, 1n));
+    const first = theft(s, 1n);
+    happens(s, first);
     await ingest.pollOnce();
-    await borne(1n);
+    await borne(1n, first);
     const shown = (await b.tenantNow()).withdrawalsPausedAt!;
     // Meanwhile the operator key is stolen.
-    happens(s, theft(s, 500n));
+    const second = theft(s, 500n);
+    happens(s, second);
     await ingest.pollOnce();
     await verdict(s);
-    await borne(500n);
+    await borne(500n, second);
     await expect(resume(s, shown)).rejects.toMatchObject({ code: 'withdrawals_paused' });
     const now = (await b.tenantNow()).withdrawalsPausedAt!;
     expect(await resume(s, now)).toBe(true);

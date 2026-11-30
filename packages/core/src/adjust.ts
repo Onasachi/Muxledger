@@ -5,18 +5,20 @@ import type { Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { derivedUuid, uuid } from './ids.js';
 import { type AccountKind, accountId, lockAvailable, post } from './ledger.js';
-import { bear } from './repayments.js';
+import { bear, somethingDue } from './repayments.js';
 import { FEES, insufficient } from './transfers.js';
 
 export const SUSPENSE = 'suspense';
+/** What is paid into suspense, and settles no loss. */
+export const NOTHING = 'nothing';
 
 /**
  * Corrects the books with a new entry, between customers, fees and suspense. Nothing else
  * changes, and `world` is out of reach: only the chain can say what the pool holds.
  *
  * This is how the shortfall after a clawback finds someone to bear it, and an opening
- * balance its owner. What is paid into suspense settles what was lost: what the payer owes
- * first, then what has been missing longest, or what was said.
+ * balance its owner. What is paid into suspense settles what was lost of one event, or nothing.
+ * If something was lost, which of the two it is has to be said: nobody bears anything by accident.
  */
 export async function adjust(
   tx: Tx,
@@ -31,7 +33,7 @@ export async function adjust(
     actor: Actor;
     /** Done once, however often it is asked for. */
     key?: string;
-    /** The event whose loss is borne. */
+    /** The event whose loss is borne, or `nothing`. */
     for?: string;
   },
 ): Promise<{
@@ -104,22 +106,34 @@ export async function adjust(
   }
   if (available < params.amount) throw insufficient(available);
 
+  const eventId = params.for === NOTHING ? undefined : params.for;
+  if (eventId !== undefined && params.to !== SUSPENSE) {
+    throw new LedgerError('invalid_request', 'what was lost is settled by paying into suspense');
+  }
+  const scope = { tenantId, assetId: asset.id };
+  if (
+    params.to === SUSPENSE &&
+    params.for === undefined &&
+    (await somethingDue(tx, { ...scope, account: source }))
+  ) {
+    throw new LedgerError(
+      'invalid_request',
+      `something of ${asset.code} was lost, or is owed (event losses): say which event this is ` +
+        `for, or that it is for ${NOTHING}`,
+    );
+  }
   const borne =
-    params.to === SUSPENSE
-      ? await bear(tx, {
-          tenantId,
-          assetId: asset.id,
+    eventId === undefined
+      ? []
+      : await bear(tx, {
+          ...scope,
           customerId: params.from === FEES ? null : params.from,
           account: source,
           suspense: target,
-          most: params.amount,
-          ...(params.for !== undefined && { of: params.for }),
-        })
-      : [];
-  if (params.for !== undefined && borne.length === 0) {
-    throw new LedgerError('invalid_request', `nothing is missing of event ${params.for}`);
-  }
-  const settled = borne.map(({ eventId, amount }) => ({ eventId, amount }));
+          amount: params.amount,
+          eventId,
+        });
+  const settled = borne.map((b) => ({ eventId: b.eventId, amount: b.amount }));
   const repaid = settled.reduce((total, { amount }) => total + amount, 0n);
   const amount = params.amount - repaid;
   if (amount > 0n) {
@@ -129,7 +143,7 @@ export async function adjust(
       reason: 'adjust',
       refType: 'adjustment',
       refId: txnId,
-      note: params.reason,
+      note: params.reason.slice(0, 500),
       legs: [
         { account: source, amount: -amount },
         { account: target, amount },

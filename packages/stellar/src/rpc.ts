@@ -6,9 +6,16 @@ export interface RpcClientOptions {
   url: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /** Longer answers are not read to their end. */
+  maxBytes?: number;
   retry?: RetryOptions;
   fetch?: typeof fetch;
 }
+
+/** A page of events, all of them as long as they can be, is less than that. */
+const MAX_BYTES = 32 * 1024 * 1024;
+/** For those that have ledgers as they were. (Fewer are asked for when that is not enough.) */
+export const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 
 export interface RawEvent {
   id: string;
@@ -102,6 +109,7 @@ export class RpcClient {
   readonly url: string;
   readonly #headers: Record<string, string>;
   readonly #timeoutMs: number;
+  readonly #maxBytes: number;
   readonly #retry: RetryOptions;
   readonly #fetch: typeof fetch;
   #id = 0;
@@ -110,6 +118,7 @@ export class RpcClient {
     this.url = options.url;
     this.#headers = { 'content-type': 'application/json', ...options.headers };
     this.#timeoutMs = options.timeoutMs ?? 15_000;
+    this.#maxBytes = options.maxBytes ?? MAX_BYTES;
     this.#retry = options.retry ?? {};
     this.#fetch = options.fetch ?? fetch;
   }
@@ -126,11 +135,12 @@ export class RpcClient {
         body: JSON.stringify({ jsonrpc: '2.0', id: ++this.#id, method, params }),
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
-      text = await response.text();
+      text = await textOf(response, this.#maxBytes);
     } catch (cause) {
       if (signal?.aborted) throw signal.reason;
       throw new RpcTransportError(method, cause instanceof Error ? cause.message : String(cause), {
         cause,
+        final: cause instanceof TooLong,
       });
     }
 
@@ -242,9 +252,30 @@ export class RpcClient {
 
   /**
    * Safe to repeat: the same envelope has the same hash and can be applied at most
-   * once, so a retry after an unknown outcome yields `DUPLICATE` at worst.
+   * once, so a retry after an unknown outcome yields `DUPLICATE` at worst. (Or a refusal, by
+   * another node, of what the first one has taken.)
    */
   sendTransaction(transaction: string): Promise<SendTransactionResult> {
     return this.#read('sendTransaction', { transaction });
+  }
+}
+
+class TooLong extends Error {}
+
+async function textOf(response: Response, most: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > most) {
+      reader.cancel().catch(() => {});
+      throw new TooLong(`the answer is longer than ${most} bytes`);
+    }
+    text += decoder.decode(value, { stream: true });
   }
 }

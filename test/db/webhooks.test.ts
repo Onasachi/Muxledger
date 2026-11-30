@@ -187,6 +187,31 @@ describe('whoever took over a service', () => {
     expect(other.seen).toHaveLength(10);
   });
 
+  it.each(['webhooks', 'api'] as const)(
+    'cannot stop those of a business for good (%s)',
+    async (role) => {
+      const { books, seen } = await business(true);
+      for (let i = 0; i < 40; i++) await books.deposit(null, 1n);
+      await db.query('UPDATE outbox SET delivered_at = now()');
+      const set = (sql: string) => as(role).query(`UPDATE outbox SET ${sql}`);
+      for (const sql of [
+        `lease_until = '9998-12-31'`,
+        `next_try_at = now() + interval '25 hours'`,
+        `lease_until = now() + interval '25 hours'`,
+      ]) {
+        await expect(set(sql), sql).rejects.toThrow('cannot be put off for that long');
+      }
+      // What was delivered takes nobody's turn, whoever says that it is being delivered.
+      await set(`lease_until = now() + interval '23 hours'`);
+      await books.deposit(null, 5n);
+      await dispatcher().dispatchOnce();
+      expect(seen).toHaveLength(1);
+      // What was put off before that was refused is as it is.
+      await db.query(`UPDATE outbox SET next_try_at = '9998-01-01' WHERE delivered_at IS NOT NULL`);
+      await set('attempts = 1');
+    },
+  );
+
   it('cannot leave webhooks that are never due, or that fail whoever takes them', async () => {
     const { books, seen } = await business(true);
     for (let i = 0; i < 3; i++) await books.deposit(null, 1n);
@@ -197,7 +222,7 @@ describe('whoever took over a service', () => {
       `first_try_at = '-infinity'`,
       `next_try_at = '200000-01-01'`,
     ]) {
-      await expect(set(sql), sql).rejects.toThrow('outbox_sane');
+      await expect(set(sql), sql).rejects.toThrow(/outbox_sane|put off/);
     }
     await set('attempts = 2147483647');
     await dispatcher().dispatchOnce();

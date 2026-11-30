@@ -165,9 +165,14 @@ export async function buildServer(options: ApiOptions) {
 
 /** No NUL, and no half of a surrogate pair, anywhere in it. */
 function isStorable(value: unknown): boolean {
-  if (typeof value === 'string') return value.isWellFormed() && !value.includes('\0');
-  if (value === null || typeof value !== 'object') return true;
-  return Object.entries(value).every(([k, v]) => isStorable(k) && isStorable(v));
+  // (However deep it is.)
+  for (const rest = [value]; rest.length > 0; ) {
+    const part = rest.pop();
+    if (typeof part === 'string' && (!part.isWellFormed() || part.includes('\0'))) return false;
+    if (part === null || typeof part !== 'object') continue;
+    for (const [key, more] of Object.entries(part)) rest.push(key, more);
+  }
+  return true;
 }
 
 export type ApiServer = Awaited<ReturnType<typeof buildServer>>;

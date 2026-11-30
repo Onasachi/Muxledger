@@ -25,7 +25,7 @@ Set up a business
   account show <account>              who can move money, and whose code decides it
   account freeze <account> --key-env NAME   as a guardian: only admins can act from then on
   account extend <account> [--days 120]     keep its contracts from being archived
-  tenant create --name N --account C.. [--operator-key REF]
+  tenant create --name N --account C.. [--operator-key REF] [--nonce-key HEX]
   tenant list
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
   asset add <tenant> <native|CODE:ISSUER> [--as-of LEDGER] [--despite-payouts yes]
@@ -41,16 +41,18 @@ Operate
   reconcile <tenant>                  compare books and chain now
   rewind <tenant> --to-ledger N --reason R
                                       read ledgers again, to book events an RPC left out
-  adjust <tenant> --asset A --from F --to T --amount N --reason R [--key K] [--for EVENT_ID]
+  adjust <tenant> --asset A --from F --to T --amount N --reason R [--key K] [--for EVENT_ID|nothing]
                                       correct the books (customer ID, fees or suspense); once per key
   outflows <tenant> [--limit N]       money that left without being a payout of ours
   event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       undo an event that the chain does not have
+  event void-all <tenant> --asset A --reason R [--yes yes]
+                                      undo all that the chain does not have
   event reinstate <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       take that back, if the chain has the event after all
   event settle <tenant> <event-id> --reason R [--unverified yes]
                                       book money that left as the payout that it was
-  event losses <tenant>               what was lost, and nobody has borne so far
+  event losses <tenant>               what was lost, what of it nobody has borne, and who owes it
   event accept <tenant> --asset A --through-ledger N --reason R
                                       events were booked right, in ledgers that no RPC has any more
   customer restore <tenant> --ref R --address W..
@@ -81,6 +83,7 @@ const COMMANDS: Record<string, Command> = {
   adjust: ops.adjustBooks,
   outflows: ops.outflows,
   'event void': ops.eventVoid,
+  'event void-all': ops.eventVoidAll,
   'event reinstate': ops.eventReinstate,
   'event settle': ops.eventSettle,
   'event losses': ops.eventLosses,

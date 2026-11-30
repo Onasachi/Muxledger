@@ -211,7 +211,8 @@ export async function checkInvariants(
       CROSS JOIN LATERAL (
          SELECT COALESCE(sum(-s.amount) FILTER (WHERE s.reason = 'void'), 0) AS spent,
                 COALESCE(sum(s.amount) FILTER (WHERE s.reason = 'repayment'), 0)
-                  + (SELECT sum(y.covered_before) FROM chain_events y
+                  -- (Before that was said, others may have paid it, or nobody may know.)
+                  + (SELECT sum(GREATEST(y.paid_before, y.covered_before)) FROM chain_events y
                       WHERE y.tenant_id = v.tenant_id AND y.event_id = v.event_id
                         AND y.direction = 'in' AND y.status = 'void'
                         AND y.customer_id = v.customer_id) AS repaid
@@ -227,6 +228,28 @@ export async function checkInvariants(
         AND d.repaid < LEAST(d.spent, c.amount)`,
   );
   await check(
+    'whoever has borne what others had spent was charged by somebody',
+    `SELECT c.tenant_id, c.id AS subject, 'borne ' || b.amount || ', charged ' || COALESCE(a.amount, 0) AS detail
+       FROM (SELECT e.ref_id, sum(e.amount) AS amount
+               FROM ledger_entries e
+               JOIN ledger_accounts s ON s.id = e.account_id AND s.kind = 'suspense'
+               JOIN chain_events x ON x.id = e.ref_id::bigint
+              WHERE e.ref_type = 'chain_event' AND e.reason = 'repayment'
+                AND NOT EXISTS (
+                  SELECT 1 FROM ledger_entries o JOIN ledger_accounts p ON p.id = o.account_id
+                   WHERE o.txn_id = e.txn_id AND p.customer_id = x.customer_id AND x.direction = 'in')
+              GROUP BY e.ref_id) b
+       JOIN chain_events c ON c.id = b.ref_id::bigint
+       LEFT JOIN (SELECT l.tenant_id, s ->> 'event_id' AS event_id, sum((s ->> 'amount')::numeric) AS amount
+                    FROM audit_log l
+                   CROSS JOIN LATERAL jsonb_array_elements(
+                     CASE jsonb_typeof(l.detail -> 'settled') WHEN 'array' THEN l.detail -> 'settled'
+                                                              ELSE '[]' END) s
+                   WHERE l.action = 'ledger.adjusted'
+                   GROUP BY 1, 2) a ON a.tenant_id = c.tenant_id AND a.event_id = c.event_id
+      WHERE COALESCE(a.amount, 0) < b.amount`,
+  );
+  await check(
     'every number is one',
     `SELECT tenant_id, id::text AS subject, 'balance or hold of an account' AS detail
        FROM ledger_accounts WHERE balance = 'NaN' OR held = 'NaN'
@@ -240,7 +263,7 @@ export async function checkInvariants(
      SELECT tenant_id, id::text, 'transfer' FROM transfers WHERE amount = 'NaN'
      UNION ALL
      SELECT tenant_id, id::text, 'event' FROM chain_events
-      WHERE amount = 'NaN' OR to_muxed_id = 'NaN' OR covered_before = 'NaN'
+      WHERE amount = 'NaN' OR to_muxed_id = 'NaN' OR covered_before = 'NaN' OR paid_before = 'NaN'
          OR array_position(spent_nonces, NULL) IS NOT NULL
      UNION ALL
      SELECT tenant_id, id::text, 'customer' FROM customers WHERE muxed_id = 'NaN'

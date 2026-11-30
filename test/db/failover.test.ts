@@ -97,6 +97,10 @@ async function catchUp({ b, rpc }: Scene, ledger = rpc.ledger) {
   );
 }
 
+/** The reconciler compares, with the rights that it has. */
+const compares = ({ b, rpc }: Scene) =>
+  reconciler(as('reconciler'), rpc).reconcileTenant(b.tenant.id);
+
 /** Ledgers close one after the other, and ingestion and the reconciler keep up with them. */
 async function follow(s: Scene, ledger: number) {
   while (s.b.ledger < ledger) await catchUp(s, Math.min(ledger, s.b.ledger + 20));
@@ -284,7 +288,10 @@ describe('a signature that was forgotten', () => {
     rpc.transferError = 'HostError: Error(Contract, #13)';
   };
   /** Another cluster, or another timeline. */
-  const replaceDatabase = () => owner.query(`UPDATE deployment SET lineage = 'another/00000001'`);
+  const replaceDatabase = () =>
+    owner.query(
+      `UPDATE deployment SET lineage = 'another/00000001', lineage_signed = 'another/00000001'`,
+    );
 
   it('is waited for, after a replica has taken over', async () => {
     const s = await scene();
@@ -293,12 +300,17 @@ describe('a signature that was forgotten', () => {
     const noticed = s.rpc.ledger;
     await look(s);
     expect(await statusOf(s)).toBe('pending');
+    await compares(s);
     const { rows } = await db.query<{ detail: object }>(
       `SELECT detail FROM audit_log WHERE tenant_id = $1 AND action = 'database.replaced'`,
       [s.b.tenant.id],
     );
+    const noticing = { before: 'another/00000001', ledger: noticed };
     expect(rows).toEqual([
-      { detail: expect.objectContaining({ before: 'another/00000001', ledger: noticed }) },
+      {
+        detail: expect.objectContaining({ ...noticing, noticed_by: 'muxledger_withdrawals' }),
+      },
+      { detail: expect.objectContaining({ ...noticing, noticed_by: 'muxledger_reconciler' }) },
     ]);
     for (const later of [1, TTL, TTL + LAG - 1]) {
       await follow(s, noticed + later);
@@ -318,6 +330,7 @@ describe('a signature that was forgotten', () => {
     await replaceDatabase();
     const noticed = s.rpc.ledger;
     await look(s);
+    await compares(s);
     await follow(s, noticed + TTL + LAG - 1);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
@@ -339,6 +352,7 @@ describe('a signature that was forgotten', () => {
     await replaceDatabase();
     const noticed = s.rpc.ledger;
     await look(s);
+    await compares(s);
     await follow(s, noticed + 199 + LAG);
     await look(s);
     expect(await statusOf(s)).toBe('pending');
@@ -362,8 +376,36 @@ describe('a signature that was forgotten', () => {
     expect(await statusOf(s)).toBe('failed');
   });
 
+  it.each([
+    ['withdrawals', 'reconciler'],
+    ['reconciler', 'withdrawals'],
+  ] as const)('is not for the %s alone to date', async (liar, other) => {
+    const s = await scene();
+    await replaceDatabase();
+    const behind = async () => {
+      const { rows } = await db.query<{ behind: string | null; known: boolean }>(
+        `SELECT behind_ledger AS behind, lineage_is_known() AS known FROM ingest_cursor
+          WHERE tenant_id = $1 AND stream = 'main'`,
+        [s.b.tenant.id],
+      );
+      return rows[0]!;
+    };
+    const tip = s.rpc.ledger + 1_000;
+    for (let i = 0; i < 2; i++) await as(liar).query('SELECT notice_lineage(0)');
+    expect(await behind()).toMatchObject({ known: false });
+    expect(await noticeLineage(as(other), tip)).toBe(true);
+    expect(await behind()).toEqual({ behind: String(tip), known: true });
+    // Once it is known, nobody has to say it again.
+    expect(await noticeLineage(as(liar), 0)).toBe(false);
+    expect(await noticeLineage(as(other), tip + 1)).toBe(false);
+    // Whoever does both, and has both roles, does it at once.
+    await replaceDatabase();
+    expect(await noticeLineage(db, tip + 5)).toBe(true);
+    expect(await behind()).toEqual({ behind: String(tip + 5), known: true });
+  });
+
   it('is nothing that a service could talk this database out of', async () => {
-    for (const role of ['api', 'ingestor', 'reconciler', 'webhooks'] as const) {
+    for (const role of ['api', 'ingestor', 'webhooks'] as const) {
       await expect(as(role).query('SELECT notice_lineage(5)'), role).rejects.toThrow(
         'permission denied',
       );
@@ -452,7 +494,10 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     return { ...s, w };
   }
   type Followed = Awaited<ReturnType<typeof followed>>;
-  const replaceDatabase = () => owner.query(`UPDATE deployment SET lineage = 'another/00000001'`);
+  const replaceDatabase = () =>
+    owner.query(
+      `UPDATE deployment SET lineage = 'another/00000001', lineage_signed = 'another/00000001'`,
+    );
   const sees = (s: Followed) => lookAt(as('withdrawals'), s, s.w.id, { authTtlLedgers: TTL });
   const status = async ({ b, w }: Followed) => (await b.reload(w)).status;
   const refuse = ({ liar }: Followed) => {
@@ -512,6 +557,7 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     refuse(s);
     s.honest.ledger = start + 2;
     await sees(s);
+    await verdict(s);
     s.honest.ledger = s.b.ledger;
     while (s.b.ledger + 10 < validUntil) {
       await follows(s, 10);
@@ -531,7 +577,9 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     await follows(s, 50);
     const validUntil = s.b.ledger + TTL;
     await replaceDatabase();
-    await noticeLineage(as('withdrawals'), s.b.ledger);
+    for (const role of ['reconciler', 'withdrawals'] as const) {
+      await noticeLineage(as(role), s.b.ledger);
+    }
     // As far back as two healthy RPCs can be apart.
     await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, start, start + 2));
     refuse(s);
@@ -547,7 +595,7 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     const s = await followed();
     await follows(s, 50);
     await replaceDatabase();
-    expect(await noticeLineage(as('withdrawals'), s.b.ledger - 48)).toBe(true);
+    expect(await noticeLineage(as('reconciler'), s.b.ledger - 48)).toBe(true);
     const { rows } = await db.query<{ behind_ledger: string }>(
       `SELECT behind_ledger FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
       [s.b.tenant.id],

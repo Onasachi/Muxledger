@@ -11,6 +11,15 @@ export interface MigrationResult {
   roles: string[];
 }
 
+/** What has to be so before a file can be applied, and was not always. */
+const BEFOREHAND: Record<string, string> = {
+  // Keys that were valid for longer than there are dates with four digits.
+  '0021_finite.sql': `
+    UPDATE api_keys SET expires_at = '9998-12-31Z' WHERE expires_at > '9998-12-31Z';
+    UPDATE tenants SET webhook_secret_prev_until = '9998-12-31Z'
+     WHERE webhook_secret_prev_until > '9998-12-31Z'`,
+};
+
 /**
  * Applies `NNNN_name.sql` files in order, each in its own transaction.
  *
@@ -43,6 +52,7 @@ export async function migrate(db: Database, directory: string): Promise<Migratio
       await db.tx(async (tx) => {
         // Waiting in line for a table that somebody is using blocks everybody after us.
         await tx.query(`SET LOCAL lock_timeout = '30s'`);
+        if (BEFOREHAND[name]) await tx.query(BEFOREHAND[name]);
         await tx.query(sql);
         await tx.query('INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [
           name,

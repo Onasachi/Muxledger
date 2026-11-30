@@ -74,13 +74,14 @@ function limited(atOnce: number) {
 const preparing = limited(20);
 const sending = limited(100);
 
-function rpc(): RpcClient {
+function rpc(attempts?: number): RpcClient {
   const url = process.env['STELLAR_RPC_URL'];
   if (!url) throw new Error('STELLAR_RPC_URL must be set to use the pay page');
   const headers = process.env['STELLAR_RPC_HEADERS'];
   return new RpcClient({
     url,
     ...(headers && { headers: JSON.parse(headers) as Record<string, string> }),
+    ...(attempts && { retry: { attempts } }),
   });
 }
 
@@ -163,12 +164,13 @@ async function send(hash: string, signed: string): Promise<Receipt> {
     new PayError(`The outcome is not known yet. Before paying again, look up transaction ${hash}.`);
   const look = () => client.getTransaction(hash).catch(() => null);
 
-  const sent = await client.sendTransaction(signed).catch(() => null);
-  if (sent?.status === 'TRY_AGAIN_LATER') {
-    throw new PayError('The network is busy. Nothing was sent. Try again in a moment.');
-  }
+  // Once: an answer that got lost may have been another one.
+  const sent = await rpc(1)
+    .sendTransaction(signed)
+    .catch(() => null);
   // Also the answer about a transaction that was sent before, and is happening or has happened.
-  const refused = sent?.status === 'ERROR';
+  const busy = sent?.status === 'TRY_AGAIN_LATER';
+  const refused = busy || sent?.status === 'ERROR';
   let seen: number | null = null;
   for (let i = 0; i < 60; i++) {
     const result = await look();
@@ -177,7 +179,11 @@ async function send(hash: string, signed: string): Promise<Receipt> {
     if (refused && result) {
       seen ??= result.latestLedger;
       if (result.latestLedger >= seen + LEDGERS_LATER) {
-        throw new PayError('The network refused this transaction. Nothing was sent.');
+        throw new PayError(
+          busy
+            ? 'The network is busy. Nothing was sent. Try again in a moment.'
+            : 'The network refused this transaction. Nothing was sent.',
+        );
       }
     }
     await sleep(1_000);

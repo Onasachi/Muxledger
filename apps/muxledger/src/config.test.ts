@@ -38,4 +38,10 @@ describe('the configuration', () => {
     expect(() => load({ PORT: 'http' })).toThrow('PORT must be an integer');
     expect(() => load({ WITHDRAWAL_AUTH_TTL_LEDGERS: '1' })).toThrow('between 5');
   });
+
+  it('polls often enough, whatever is asked for', () => {
+    expect(load({ INGEST_POLL_MS: '60000' }).ingestPollMs).toBe(5_000);
+    expect(load({ INGEST_POLL_MS: '700' }).ingestPollMs).toBe(700);
+    expect(() => load({ INGEST_POLL_MS: '60001' })).toThrow('between 50');
+  });
 });

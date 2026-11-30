@@ -84,7 +84,7 @@ describe('what any contract can emit', () => {
     ledger: 5906854,
     ledgerClosedAt: '2026-11-29T12:00:00Z',
     contractId: 'CDMLFMKMMD7MWZP3FKUBZPVHTUEDLSX4BYGYKH4GCESXYHS3IHQ4EIG4',
-    txHash: 'ab',
+    txHash: 'ab'.repeat(32),
     topic: [xdr.ScVal.scvSymbol('transfer').toXdr('base64')],
     value,
   });
@@ -108,6 +108,76 @@ describe('what any contract can emit', () => {
     const event = parseRawEvent(raw('AAAA'));
     expect(event).toMatchObject({ id: '0025369843507564544-0000000001', topics: [] });
     expect(decodeTokenEvent(event.topics, event.data).ok).toBe(false);
+  });
+});
+
+describe('what only an RPC can say', () => {
+  const raw = {
+    id: '0025369843507564544-0000000001',
+    type: 'contract',
+    ledger: 5906854,
+    ledgerClosedAt: '2026-11-29T12:00:00Z',
+    contractId: 'CDMLFMKMMD7MWZP3FKUBZPVHTUEDLSX4BYGYKH4GCESXYHS3IHQ4EIG4',
+    txHash: 'ab'.repeat(32),
+    value: xdr.ScVal.scvVoid().toXdr('base64'),
+  };
+
+  it.each(['', 'ab', 'a'.repeat(150_000), `${'ab'.repeat(32)}0`, 'AB'.repeat(32), 'zz'.repeat(32)])(
+    'is no hash of a transaction if it is none (%#)',
+    (txHash) => {
+      expect(() => parseRawEvent({ ...raw, txHash })).toThrow('without the hash of a transaction');
+    },
+  );
+
+  it.each(['', 'C', 'x'.repeat(100_000), `${raw.contractId}A`])(
+    'is no contract if it is none (%#)',
+    (contractId) => {
+      expect(() => parseRawEvent({ ...raw, contractId })).toThrow('of no contract');
+    },
+  );
+
+  it('is not read to its end if it has none', async () => {
+    let sent = 0;
+    let cancelled = 0;
+    const client = (maxBytes: number) =>
+      new RpcClient({
+        url: 'http://rpc.invalid',
+        maxBytes,
+        retry: { attempts: 2, baseMs: 1 },
+        fetch: async () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                sent += 1;
+                controller.enqueue(new Uint8Array(1_000_000).fill(32));
+              },
+              cancel() {
+                cancelled += 1;
+              },
+            }),
+          ),
+      });
+    // Nor is it asked for again.
+    await expect(client(10_000_000).getHealth()).rejects.toThrow('longer than 10000000 bytes');
+    expect(sent).toBeLessThan(15);
+    expect(cancelled).toBe(1);
+    // What is shorter is read, in as many parts as it comes in.
+    const answer = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { status: 'gesund ä😀' } });
+    const bytes = new TextEncoder().encode(answer);
+    const short = new RpcClient({
+      url: 'http://rpc.invalid',
+      maxBytes: bytes.length,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              for (const byte of bytes) controller.enqueue(new Uint8Array([byte]));
+              controller.close();
+            },
+          }),
+        ),
+    });
+    expect(await short.getHealth()).toEqual({ status: 'gesund ä😀' });
   });
 });
 
@@ -155,7 +225,7 @@ describe('RpcEventSource', () => {
           ledger: 90,
           ledgerClosedAt: '2026-11-27T12:20:00Z',
           contractId: TOKEN,
-          txHash: 'ab',
+          txHash: 'ab'.repeat(32),
           topic: [xdr.ScVal.scvSymbol('transfer').toXdr('base64')],
           value: xdr.ScVal.scvVoid().toXdr('base64'),
         },

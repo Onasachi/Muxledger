@@ -16,6 +16,7 @@ import {
   getWithdrawal,
   LedgerError,
   listBookings,
+  listLosses,
   listSuspense,
   listUnexpectedOutflows,
   type PoolEvent,
@@ -237,12 +238,13 @@ it('everybody at once', async () => {
     loop('assign', 50, async () => {
       const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
       if (!item) return;
-      const assign = { id: item.id, customerId: pick(customers)!.id, actor: 'x' };
+      const assign = { id: item.id, customerId: pick(customers)!.id, actor: 'api_key:x' };
       return as('api').tx((tx) => assignSuspense(tx, b.tenant.id, assign));
     }),
-    loop('adjust', 100, () => {
+    loop('adjust', 100, async () => {
+      const lost = pick(await listLosses(db, b.tenant.id))?.eventId ?? 'nothing';
       const charge = { asset: 'USDC', from: pick(customers)!.id, to: 'suspense', amount: 1n };
-      return db.tx((tx) => adjust(tx, b.tenant.id, { ...charge, ...said }));
+      return db.tx((tx) => adjust(tx, b.tenant.id, { ...charge, ...said, for: lost }));
     }),
   ]);
   if (process.env['CROWD_SHOW']) {

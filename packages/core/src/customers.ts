@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { encodeMuxedContract, isMuxedContract, parseAddress, U64_MAX } from '@muxledger/stellar';
+import { isMuxedContract, parseAddress, U64_MAX } from '@muxledger/stellar';
 import { type Actor, audit } from './audit.js';
 import { pgCode, pgConstraint, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
@@ -61,16 +61,16 @@ export async function createCustomer(
 ): Promise<Customer> {
   await assertNewRef(tx, tenantId, externalRef);
   // The row lock serialises allocation; a rollback gives the number back.
-  const { rows } = await tx.query<{ number: string; account_c: string }>(
-    `UPDATE deposit_id_counters c SET next = c.next + 1 FROM tenants t
-      WHERE t.id = $1 AND c.tenant_id = t.id AND c.next < ${U64_MAX / TAILS}
-      RETURNING c.next - 1 AS number, t.account_c`,
+  const { rows } = await tx.query<{ number: string }>(
+    `UPDATE deposit_id_counters SET next = next + 1
+      WHERE tenant_id = $1 AND next < ${U64_MAX / TAILS}
+      RETURNING next - 1 AS number`,
     [tenantId],
   );
   if (!rows[0]) throw new LedgerError('muxed_ids_exhausted', 'no deposit IDs left');
   const tail = BigInt(randomInt(Number(TAILS)));
   const muxedId = BigInt(rows[0].number) * TAILS + tail;
-  return insertCustomer(tx, tenantId, rows[0].account_c, externalRef, muxedId);
+  return insertCustomer(tx, tenantId, externalRef, muxedId);
 }
 
 /**
@@ -100,7 +100,7 @@ export async function recreateCustomer(
     [tenantId, (muxedId / TAILS).toString()],
   );
   if (!rowCount) throw new LedgerError('invalid_request', 'no such address was ever issued');
-  const customer = await insertCustomer(tx, tenantId, account, params.externalRef, muxedId);
+  const customer = await insertCustomer(tx, tenantId, params.externalRef, muxedId);
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'customer.restored',
@@ -129,15 +129,15 @@ async function assertNewRef(tx: Tx, tenantId: string, externalRef: string): Prom
 async function insertCustomer(
   tx: Tx,
   tenantId: string,
-  account: string,
   externalRef: string,
   muxedId: bigint,
 ): Promise<Customer> {
   try {
+    // (The address follows from that, and is for the database to say.)
     const { rows } = await tx.query<CustomerRow>(
-      `INSERT INTO customers (id, tenant_id, external_ref, muxed_id, address_w)
-       VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
-      [uuid(), tenantId, externalRef, muxedId.toString(), encodeMuxedContract(account, muxedId)],
+      `INSERT INTO customers (id, tenant_id, external_ref, muxed_id)
+       VALUES ($1, $2, $3, $4) RETURNING ${COLUMNS}`,
+      [uuid(), tenantId, externalRef, muxedId.toString()],
     );
     return fromRow(rows[0]!);
   } catch (error) {

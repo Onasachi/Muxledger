@@ -25,6 +25,7 @@ import {
   ledgerSink,
   ledgerTotalAt,
   listBookings,
+  listLosses,
   listSuspense,
   liveAttempt,
   movements,
@@ -511,7 +512,7 @@ class Chaos {
       case 15: {
         const [item] = await listSuspense(db, b.tenant.id, { limit: 1, status: 'open' });
         if (item) {
-          const assign = { id: item.id, customerId: customer.id, actor: 'x' };
+          const assign = { id: item.id, customerId: customer.id, actor: 'api_key:x' };
           await this.maybe('assign', () =>
             as('api').tx((tx) => assignSuspense(tx, b.tenant.id, assign)),
           );
@@ -524,6 +525,7 @@ class Chaos {
         };
         await this.maybe('transfer', () => as('api').tx((tx) => transfer(tx, b.tenant.id, move)));
         if (this.random() > 0.2) return;
+        const lost = this.pick(await listLosses(db, b.tenant.id))?.eventId;
         await this.maybe('adjust', () =>
           db.tx((tx) =>
             adjust(tx, b.tenant.id, {
@@ -533,6 +535,7 @@ class Chaos {
               amount: BigInt(1 + this.n(20)),
               reason: 'x',
               actor: 'x',
+              for: (this.random() < 0.7 && lost) || 'nothing',
             }),
           ),
         );
@@ -542,7 +545,9 @@ class Chaos {
         b.ledger += 1 + this.n(12);
         const status = this.random() < 0.3 ? 'disabled' : 'active';
         await this.maybe('status', () =>
-          as('api').tx((tx) => setCustomerStatus(tx, b.tenant.id, customer.id, status, 'x')),
+          as('api').tx((tx) =>
+            setCustomerStatus(tx, b.tenant.id, customer.id, status, 'api_key:x'),
+          ),
         );
         await this.close();
         const id = this.pick(await this.open('pending'));

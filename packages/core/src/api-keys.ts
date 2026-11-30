@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { type Actor, audit } from './audit.js';
 import { sha256 } from './crypto.js';
 import type { Queryable } from './db.js';
+import { LedgerError } from './errors.js';
 import { uuid } from './ids.js';
 
 export const SCOPES = ['read', 'write', 'withdraw'] as const;
@@ -30,6 +31,9 @@ export async function createApiKey(
     actor?: Actor;
   },
 ): Promise<{ id: string; key: string }> {
+  if (params.expiresAt && !(params.expiresAt < new Date('9998-12-31'))) {
+    throw new LedgerError('invalid_request', 'no key is valid for that long');
+  }
   const key = `mxl_${randomBytes(32).toString('base64url')}`;
   const id = uuid();
   await db.query(

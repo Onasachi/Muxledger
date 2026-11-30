@@ -3,10 +3,10 @@ groups:
   - name: muxledger
     rules:
       - alert: MuxLedgerBooksWrong
-        expr: muxledger_reconciliation_difference != 0
+        expr: muxledger_reconciliation_mismatch != 0
         labels: { severity: page }
         annotations:
-          summary: "Books and chain disagree by {{ $value }} ({{ $labels.asset }})"
+          summary: "Books and chain disagree ({{ $labels.asset }})"
       - alert: MuxLedgerNobodyChecks
         # Also when the reconciler has never reported anything.
         expr: time() - muxledger_reconciliation_timestamp_seconds > 900 or absent(muxledger_reconciliation_timestamp_seconds)

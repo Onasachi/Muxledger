@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { cp, mkdtemp, readdir } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -8,6 +8,7 @@ import {
   beginAttempt,
   bookEvent,
   checkInvariants,
+  createApiKey,
   createCustomer,
   customerBalances,
   Database,
@@ -29,7 +30,7 @@ import {
 import { encodeMuxedContract, formatEventId } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import pg from 'pg';
-import { expect, inject, it } from 'vitest';
+import { describe, expect, inject, it } from 'vitest';
 import { asRole, MIGRATIONS } from '../helpers/db.js';
 import { Books, contractId } from '../helpers/fixtures.js';
 
@@ -44,10 +45,54 @@ async function only(n: number): Promise<string> {
   return dir;
 }
 
-/** A database as it was, and books in it. (What is reported has had a subject only since 0021.) */
+/**
+ * What code relies on that was not there before: a subject of what is reported (since 0021), and
+ * nonces and addresses that are for the database to say (since 0022).
+ */
+async function shims(db: Database, n: number): Promise<() => Promise<void>> {
+  const sql = await readFile(path.join(MIGRATIONS, '0022_owed.sql'), 'utf8');
+  const functions = ['payout_nonce', 'free_nonce', 'deposit_address'].map((name) => {
+    const start = sql.indexOf(`CREATE FUNCTION ${name}(`);
+    return sql.slice(start, sql.indexOf('END $$;', start) + 7);
+  });
+  if (n < 21) {
+    await db.query(`ALTER TABLE outbox ADD COLUMN subject TEXT,
+                                       ALTER COLUMN event_id SET DEFAULT gen_random_uuid()`);
+  }
+  await db.query(`${functions.join('\n')}
+    CREATE FUNCTION shim() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF TG_TABLE_NAME = 'customers' THEN
+        NEW.address_w := deposit_address((SELECT account_c FROM tenants WHERE id = NEW.tenant_id),
+                                         NEW.muxed_id);
+      ELSIF NEW.nonce IS NULL THEN
+        NEW.nonce := free_nonce(NEW.tenant_id, NEW.idem_key);
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER a_shim BEFORE INSERT ON customers FOR EACH ROW EXECUTE FUNCTION shim();
+    CREATE TRIGGER a_shim BEFORE INSERT ON withdrawals FOR EACH ROW EXECUTE FUNCTION shim();`);
+  return async () => {
+    if (n < 21) {
+      await db.query('ALTER TABLE outbox DROP COLUMN subject, ALTER COLUMN event_id DROP DEFAULT');
+    }
+    await db.query(`
+      DROP FUNCTION shim() CASCADE;
+      DROP FUNCTION payout_nonce(BYTEA, TEXT, TEXT, INT), free_nonce(UUID, TEXT),
+                    deposit_address(TEXT, NUMERIC);`);
+  };
+}
+
+/** A database as it was, and books in it. */
 async function before(
   n: number,
-  work: (db: Database, b: Books, url: string, upgrade: () => Promise<void>) => Promise<void>,
+  work: (
+    db: Database,
+    b: Books,
+    url: string,
+    upgrade: (to?: number) => Promise<void>,
+  ) => Promise<void>,
+  options: { openingBalance?: bigint } = {},
 ): Promise<void> {
   const name = `upgrade_${randomUUID().slice(0, 8)}`;
   const admin = new pg.Client({ connectionString: inject('databaseUrl') });
@@ -58,11 +103,10 @@ async function before(
   const db = new Database(url.href);
   try {
     await migrate(db, await only(n));
-    await db.query(`ALTER TABLE outbox ADD COLUMN subject TEXT,
-                                       ALTER COLUMN event_id SET DEFAULT gen_random_uuid()`);
-    await work(db, await Books.create(db), url.href, async () => {
-      await db.query('ALTER TABLE outbox DROP COLUMN subject, ALTER COLUMN event_id DROP DEFAULT');
-      await migrate(db, MIGRATIONS);
+    const done = await shims(db, n);
+    await work(db, await Books.create(db, options), url.href, async (to) => {
+      await done();
+      await migrate(db, to === undefined ? MIGRATIONS : await only(to));
     });
   } finally {
     await db.close();
@@ -551,7 +595,75 @@ function old(db: Database, b: Books) {
   };
   const balance = async (c: { id: string }) =>
     (await customerBalances(db, b.tenant.id, c.id))[0]!.balance;
-  return { account, post, rowOf, adjusted, voided, balance };
+  const suspense = async () => {
+    const { rows } = await db.query<{ balance: string }>(
+      `SELECT balance FROM ledger_accounts WHERE tenant_id = $1 AND kind = 'suspense'`,
+      [b.tenant.id],
+    );
+    return BigInt(rows[0]!.balance);
+  };
+  const keepsFees = () =>
+    db.query(
+      `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind)
+       VALUES (gen_random_uuid(), $1, $2, 'fees')`,
+      [b.tenant.id, b.asset.id],
+    );
+  /** A payout that somebody said had been made. It was undone, stayed over, and is in suspense. */
+  const undonePayout = async (c: { id: string }, amount: number, nonce: number) => {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+                                destination_base, amount, fee, idem_key, nonce, status)
+       VALUES ($1, $2, $3, $4, $5, 'G', 'G', $6, 0, 'k' || $7::bigint, $7, 'pending')`,
+      [id, b.tenant.id, c.id, b.asset.id, await account(c.id), amount, nonce],
+    );
+    await db.query(
+      `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+                                        expiration_ledger, func_xdr, auth_xdr, state)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'f', 'a', 'live')`,
+      [b.tenant.id, id, nonce, b.ledger, b.ledger + 60],
+    );
+    await db.query(`UPDATE withdrawals SET status = 'submitted' WHERE id = $1`, [id]);
+    const lie = b.event({ from: b.tenant.account, to: 'G', amount: BigInt(amount) });
+    await db.tx(async (tx) => {
+      await tx.query(
+        `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
+           op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, closed_at, status,
+           customer_id, withdrawal_id, spent_nonces)
+         VALUES ($1, $2, 'out', 'transfer', $3, $4, 0, 0, $5, $6, $7, 'G', $8, now(), 'settled', $9,
+                 $10, ARRAY[$11::bigint])`,
+        [
+          ...[b.tenant.id, lie.id, lie.ledger, lie.txHash, b.asset.contract, b.asset.id],
+          ...[b.tenant.account, amount, c.id, id, nonce],
+        ],
+      );
+      await tx.query(
+        `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3 WHERE id = $1`,
+        [id, lie.txHash, lie.ledger],
+      );
+      await tx.query(
+        `UPDATE withdrawal_attempts SET state = 'landed', tx_hash = $2 WHERE withdrawal_id = $1`,
+        [id, lie.txHash],
+      );
+      const txn = randomUUID();
+      for (const [who, n] of [
+        [c.id, -amount],
+        ['world', amount],
+      ] as const) {
+        await tx.query(
+          `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason,
+                                       ref_type, ref_id, ledger_seq)
+           VALUES ($1, $2, $3, $4, 0, 'withdrawal', 'withdrawal', $5, $6)`,
+          [b.tenant.id, txn, await account(who), n, id, lie.ledger],
+        );
+      }
+    });
+    await voided(lie.id, lie.ledger, [
+      ['world', -amount],
+      ['suspense', amount],
+    ]);
+  };
+  return { account, post, rowOf, adjusted, voided, balance, suspense, keepsFees, undonePayout };
 }
 
 it('what a customer had paid back with an adjustment is not owed', async () => {
@@ -678,9 +790,11 @@ it('what others had been charged for is settled, and nothing else is', async () 
 
     await upgrade();
     expect(await checkInvariants(db)).toEqual([]);
-    expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
-      // In the order in which they were booked: 100, 300, and then what was left of 430.
-      [second.id, 370n],
+    expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short, l.owed])).toEqual([
+      // In the order in which they were booked: 100, 300, and then what was left of 430. But whoever
+      // had spent the first has not paid that back.
+      [lie.id, 0n, 100n],
+      [second.id, 370n, 0n],
     ]);
     expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 370n }]);
     await db.tx((tx) =>
@@ -691,10 +805,341 @@ it('what others had been charged for is settled, and nothing else is', async () 
         amount: 370n,
         reason: 'x',
         actor: 'x',
+        for: second.id,
       }),
     );
     expect(await shortfalls(db, b.tenant.id)).toEqual([]);
     expect(await checkInvariants(db)).toEqual([]);
+  });
+});
+
+describe('what had been borne before it was said of what', () => {
+  /** Invented, asked for, undone: "not made any more". The business has fees, and another customer. */
+  async function robbed(db: Database, b: Books) {
+    const was = old(db, b);
+    const [thief, victim] = [await b.customer(), await b.customer()];
+    await b.deposit(victim, 2_000n);
+    await was.keepsFees();
+    await was.adjusted(victim.id, 'fees', 1_000);
+    const lie = await b.deposit(thief, 900n);
+    const w = await b.withdraw(thief, 900n);
+    await was.voided(lie.id, lie.ledger, [
+      ['world', 900],
+      ['suspense', -900],
+    ]);
+    await db.query('UPDATE withdrawals SET unfunded = 900 WHERE id = $1', [w.id]);
+    return { was, thief, victim, lie, w };
+  }
+
+  it.each([
+    ['nobody, and something of theirs was moved by way of suspense', 0n],
+    ['nobody, and the opening balance hid that', 5_000n],
+  ])('by %s, was not paid back', async (_, openingBalance) => {
+    await before(
+      19,
+      async (db, b, __, upgrade) => {
+        const { was, thief, w } = await robbed(db, b);
+        const other = await b.customer();
+        await b.deposit(other, 1n);
+        // A deposit was assigned to them by mistake, and goes to whose it is. Fees bear something
+        // meanwhile.
+        await b.deposit(thief, 900n);
+        await was.adjusted(thief.id, 'suspense', 900);
+        await was.adjusted('fees', 'suspense', 900);
+        await was.adjusted('suspense', other.id, 900);
+        if (openingBalance === 0n) await was.adjusted('suspense', 'fees', 900);
+        await upgrade();
+        expect(await checkInvariants(db)).toEqual([]);
+        expect(await owedBy(db, w.accountId)).toBe(900n);
+        expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
+        expect((await shortfalls(db, b.tenant.id)).map((s) => s.short)).toEqual(
+          openingBalance === 0n ? [900n] : [],
+        );
+      },
+      { openingBalance },
+    );
+  });
+
+  it.each([
+    ['by fees', 0n],
+    ['by nobody, and the opening balance hid that', 5_000n],
+  ])('%s, does not release a payout', async (_, openingBalance) => {
+    await before(
+      20,
+      async (db, b, __, upgrade) => {
+        const { was, thief, victim, lie, w } = await robbed(db, b);
+        if (openingBalance === 0n) {
+          await was.adjusted('fees', 'suspense', 900);
+        } else {
+          // A deposit was assigned to the wrong customer, and is moved.
+          const other = await b.customer();
+          await b.deposit(other, 1n);
+          await was.adjusted(victim.id, 'suspense', 900);
+          await was.adjusted('suspense', other.id, 900);
+        }
+        expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
+        await upgrade();
+        expect(await checkInvariants(db)).toEqual([]);
+        expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
+        expect(await owedBy(db, w.accountId)).toBe(900n);
+        // Payouts of others go on, as they did.
+        expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+        expect(await listLosses(db, b.tenant.id)).toMatchObject([
+          { eventId: lie.id, short: 0n, owed: 900n, payouts: [w.id] },
+        ]);
+        const { rows } = await db.query<{ detail: object }>(
+          `SELECT detail FROM audit_log WHERE action = 'losses.settled_before'`,
+        );
+        expect(rows).toEqual([{ detail: { amount: '900' } }]);
+        // What it held comes back when it is cancelled.
+        b.ledger += 20;
+        await b.ingest([]);
+        expect(await b.fail(w)).toBe('failed');
+        expect((await customerBalances(db, b.tenant.id, thief.id))[0]!.available).toBe(0n);
+        expect(await was.suspense()).toBe(openingBalance + (openingBalance === 0n ? 900n : 0n));
+        expect(await checkInvariants(db)).toEqual([]);
+      },
+      { openingBalance },
+    );
+  });
+
+  it('by somebody else, was not paid back by whoever spent it', async () => {
+    await before(20, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const [c, friend] = [await b.customer(), await b.customer()];
+      const real = await b.deposit(c, 900n);
+      await db.tx((tx) =>
+        transfer(tx, b.tenant.id, { from: c.id, to: friend.id, asset: b.asset.id, amount: 900n }),
+      );
+      await was.voided(real.id, real.ledger, [
+        ['world', 900],
+        ['suspense', -900],
+      ]);
+      await was.adjusted(friend.id, 'suspense', 900);
+      await upgrade();
+      expect(await checkInvariants(db)).toEqual([]);
+      expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+      // It was real.
+      const which = { eventId: real.id, direction: 'in', reason: 'x', actor: 'cli:ops' } as const;
+      await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
+      await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1, b.ledger));
+      expect(await b.ingest([real])).toEqual(['credited']);
+      expect([await was.balance(c), await was.suspense()]).toEqual([0n, 900n]);
+      await db.tx((tx) =>
+        adjust(tx, b.tenant.id, {
+          asset: 'USDC',
+          from: 'suspense',
+          to: friend.id,
+          amount: 900n,
+          reason: 'x',
+          actor: 'x',
+        }),
+      );
+      expect(await was.balance(friend)).toBe(900n);
+      expect(await checkInvariants(db)).toEqual([]);
+    });
+  });
+
+  it.each(['customer', 'fees'])(
+    'by a %s that had been given the opening balance, is settled',
+    async (payer) => {
+      await before(
+        20,
+        async (db, b, _, upgrade) => {
+          const was = old(db, b);
+          const c = await b.customer();
+          await b.deposit(c, 10n);
+          await was.keepsFees();
+          const who = payer === 'fees' ? 'fees' : c.id;
+          await was.adjusted('suspense', who, 5_000);
+          const theft = b.event({ from: b.tenant.account, to: 'G', amount: 900n, spentNonces: [] });
+          await b.ingest([theft]);
+          await was.adjusted(who, 'suspense', 900);
+          await upgrade();
+          expect(await checkInvariants(db)).toEqual([]);
+          expect(await listLosses(db, b.tenant.id)).toEqual([]);
+          expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+        },
+        { openingBalance: 5_000n },
+      );
+    },
+  );
+
+  it('by whoever had spent it, and had been given the opening balance, is settled', async () => {
+    await before(
+      17,
+      async (db, b, _, upgrade) => {
+        const was = old(db, b);
+        const [c, friend] = [await b.customer(), await b.customer()];
+        const real = await b.deposit(c, 100n);
+        await was.adjusted('suspense', c.id, 5_000);
+        await db.tx((tx) =>
+          transfer(tx, b.tenant.id, {
+            from: c.id,
+            to: friend.id,
+            asset: b.asset.id,
+            amount: 5_100n,
+          }),
+        );
+        await was.voided(real.id, real.ledger, [
+          ['world', 100],
+          ['suspense', -100],
+        ]);
+        await db.query('UPDATE chain_events SET void_lifted = true WHERE event_id = $1', [real.id]);
+        await db.query('UPDATE event_audits SET ledger_seq = $1 WHERE asset_id = $2', [
+          real.ledger - 1,
+          b.asset.id,
+        ]);
+        // Booked again, in full, as it was then. And they are charged for what they had spent.
+        const { rows } = await db.query<{ id: string }>(
+          `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
+             op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, to_muxed_id,
+             closed_at, status, customer_id)
+           VALUES ($1, $2, 'in', 'transfer', $3, $4, 0, 0, $5, $6, $7, $8, 100, $9, now(),
+                   'credited', $10)
+           RETURNING id`,
+          [
+            ...[b.tenant.id, real.id, real.ledger, real.txHash, b.asset.contract, b.asset.id],
+            ...[real.from, real.to, c.muxedId.toString(), c.id],
+          ],
+        );
+        await was.post('deposit', ['chain_event', rows[0]!.id], real.ledger, [
+          ['world', -100],
+          [c.id, 100],
+        ]);
+        await was.adjusted(c.id, 'suspense', 100);
+        await upgrade();
+        expect(await checkInvariants(db)).toEqual([]);
+        expect(await listLosses(db, b.tenant.id)).toEqual([]);
+        expect(await owedBy(db, await was.account(c.id))).toBe(0n);
+      },
+      { openingBalance: 5_000n },
+    );
+  });
+
+  it('is not paid back, if it was given back', async () => {
+    await before(19, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const [c, friend] = [await b.customer(), await b.customer()];
+      const lie = await b.deposit(c, 300n);
+      await db.tx((tx) =>
+        transfer(tx, b.tenant.id, { from: c.id, to: friend.id, asset: b.asset.id, amount: 300n }),
+      );
+      await was.voided(lie.id, lie.ledger, [
+        ['world', 300],
+        ['suspense', -300],
+      ]);
+      await b.deposit(c, 500n);
+      // They paid, it was found to be unfair, and they paid a part.
+      await was.adjusted(c.id, 'suspense', 300);
+      await was.adjusted('suspense', c.id, 300);
+      await was.adjusted(c.id, 'suspense', 120);
+      await was.adjusted(friend.id, 'suspense', 180);
+      await upgrade();
+      expect(await checkInvariants(db)).toEqual([]);
+      expect(await owedBy(db, await was.account(c.id))).toBe(180n);
+      expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+      const { rows } = await db.query<{ paid_before: string; covered_before: string }>(
+        `SELECT paid_before, covered_before FROM chain_events WHERE event_id = $1`,
+        [lie.id],
+      );
+      expect(rows).toEqual([{ paid_before: '120', covered_before: '300' }]);
+    });
+  });
+
+  it('is nothing, if a payout that was undone was made in another transaction', async () => {
+    await before(19, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const c = await b.customer();
+      await b.deposit(c, 1_000n);
+      await was.undonePayout(c, 900, 78);
+      const real = b.event({ from: b.tenant.account, to: 'G', amount: 900n, spentNonces: [78n] });
+      expect(await b.ingest([real])).toEqual(['unexpected']);
+      expect(await was.suspense()).toBe(0n);
+      await upgrade();
+      expect(await checkInvariants(db)).toEqual([]);
+      expect(await listLosses(db, b.tenant.id)).toEqual([]);
+      expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    });
+  });
+
+  it('by whoever was given back what a payout had cost that never happened, is settled', async () => {
+    await before(19, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const c = await b.customer();
+      await b.deposit(c, 1_000n);
+      await was.undonePayout(c, 900, 78);
+      await was.adjusted('suspense', c.id, 900);
+      const theft = b.event({ from: b.tenant.account, to: 'G', amount: 500n, spentNonces: [] });
+      expect(await b.ingest([theft])).toEqual(['unexpected']);
+      await was.adjusted(c.id, 'suspense', 500);
+      await upgrade();
+      expect(await checkInvariants(db)).toEqual([]);
+      expect(await listLosses(db, b.tenant.id)).toEqual([]);
+      expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    });
+  });
+
+  it('was guessed by 0021, and is found out again as of then', async () => {
+    await before(20, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const c = await b.customer();
+      await b.deposit(c, 2_000n);
+      await was.adjusted(c.id, 'suspense', 100);
+      const theft = (amount: bigint) =>
+        b.event({ from: b.tenant.account, to: 'G', amount, spentNonces: [] });
+      const [first, second] = [theft(600n), theft(300n)];
+      await b.ingest([first]);
+      await was.adjusted(c.id, 'suspense', 500);
+      // It came as far as 0021, and something happened there.
+      await upgrade(21);
+      expect(await b.ingest([second])).toEqual(['unexpected']);
+      const waiting = await b.deposit(null, 70n);
+      const row = await was.rowOf(second.id);
+      await was.post('repayment', ['chain_event', row], null, [
+        [c.id, -100],
+        ['suspense', 100],
+      ]);
+      await audit(db, b.tenant.id, {
+        actor: 'cli:ops',
+        action: 'ledger.adjusted',
+        target: randomUUID(),
+        detail: { settled: [{ event_id: second.id, amount: '100' }] },
+      });
+      await migrate(db, MIGRATIONS);
+      expect(await checkInvariants(db)).toEqual([]);
+      expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
+        [second.id, 200n],
+      ]);
+      expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 200n }]);
+      expect(await was.suspense()).toBe(-200n + waiting.amount);
+    });
+  });
+});
+
+it('a key that is valid for longer than there are dates is valid for as long as there are', async () => {
+  await before(20, async (db, b, _, upgrade) => {
+    await db.query(
+      `INSERT INTO api_keys (id, tenant_id, name, prefix, hash, scopes, expires_at)
+       VALUES (gen_random_uuid(), $1, 'backend', 'mxl', 'x', '{read}', '10238-01-01')`,
+      [b.tenant.id],
+    );
+    await db.query(`UPDATE tenants SET webhook_secret_prev_until = '99999-01-01' WHERE id = $1`, [
+      b.tenant.id,
+    ]);
+    await upgrade();
+    const { rows } = await db.query<{ year: number }>(
+      'SELECT EXTRACT(YEAR FROM expires_at)::int AS year FROM api_keys',
+    );
+    expect(rows).toEqual([{ year: 9998 }]);
+    await expect(
+      createApiKey(db, {
+        tenantId: b.tenant.id,
+        name: 'x',
+        scopes: ['read'],
+        expiresAt: new Date('9999-12-31'),
+      }),
+    ).rejects.toThrow('valid for that long');
   });
 });
 

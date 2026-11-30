@@ -580,7 +580,7 @@ describe('an event that never happened', () => {
         },
       ),
     );
-    await expect(asWorker).rejects.toThrow('permission denied');
+    await expect(asWorker).rejects.toThrow('never came');
     expect(await b.fail(w, 'cancelled')).toBe('failed');
     expect(await balances(b, c)).toMatchObject({ balance: 30n, held: 30n });
     expect(await assetTotals(db, b.tenant.id, b.asset.id)).toMatchObject({ suspense: -30n });

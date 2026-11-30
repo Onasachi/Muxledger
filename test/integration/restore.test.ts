@@ -1,4 +1,4 @@
-import { adjust, checkInvariants, Database, restoreCustomer } from '@muxledger/core';
+import { adjust, checkInvariants, Database, listLosses, restoreCustomer } from '@muxledger/core';
 import { simulateRead, sleep } from '@muxledger/stellar';
 import { Address, scValToNative } from '@stellar/stellar-sdk';
 import pg from 'pg';
@@ -133,6 +133,9 @@ it('a database restored from an old backup does not pay again', async () => {
   });
   // They have it on the books, and have received it.
   await expect(resume(acme)).rejects.toMatchObject({ code: 'books_short' });
+  const [missing, ...others] = await listLosses(restored.db, acme.tenant.id);
+  expect(missing).toMatchObject({ what: 'outflow', short: 15n });
+  expect(others).toEqual([]);
   await restored.db.tx((tx) =>
     adjust(tx, acme.tenant.id, {
       asset: 'USDX',
@@ -141,7 +144,8 @@ it('a database restored from an old backup does not pay again', async () => {
       amount: 15n,
       reason: lostHash!,
       actor: 'cli:ops',
-      key: lostHash!,
+      for: missing!.eventId,
+      key: missing!.eventId,
     }),
   );
   await resume(acme);

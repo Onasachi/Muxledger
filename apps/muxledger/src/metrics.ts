@@ -13,7 +13,11 @@ export class Metrics {
   readonly bookings = this.#counter('bookings_total', 'Chain events booked', ['tenant', 'booking']);
   readonly submissions = this.#counter('withdrawal_outcomes_total', 'Payout outcomes', ['outcome']);
   readonly deliveries = this.#counter('webhook_deliveries_total', 'Webhook tries', ['outcome']);
-  /** ALERT when not zero. */
+  /** ALERT when not zero. (Totals can be the same, and events not.) */
+  readonly mismatch = this.#gauge('reconciliation_mismatch', '1 if books and chain disagree', [
+    'tenant',
+    'asset',
+  ]);
   readonly difference = this.#gauge(
     'reconciliation_difference',
     'On-chain balance minus books, in smallest units',

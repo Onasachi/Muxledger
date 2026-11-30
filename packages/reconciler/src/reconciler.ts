@@ -13,6 +13,7 @@ import {
   MAX_APART,
   type Movement,
   movements,
+  noticeLineage,
   parseReconciliationRequest,
   type Reconciliation,
   recordReconciliation,
@@ -58,6 +59,8 @@ export interface ReconcilerOptions {
   /** Tenants looked at at the same time. */
   concurrency?: number;
   onResult?: (result: ReconcileResult, asset: Asset) => void;
+  /** Nothing is known about this asset, because it could not be looked at. */
+  onError?: (error: unknown, asset: Asset) => void;
 }
 
 export type ReconcileResult =
@@ -176,6 +179,7 @@ export class Reconciler {
           { err: error, asset: asset.code, tenant: tenantId },
           'cannot reconcile',
         );
+        this.#o.onError?.(error, asset);
       }
     }
     return results;
@@ -193,6 +197,10 @@ export class Reconciler {
     const behind = await this.#waitFor(tenant.id, reading.ledger, options.signal);
     const early = behind > 0 || reading.ledger < asset.openingLedger;
     const stale = await this.#staleness(tenant.id, reading.ledger, options.signal);
+    if (stale === null && (await noticeLineage(db, reading.ledger))) {
+      const log = { ledger: reading.ledger };
+      logger.error(log, 'this database was restored, or has taken over from another');
+    }
     const events = early
       ? { differences: [] }
       : await this.#compareEvents(tenant.account, asset, reading.ledger, options.signal);
@@ -232,6 +240,28 @@ export class Reconciler {
     }
     this.#o.onResult?.(result, asset);
     return result;
+  }
+
+  /** What differs between the events of an asset and those that are booked. Judges nothing. */
+  async differences(
+    asset: Asset,
+    signal?: AbortSignal,
+  ): Promise<{ differences: EventDifference[]; unknown?: string }> {
+    const { db, rpc, networkPassphrase } = this.#o;
+    const tenant = await getTenant(db, asset.tenantId);
+    const { ledger } = await readTokenBalance(
+      rpc,
+      asset.contract,
+      tenant.account,
+      networkPassphrase,
+    );
+    const behind = await this.#waitFor(tenant.id, ledger, signal);
+    const unknown =
+      behind > 0
+        ? `ingestion is ${behind} ledgers behind`
+        : await this.#staleness(tenant.id, ledger, signal);
+    if (unknown !== null) return { differences: [], unknown };
+    return this.#compareEvents(tenant.account, asset, ledger, signal);
   }
 
   /**

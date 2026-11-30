@@ -1,4 +1,5 @@
 import type { Queryable, Tx } from './db.js';
+import { LedgerError } from './errors.js';
 import { post } from './ledger.js';
 
 /** What suspense has borne of something, and is due from somebody. */
@@ -10,10 +11,9 @@ interface Due {
 
 /**
  * Has a customer pay back what they had spent of deposits that were undone, up to a limit. It
- * goes to suspense, which has borne it.
+ * goes to suspense, which has borne it. (Whoever else has borne it since can be given that.)
  *
- * @param eventId if that is credited to them again: all that they had spent of it, whoever else
- * has borne it since. (They get that back from suspense.) Otherwise it is what nobody has borne.
+ * @param eventId of that one; otherwise of all of them
  * @returns what was paid back
  */
 export async function repay(
@@ -28,24 +28,22 @@ export async function repay(
     eventId?: string;
   },
 ): Promise<bigint> {
-  const { tenantId, eventId } = params;
   const { rows } = await tx.query<{ id: string; event_id: string; due: string | null }>(
-    `SELECT id, event_id, ${eventId === undefined ? 'short_of(id)' : 'spent_of(id)'} AS due
-       FROM chain_events
+    `SELECT id, event_id, spent_of(id) AS due FROM chain_events
       WHERE tenant_id = $1 AND asset_id = $2 AND customer_id = $3 AND direction = 'in'
         AND status = 'void' AND ($4::text IS NULL OR event_id = $4)
       ORDER BY id`,
-    [tenantId, params.assetId, params.customerId, eventId ?? null],
+    [params.tenantId, params.assetId, params.customerId, params.eventId ?? null],
   );
   return sum(await settle(tx, params, rows.map(toDue)));
 }
 
 /**
- * Has somebody bear what was lost, up to a limit: what was spent of a deposit that was undone,
- * money that left and was no payout, and fees that had been given away.
+ * Has somebody bear what was lost of an event: what was spent of a deposit that was undone, money
+ * that left and was no payout, or a fee that had been given away. Whoever has spent it pays it
+ * back, whoever else has borne it. Anybody else makes up for what is still missing.
  *
- * @param of one event; otherwise of those that the payer is responsible for, and then of all
- * @returns what of which
+ * @returns what of which booking of it
  */
 export async function bear(
   tx: Tx,
@@ -56,19 +54,42 @@ export async function bear(
     customerId: string | null;
     account: string;
     suspense: string;
-    most: bigint;
-    of?: string;
+    amount: bigint;
+    eventId: string;
   },
 ): Promise<Due[]> {
-  const { tenantId, assetId, customerId, of } = params;
-  const { rows } = await tx.query<{ id: string; event_id: string; due: string }>(
-    `SELECT c.id, c.event_id, l.short AS due
-       FROM losses($1) l JOIN chain_events c ON c.id = l.event
-      WHERE l.asset = $2 AND ($4::text IS NULL OR c.event_id = $4)
-      ORDER BY c.direction = 'in' AND c.customer_id IS NOT DISTINCT FROM $3::uuid DESC, c.id`,
-    [tenantId, assetId, customerId, of ?? null],
+  const { tenantId, assetId, customerId, eventId, amount } = params;
+  const { rows } = await tx.query<{ id: string; event_id: string; due: string | null }>(
+    `SELECT id, event_id, CASE WHEN direction = 'in' AND customer_id = $3 THEN spent_of(id)
+                               ELSE short_of(id) END AS due
+       FROM chain_events
+      WHERE tenant_id = $1 AND asset_id = $2 AND event_id = $4 AND status IN ('void','unexpected')
+      ORDER BY id`,
+    [tenantId, assetId, customerId, eventId],
   );
-  return settle(tx, params, rows.map(toDue));
+  const dues = rows.map(toDue);
+  const due = sum(dues);
+  if (due < amount) {
+    throw new LedgerError(
+      'invalid_request',
+      due === 0n
+        ? `nothing is missing of event ${eventId}`
+        : `no more than ${due} is missing of event ${eventId}`,
+    );
+  }
+  return settle(tx, { ...params, most: amount }, dues);
+}
+
+/** Whether there is something that whoever pays into suspense may mean to pay for. */
+export async function somethingDue(
+  db: Queryable,
+  params: { tenantId: string; assetId: string; account: string },
+): Promise<boolean> {
+  const { rows } = await db.query<{ due: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM losses($1) WHERE asset = $2) OR owed($3) > 0 AS due',
+    [params.tenantId, params.assetId, params.account],
+  );
+  return rows[0]!.due;
 }
 
 const toDue = (r: { id: string; event_id: string; due: string | null }): Due => ({
@@ -107,7 +128,7 @@ async function settle(
   return settled;
 }
 
-/** What the customer of an account had spent of deposits that were undone, and nobody has paid back. */
+/** What the customer of an account had spent of deposits that were undone, and not paid back. */
 export async function owedBy(db: Queryable, account: string): Promise<bigint> {
   const { rows } = await db.query<{ owed: string }>('SELECT owed($1)', [account]);
   return BigInt(rows[0]!.owed);
@@ -121,10 +142,15 @@ export interface Loss {
   /** Who had spent it, if it was a deposit. */
   customerId: string | null;
   externalRef: string | null;
+  /** What nobody has borne. */
   short: bigint;
+  /** What they have not paid back themselves, whoever has borne it. */
+  owed: bigint;
+  /** Their payouts that are not made because of that. What those hold is taken back first. */
+  payouts: string[];
 }
 
-/** What nobody has borne so far, in the order in which it is settled if nobody says otherwise. */
+/** What was lost and nobody has borne, and what is still owed of what somebody has. */
 export async function listLosses(db: Queryable, tenantId: string): Promise<Loss[]> {
   const { rows } = await db.query<{
     event_id: string;
@@ -135,14 +161,25 @@ export async function listLosses(db: Queryable, tenantId: string): Promise<Loss[
     customer_id: string | null;
     external_ref: string | null;
     short: string;
+    owed: string;
+    payouts: string[];
   }>(
-    `SELECT c.event_id, c.direction, c.status, s.code, s.contract_c, u.id AS customer_id,
-            u.external_ref, l.short
-       FROM losses($1) l
-       JOIN chain_events c ON c.id = l.event
-       JOIN assets s ON s.id = c.asset_id
-       LEFT JOIN customers u ON u.id = c.customer_id AND c.direction = 'in'
-      ORDER BY s.code, s.id, c.id`,
+    `SELECT l.event_id, l.direction, l.status, s.code, s.contract_c, u.id AS customer_id,
+            u.external_ref, l.short, l.owed,
+            ARRAY(SELECT w.id FROM withdrawals w
+                   WHERE l.owed > 0 AND w.account_id = a.id AND w.unfunded > 0
+                     AND w.status IN ('pending','submitted')
+                   ORDER BY w.id)::text[] AS payouts
+       FROM (SELECT c.*, COALESCE(short_of(c.id), 0) AS short, COALESCE(spent_of(c.id), 0) AS owed
+               FROM (SELECT * FROM chain_events WHERE tenant_id = $1 AND status = 'void'
+                     UNION ALL
+                     SELECT * FROM chain_events WHERE tenant_id = $1 AND status = 'unexpected') c) l
+       JOIN assets s ON s.id = l.asset_id
+       LEFT JOIN customers u ON u.id = l.customer_id AND l.direction = 'in'
+       LEFT JOIN ledger_accounts a ON a.tenant_id = l.tenant_id AND a.asset_id = l.asset_id
+                                  AND a.customer_id = u.id
+      WHERE l.short > 0 OR l.owed > 0
+      ORDER BY s.code, s.id, l.id`,
     [tenantId],
   );
   return rows.map((r) => ({
@@ -153,5 +190,7 @@ export async function listLosses(db: Queryable, tenantId: string): Promise<Loss[
     customerId: r.customer_id,
     externalRef: r.external_ref,
     short: BigInt(r.short),
+    owed: BigInt(r.owed),
+    payouts: r.payouts,
   }));
 }

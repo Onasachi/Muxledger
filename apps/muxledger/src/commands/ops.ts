@@ -8,6 +8,7 @@ import {
   booksDigest,
   checkInvariants,
   comparedThrough,
+  type Database,
   declareUnpaid,
   failWithdrawal,
   getBookedEvent,
@@ -26,6 +27,7 @@ import {
   reinstateEvent,
   resolveAsset,
   rewindCursor,
+  roleSettings,
   migrate as runMigrations,
   spentBy,
   spentElsewhere,
@@ -50,7 +52,7 @@ import {
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
-import { loadConfig, migrationsDir, read, required } from '../config.js';
+import { authTtlLedgers, loadConfig, migrationsDir, read, required } from '../config.js';
 import { rpcFor } from '../services.js';
 import { resolveSigner } from '../signers.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
@@ -93,7 +95,7 @@ export const verify: Command = async (argv) => {
   });
 };
 
-/** Compares books and chain now. Exits with 1 on a mismatch. */
+/** Compares books and chain now. Exits with 1 unless they were compared, and are the same. */
 export const reconcile: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
   // The one that the service asks. Another opinion would overrule it.
@@ -101,14 +103,19 @@ export const reconcile: Command = async (argv) => {
   const archive = await archiveSource();
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
+    const failed: { asset: string; status: 'error'; reason: string }[] = [];
     const reconciler = new Reconciler({
       db,
       rpc,
       ...(archive && { archive }),
       networkPassphrase,
       logger: pino({ level: 'silent' }),
+      onError: (error, asset) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        failed.push({ asset: asset.code, status: 'error', reason });
+      },
     });
-    const results = await reconciler.reconcileTenant(tenant.id);
+    const results = [...(await reconciler.reconcileTenant(tenant.id)), ...failed];
     print(results);
     if (results.some((r) => r.status !== 'ok')) process.exitCode = 1;
   });
@@ -277,8 +284,6 @@ const NONCES_UNKNOWN =
   'the chain has this event, but nobody can say any more what it spent; set ' +
   'RECONCILE_BACKFILL_RPC_URL, or look it up, and say --unverified yes';
 
-const signatureLedgers = () => Number(read(process.env, 'WITHDRAWAL_AUTH_TTL_LEDGERS') ?? 60);
-
 function parseDirection(value: string): 'in' | 'out' {
   if (value !== 'in' && value !== 'out') throw new UsageError('--direction must be in or out');
   return value;
@@ -314,41 +319,109 @@ export const eventVoid: Command = async (argv) => {
         );
       }
     }
-    // What it was really made in may be booked already, as something else.
-    const elsewhere =
-      booked.withdrawalId &&
-      (await bookedElsewhere(db, await getWithdrawal(db, tenant.id, booked.withdrawalId)));
-    const candidate = elsewhere && (await getBookedEvent(db, tenant.id, elsewhere, 'out'));
-    // (Whoever cannot say is no reason not to undo this one.)
-    const there = candidate && (await lookUp(tenant, candidate).catch(() => null));
-    const madeIn = there === 'same' ? elsewhere : null;
-    if (elsewhere && !madeIn) {
-      notes.push(
-        `event ${elsewhere} looks like this payout, but the chain does not say so: undo it as well, ` +
-          'or see event settle',
-      );
-    }
-    const moved = await db.tx((tx) =>
-      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator(), madeIn }),
+    print({ ...(await undo(db, tenant, booked, reason, notes)) });
+  });
+};
+
+/** Undoes the booking of an event that the chain does not have. */
+async function undo(
+  db: Database,
+  tenant: Tenant,
+  booked: BookedEvent,
+  reason: string,
+  notes: string[] = [],
+) {
+  const { eventId, direction } = booked;
+  // What it was really made in may be booked already, as something else.
+  const elsewhere =
+    booked.withdrawalId &&
+    (await bookedElsewhere(db, await getWithdrawal(db, tenant.id, booked.withdrawalId)));
+  const candidate = elsewhere && (await getBookedEvent(db, tenant.id, elsewhere, 'out'));
+  // (Whoever cannot say is no reason not to undo this one.)
+  const there = candidate && (await lookUp(tenant, candidate).catch(() => null));
+  const madeIn = there === 'same' ? elsewhere : null;
+  if (elsewhere && !madeIn) {
+    notes.push(
+      `event ${elsewhere} looks like this payout, but the chain does not say so: undo it as well, ` +
+        'or see event settle',
     );
-    if (moved.madeIn) {
-      notes.push(`its payout was made in event ${moved.madeIn}, which is booked as that now`);
-    } else if (moved.reopened) {
-      notes.push('its payout is open again: it is paid, or fails, as if it had never been said');
-    }
-    if (moved.unfunded.length > 0) {
-      notes.push(
-        'these payouts are not made any more; cancel them with withdrawal fail, those that are ' +
-          'signed when their signatures have expired',
-      );
+  }
+  const moved = await db.tx((tx) =>
+    voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator(), madeIn }),
+  );
+  if (moved.madeIn) {
+    notes.push(`its payout was made in event ${moved.madeIn}, which is booked as that now`);
+  } else if (moved.reopened) {
+    notes.push('its payout is open again: it is paid, or fails, as if it had never been said');
+  }
+  if (moved.unfunded.length > 0) {
+    notes.push(
+      'these payouts are not made any more; cancel them with withdrawal fail, those that are ' +
+        'signed when their signatures have expired',
+    );
+  }
+  return {
+    event_id: eventId,
+    taken_from_customer: moved.fromCustomer,
+    moved_to_suspense: moved.suspense,
+    ...(moved.unfunded.length > 0 && { payouts_without_money: moved.unfunded }),
+    ...(moved.reopened && { reopened: moved.reopened }),
+    ...(notes.length > 0 && { notes }),
+  };
+}
+
+/**
+ * Undoes all that was booked and the chain does not have, as far as RECONCILE_RPC_URL says so. For
+ * when there is more of it than anybody can go through one by one.
+ */
+export const eventVoidAll: Command = async (argv) => {
+  const { options, args } = parse(argv, { asset: {}, reason: {}, yes: { default: 'no' } }, [
+    'tenant',
+  ]);
+  const { rpc, networkPassphrase } = await connect('reconcile');
+  const archive = await archiveSource();
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const asset = await resolveAsset(db, tenant.id, options.asset);
+    const reconciler = new Reconciler({
+      db,
+      rpc,
+      ...(archive && { archive }),
+      networkPassphrase,
+      logger: pino({ level: 'silent' }),
+    });
+    let undone = 0;
+    let earliest = Number.POSITIVE_INFINITY;
+    for (;;) {
+      const { differences, unknown } = await reconciler.differences(asset);
+      if (unknown !== undefined) {
+        throw new UsageError(
+          `cannot compare with the chain at the moment: ${unknown} (${undone} events were undone)`,
+        );
+      }
+      const wrong = differences.filter(({ what }) => what === 'not_on_chain');
+      if (wrong.length > 0 && options.yes !== 'yes') {
+        print(wrong.slice(0, 20));
+        throw new UsageError(
+          `the chain does not have ${wrong.length} events that are booked, and there may be more. ` +
+            'Look some of them up on an explorer. If RECONCILE_RPC_URL is right: --yes yes',
+        );
+      }
+      const before = undone;
+      for (const { event_id: eventId, direction, ledger } of wrong) {
+        const booked = await getBookedEvent(db, tenant.id, eventId, direction);
+        if (!booked || booked.status === 'void') continue;
+        await undo(db, tenant, booked, options.reason);
+        undone += 1;
+        earliest = Math.min(earliest, ledger);
+      }
+      if (undone === before) break;
     }
     print({
-      event_id: eventId,
-      taken_from_customer: moved.fromCustomer,
-      moved_to_suspense: moved.suspense,
-      ...(moved.unfunded.length > 0 && { payouts_without_money: moved.unfunded }),
-      ...(moved.reopened && { reopened: moved.reopened }),
-      ...(notes.length > 0 && { notes }),
+      undone,
+      ...(undone > 0 && {
+        note: `rewind to ledger ${earliest - 1} to book what the chain has there; see event losses`,
+      }),
     });
   });
 };
@@ -493,7 +566,7 @@ export const withdrawalFail: Command = async (argv) => {
       const failure = { code: 'cancelled', message: options.reason };
       const unmade =
         elsewhere === 'no'
-          ? { unspentAt: ledger, signatureLedgers: signatureLedgers(), despite }
+          ? { unspentAt: ledger, signatureLedgers: authTtlLedgers(), despite }
           : 'spent_elsewhere';
       const outcome = await failWithdrawal(tx, id, failure, unmade);
       if (outcome === 'failed') {
@@ -515,7 +588,7 @@ export const withdrawalFail: Command = async (argv) => {
     }
     if (result === 'replaced') await noticeLineage(db, await chainTip());
     if (result === 'replaced' || typeof result === 'object') {
-      const until = typeof result === 'object' ? result.until : ledger + signatureLedgers();
+      const until = typeof result === 'object' ? result.until : ledger + authTtlLedgers();
       throw new UsageError(
         'this database was restored, or took over from another, or ingestion was far behind: ' +
           `it may have forgotten a signature, which can be valid until ledger ${until}; try again then`,
@@ -598,6 +671,9 @@ export const operatorShow: Command = async (argv) => {
   await signer.sign(new Uint8Array(32));
   print({ public_key: StrKey.encodeEd25519PublicKey(await signer.publicKey()) });
 };
+
+/** An asset that was listed so many ledgers ago is new. (About an hour.) */
+const NEW_LEDGERS = 720;
 
 /** Checks that everything a deployment depends on is in place. */
 export const doctor: Command = async (argv) => {
@@ -689,6 +765,12 @@ export const doctor: Command = async (argv) => {
       if (!lineage[0]?.known) {
         print('  note  database: was restored or promoted since a payout last failed');
       }
+      for (const { role, settings } of await roleSettings(db)) {
+        print(
+          `  note  database: ${role} is set to ${settings.join(', ')} when it connects; ` +
+            'migrate takes that back, if it may',
+        );
+      }
       return 'reachable, pinned to this network';
     });
     for (const tenant of await listTenants(db).catch(() => [])) {
@@ -728,17 +810,22 @@ export const doctor: Command = async (argv) => {
         return `not frozen, ${guardians.length} guardians, archived in no less than ${days} days`;
       });
       for (const asset of await listAssets(db, tenant.id)) {
-        await report(`books of ${asset.code}`, async () => {
-          const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
-          const compared = await comparedThrough(db, asset);
-          const [last] = await latestReconciliations(db, tenant.id, asset.id);
-          assert(last?.status !== 'mismatch', 'do not match the chain; see reconcile');
-          assert(
-            ledgerSeq - compared < 4_320,
-            `events are compared with the chain only through ledger ${compared}; see reconcile`,
-          );
-          return `match the chain; events compared through ${ledgerSeq - compared} ledgers ago`;
-        });
+        const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
+        const [last] = await latestReconciliations(db, tenant.id, asset.id);
+        if (!last && ledgerSeq - asset.openingLedger < NEW_LEDGERS) {
+          print(`  note  books of ${asset.code}: not compared with the chain yet; see reconcile`);
+        } else {
+          await report(`books of ${asset.code}`, async () => {
+            const compared = await comparedThrough(db, asset);
+            assert(last !== undefined, 'have never been compared with the chain; see reconcile');
+            assert(last?.status !== 'mismatch', 'do not match the chain; see reconcile');
+            assert(
+              ledgerSeq - compared < 4_320,
+              `events are compared with the chain only through ledger ${compared}; see reconcile`,
+            );
+            return `match the chain; events compared through ${ledgerSeq - compared} ledgers ago`;
+          });
+        }
         await report(`payout rule for ${asset.code}`, async () => {
           const found: string[] = [];
           let why = 'the account has none';

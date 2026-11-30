@@ -16,6 +16,7 @@ import {
   isBacked,
   lastAttempt,
   leaseWithdrawals,
+  lineageIsKnown,
   liveAttempt,
   MAX_APART,
   noticeLineage,
@@ -103,6 +104,8 @@ const RESUBMIT_AFTER_MS = 20_000;
 /** How long a withdrawal waits after its worker died. Renewed while a worker is alive. */
 const LEASE_SECONDS = 30;
 const RULES_TTL_MS = 30_000;
+/** How often the database is asked whether it is the one that it was. */
+const NOTICE_MS = 5_000;
 
 /**
  * Drives withdrawals to their end.
@@ -120,6 +123,7 @@ export class WithdrawalWorker {
   readonly #maxAttempts: number;
   readonly #concurrency: number;
   readonly #rules = new Map<string, { at: number; rules: ContextRule[] }>();
+  #noticed = 0;
 
   constructor(options: WithdrawalWorkerOptions) {
     this.#o = options;
@@ -156,8 +160,24 @@ export class WithdrawalWorker {
     return leased.length;
   }
 
+  /**
+   * A database that was restored, or has taken over, is noticed soon. What it has forgotten was
+   * signed before that.
+   */
+  async #notice(): Promise<void> {
+    const { db, rpc, proofRpc = rpc, logger } = this.#o;
+    if (Date.now() - this.#noticed < NOTICE_MS) return;
+    this.#noticed = Date.now();
+    if (await lineageIsKnown(db)) return;
+    const [latest, ledger] = await Promise.all([rpc.getLatestLedger(), proofRpc.getLatestLedger()]);
+    if (await noticeLineage(db, Math.max(ledger, Math.min(latest, ledger + MAX_APART)))) {
+      logger.error({ ledger }, 'this database was restored, or has taken over from another');
+    }
+  }
+
   async #lease(limit: number): Promise<Withdrawal[]> {
     try {
+      await this.#notice();
       return await leaseWithdrawals(this.#o.db, { limit, leaseSeconds: LEASE_SECONDS });
     } catch (error) {
       this.#o.logger.error({ err: error }, 'cannot lease withdrawals');
@@ -625,11 +645,8 @@ export class WithdrawalWorker {
       logger.warn(log, `withdrawal failed: ${message}`);
       return onOutcome?.('failed');
     }
-    if (result === 'replaced') {
-      const latest = await this.#o.rpc.getLatestLedger();
-      await noticeLineage(db, Math.max(ledger, Math.min(latest, ledger + MAX_APART)));
-      logger.error({ ledger }, 'this database was restored, or has taken over from another');
-    } else if (result === 'unproven') {
+    if (result === 'replaced' || result === 'unproven') {
+      // (Whoever compares notices that this database was replaced as well.)
       await requestReconciliation(db, withdrawal.tenantId, withdrawal.assetId);
     } else if (typeof result === 'object') {
       logger.warn(

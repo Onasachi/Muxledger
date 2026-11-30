@@ -1,5 +1,4 @@
 import type { Queryable, Tx } from './db.js';
-import { derivedEventId } from './ids.js';
 
 export type WebhookEventType =
   | 'deposit.credited'
@@ -31,16 +30,36 @@ export async function enqueue(
   data: Record<string, unknown>,
   subject?: string,
 ): Promise<string> {
-  // The database gives it its name, so that nobody can take that for something else.
-  const { rows } = await tx.query<{ event_id: string }>(
-    `WITH queued AS (
-       INSERT INTO outbox (tenant_id, event_type, subject, payload) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (event_id) DO NOTHING RETURNING event_id
-     )
-     SELECT event_id, pg_notify('muxledger_outbox', '') FROM queued`,
-    [tenantId, type, subject ?? null, JSON.stringify(data)],
+  const values = [tenantId, type, subject ?? null, JSON.stringify(data)];
+  const queue = async (about: string) => {
+    // The database gives it its name, so that nobody can take that for something else.
+    const { rows } = await tx.query<{ event_id: string }>(
+      `WITH queued AS (
+         INSERT INTO outbox (tenant_id, event_type, subject, payload) VALUES ($1, $2, ${about}, $4)
+         ON CONFLICT (event_id) DO NOTHING RETURNING event_id
+       )
+       SELECT event_id, pg_notify('muxledger_outbox', '') FROM queued`,
+      values,
+    );
+    return rows[0]?.event_id;
+  };
+  const queued = await queue('$3::text');
+  if (queued) return queued;
+  const { rows: same } = await tx.query<{ event_id: string }>(
+    `SELECT event_id FROM outbox
+      WHERE event_id = event_name($1, $2, $3) AND payload = $4::jsonb`,
+    values,
   );
-  return rows[0]?.event_id ?? derivedEventId(tenantId, type, subject!);
+  if (same[0]) return same[0].event_id;
+  // Somebody has said something else about that. What is true is said all the same.
+  const said = `$3::text || ' ' || encode(sha256(convert_to($4::jsonb::text, 'UTF8')), 'hex')`;
+  const other = await queue(said);
+  if (other) return other;
+  const { rows } = await tx.query<{ event_id: string }>(
+    `SELECT event_name($1, $2, ${said}) AS event_id`,
+    values,
+  );
+  return rows[0]!.event_id;
 }
 
 export interface OutboxItem {
@@ -102,6 +121,7 @@ export async function leaseOutbox(
             CROSS JOIN LATERAL (
               SELECT count(*) AS n FROM outbox l
                WHERE l.tenant_id = t.id AND l.lease_until >= now()
+                 AND l.delivered_at IS NULL AND l.failed_at IS NULL
             ) live
             CROSS JOIN LATERAL (
               SELECT x.id, x.next_try_at FROM outbox x

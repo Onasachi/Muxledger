@@ -80,6 +80,10 @@ function flag(env: Env, name: string, fallback: boolean): boolean {
   throw new ConfigError(`${name} must be true or false`);
 }
 
+/** How long signatures are valid. */
+export const authTtlLedgers = (env: Env = process.env) =>
+  integer(env, 'WITHDRAWAL_AUTH_TTL_LEDGERS', 60, 5, 10_000);
+
 export function loadConfig(env: Env = process.env): Config {
   return {
     databaseUrl: required(env, 'DATABASE_URL'),
@@ -100,10 +104,10 @@ export function loadConfig(env: Env = process.env): Config {
     logLevel: read(env, 'LOG_LEVEL') ?? 'info',
     migrationsDir: migrationsDir(env),
     submitter: submitter(env),
-    authTtlLedgers: integer(env, 'WITHDRAWAL_AUTH_TTL_LEDGERS', 60, 5, 10_000),
+    authTtlLedgers: authTtlLedgers(env),
     maxAttempts: integer(env, 'WITHDRAWAL_MAX_ATTEMPTS', 3, 1, 20),
-    // (So that it is never far behind because of this.)
-    ingestPollMs: integer(env, 'INGEST_POLL_MS', 1_000, 50, 5_000),
+    // (So that it is never far behind because of this, whatever is asked for.)
+    ingestPollMs: Math.min(integer(env, 'INGEST_POLL_MS', 1_000, 50, 60_000), 5_000),
     watchUnlistedTokens: flag(env, 'WATCH_UNLISTED_TOKENS', true),
     reconcileIntervalMs: integer(env, 'RECONCILE_INTERVAL_SECONDS', 300, 5, 86_400) * 1_000,
     webhookAllowHttp: flag(env, 'WEBHOOK_ALLOW_HTTP', false),

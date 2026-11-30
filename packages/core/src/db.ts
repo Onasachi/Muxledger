@@ -35,6 +35,14 @@ const DEAD_PEER =
   '-c tcp_keepalives_idle=15 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=4 ' +
   '-c tcp_user_timeout=35000';
 
+/** A role can be set to something else, by whoever has it. (`migrate` takes that back.) */
+const SETTINGS =
+  '-c search_path=public -c default_transaction_read_only=off ' +
+  '-c default_transaction_isolation=read\\ committed -c default_transaction_deferrable=off ' +
+  '-c datestyle=ISO -c intervalstyle=postgres -c bytea_output=hex -c array_nulls=on ' +
+  '-c standard_conforming_strings=on -c transform_null_equals=off -c statement_timeout=0 ' +
+  '-c lock_timeout=0 -c idle_in_transaction_session_timeout=0 -c idle_session_timeout=0';
+
 const LIMITS = {
   statement_timeout: 60_000,
   lock_timeout: 20_000,
@@ -64,7 +72,7 @@ export class Database implements Queryable {
       connectionString,
       keepAlive: true,
       keepAliveInitialDelayMillis: 15_000,
-      options: DEAD_PEER,
+      options: `${DEAD_PEER} ${SETTINGS}`,
     };
     this.pool = new pg.Pool({ ...base, max, ...(limits && LIMITS) });
     this.#sessions = new pg.Pool({ ...base, max: 1_000, connectionTimeoutMillis: 15_000 });

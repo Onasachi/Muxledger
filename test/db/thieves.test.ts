@@ -15,9 +15,9 @@ import {
   getWithdrawal,
   LedgerError,
   listBookings,
+  listLosses,
   resumeWithdrawals,
   rewindCursor,
-  shortfalls,
   transfer,
   voidEvent,
   type Withdrawal,
@@ -67,6 +67,8 @@ class Robbery {
   readonly log: string[] = [];
   readonly brought = new Map<string, bigint>();
   readonly got = new Map<string, bigint>();
+  /** What the business has borne that may come back. */
+  lent = 0n;
   /** Somebody has decided to leave payouts stopped. */
   stopped = false;
 
@@ -220,6 +222,9 @@ class Robbery {
       }
       case 13:
       case 14:
+        // Before anybody compares, there is time to ask for it.
+        await this.poll();
+        return this.note('read');
       case 15:
       case 16:
       case 17:
@@ -246,19 +251,36 @@ class Robbery {
     }
     const status = (await verdict(s))?.status;
     if (status !== 'ok') throw new Error(`no way back: ${status}`);
+    if (this.random() < 0.5) await this.tooQuick();
     // 7.
-    const { rows } = await db.query<{ id: string }>(
-      `SELECT id FROM withdrawals WHERE tenant_id = $1 AND status = 'pending' AND unfunded > 0`,
-      [b.tenant.id],
-    );
-    for (const { id } of rows) {
-      const w = await getWithdrawal(db, b.tenant.id, id);
-      if (honest.spent.has(w.nonce)) continue;
-      const unmade = { unspentAt: honest.ledger, signatureLedgers: TTL };
-      const failed = await db.tx((tx) =>
-        failWithdrawal(tx, id, { code: 'cancelled', message: 'x' }, unmade),
+    for (let round = 0; round < 2; round++) {
+      const { rows } = await db.query<{ id: string }>(
+        `SELECT id FROM withdrawals WHERE tenant_id = $1 AND status = 'pending' AND unfunded > 0`,
+        [b.tenant.id],
       );
-      this.note(`cancelled: ${typeof failed === 'string' ? failed : 'until'}`);
+      let later = false;
+      for (const { id } of rows) {
+        const w = await getWithdrawal(db, b.tenant.id, id);
+        if (honest.spent.has(w.nonce)) continue;
+        const unmade = { unspentAt: honest.ledger, signatureLedgers: TTL };
+        const failed = await db.tx((tx) =>
+          failWithdrawal(tx, id, { code: 'cancelled', message: 'x' }, unmade),
+        );
+        this.note(`cancelled: ${typeof failed === 'string' ? failed : 'until'}`);
+        later ||= failed !== 'failed';
+      }
+      // Somebody does not wait for that.
+      if (!later || this.random() < 0.3) break;
+      for (let i = 0; i < 6; i++) await follows(s, 20);
+      await this.poll();
+      await verdict(s);
+    }
+    // What has come back since is the business's.
+    while (this.lent > 0n) {
+      const { lent } = this;
+      const back = await this.maybe(() => this.charge('suspense', 'fees', lent));
+      this.lent = 0n;
+      if (back) this.note('it came back');
     }
     // 8.
     for (let i = 0; i < 2; i++) {
@@ -270,17 +292,45 @@ class Robbery {
       if (resumed) return this.note('resumed');
       // Somebody has to bear it: whoever has it.
       for (const thief of this.thieves) {
-        const short = (await shortfalls(db, b.tenant.id))[0]?.short ?? 0n;
-        const { available } = await this.balance(thief);
-        const amount = available < short ? available : short;
-        if (amount <= 0n) continue;
-        const charge = { asset: 'USDC', from: thief.id, to: 'suspense', amount };
-        await db.tx((tx) => adjust(tx, b.tenant.id, { ...charge, reason: 'x', actor: 'cli:ops' }));
-        this.note('charged');
+        for (const { eventId, short } of await listLosses(db, b.tenant.id)) {
+          let { available: amount } = await this.balance(thief);
+          if (short < amount) amount = short;
+          if (amount <= 0n) continue;
+          await this.charge(thief.id, 'suspense', amount, eventId);
+          this.note('charged');
+        }
       }
     }
     this.note('left stopped');
     this.stopped = true;
+  }
+
+  charge(from: string, to: string, amount: bigint, about?: string) {
+    const charge = { asset: 'USDC', from, to, amount, ...(about && { for: about }) };
+    return db.tx((tx) =>
+      adjust(tx, this.s.b.tenant.id, { ...charge, reason: 'x', actor: 'cli:ops' }),
+    );
+  }
+
+  /** The business bears what payouts still hold that are not made. That is not missing yet. */
+  async tooQuick(): Promise<void> {
+    const { b } = this.s;
+    const borne = new Map<string, bigint>();
+    for (const { eventId, customerId, short, payouts } of await listLosses(db, b.tenant.id)) {
+      if (!customerId || payouts.length === 0) continue;
+      const { rows } = await db.query<{ held: string }>(
+        `SELECT COALESCE(sum(unfunded), 0) AS held FROM withdrawals
+          WHERE id = ANY($1) AND status = 'pending'`,
+        [payouts],
+      );
+      let amount = BigInt(rows[0]!.held) - (borne.get(customerId) ?? 0n);
+      if (short < amount) amount = short;
+      if (amount <= 0n) continue;
+      borne.set(customerId, (borne.get(customerId) ?? 0n) + amount);
+      await this.charge('fees', 'suspense', amount, eventId);
+      this.lent += amount;
+      this.note('somebody was too quick');
+    }
   }
 
   /** 4. and 5. */
@@ -342,6 +392,11 @@ it('thieves get no more than they brought, and everybody else has what is theirs
     const victims = [s.victim, await b.customer()];
     const r = new Robbery(s, thieves, victims, numbers(seed), seen);
     r.brought.set(s.victim.id, 5_000n);
+    // The business has some of its own.
+    const house = await b.customer();
+    r.deposit(house, 100_000n);
+    await r.poll();
+    await r.charge(house.id, 'fees', 100_000n);
     const check = () => {
       const [brought, got] = [r.sumOf(r.brought, thieves), r.sumOf(r.got, thieves)];
       if (got > brought) throw new Error(`thieves brought ${brought}, and got ${got}`);

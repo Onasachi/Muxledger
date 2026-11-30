@@ -30,7 +30,7 @@ const COLUMNS = {
     'tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index, ' +
     'token_c, asset_id, from_addr, to_addr, amount, to_muxed_id, closed_at, status, detail, ' +
     'customer_id, withdrawal_id, spent_nonces',
-  customers: 'id, tenant_id, external_ref, muxed_id, address_w',
+  customers: 'id, tenant_id, external_ref, muxed_id',
   idempotency_keys: 'tenant_id, key, route, request_hash, response_status, response_body',
   ignored_events:
     'tenant_id, event_id, token_c, asset, ledger_seq, tx_hash, from_addr, amount, to_muxed_id, ' +
@@ -51,7 +51,7 @@ const COLUMNS = {
     'state, outcome, tx_hash, closed_at',
   withdrawals:
     'id, tenant_id, customer_id, asset_id, account_id, destination, destination_base, amount, ' +
-    'fee, idem_key, nonce, status',
+    'fee, idem_key, status',
 } as const;
 
 /** Rows are added, and stay. */
@@ -117,12 +117,12 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION pause_withdrawals(uuid, text, text)',
     'EXECUTE ON FUNCTION notice_lineage(bigint)',
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
+    'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
   ],
   api: [
     START,
     ...ALARM,
     'UPDATE (withdrawals_paused_at, withdrawals_paused_reason) ON tenants',
-    'SELECT (nonce_key) ON tenants',
     'SELECT ON api_keys, customers, deposit_id_counters, assets, ledger_accounts, ledger_entries, ' +
       'ingest_cursor, chain_events, unlisted_tokens, ignored_events, transfers, withdrawals, ' +
       'withdrawal_attempts, outbox, idempotency_keys, reconciliations, books_proofs, audit_log',
@@ -136,6 +136,7 @@ const GRANTS: Record<Role, string[]> = {
     DELIVERY,
     ...lock('ledger_accounts'),
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
+    'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
   ],
   ingestor: [
     START,
@@ -160,7 +161,7 @@ const GRANTS: Record<Role, string[]> = {
     START,
     ...ALARM,
     ...GAUGES,
-    'EXECUTE ON FUNCTION notice_lineage(bigint), owed(uuid)',
+    'EXECUTE ON FUNCTION notice_lineage(bigint), owed(uuid), spent_elsewhere(uuid)',
     'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
@@ -179,7 +180,7 @@ const GRANTS: Record<Role, string[]> = {
     ...insert('reconciliations', 'books_proofs'),
     'UPDATE (ledger_seq, balance, proven_at, refuted_ledger) ON books_proofs',
     'UPDATE (ledger_seq, compared_at) ON event_audits',
-    'EXECUTE ON FUNCTION last_settled_entry()',
+    'EXECUTE ON FUNCTION last_settled_entry(), notice_lineage(bigint)',
   ],
   // Talks to strangers, and needs next to nothing.
   webhooks: [
@@ -194,12 +195,15 @@ const GRANTS: Record<Role, string[]> = {
  * Grants the roles that exist exactly what they need. None of them can change tables, nor
  * switch triggers off, nor change or remove an entry, whatever runs in a service.
  *
+ * Every role can change what it is set to when it connects, and that outlives whoever did it. So
+ * that is taken back as well.
+ *
  * @returns the roles
  */
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('spent_of(bigint)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('free_nonce(uuid, text)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.
@@ -223,7 +227,33 @@ export async function applyGrants(db: Database): Promise<string[]> {
     });
     granted.push(role);
   }
+  for (const { role } of await roleSettings(db)) {
+    // (That takes a right which the owner of the database need not have: see doctor.)
+    await db.query(`ALTER ROLE ${role} RESET ALL`).catch(() => {});
+    await db
+      .query(
+        `DO $$ BEGIN
+           EXECUTE format('ALTER ROLE ${role} IN DATABASE %I RESET ALL', current_database());
+         END $$`,
+      )
+      .catch(() => {});
+  }
   return granted;
+}
+
+/** What the roles of services are set to when they connect. It should be nothing. */
+export async function roleSettings(db: Queryable): Promise<{ role: string; settings: string[] }[]> {
+  const { rows } = await db.query<{ role: string; settings: string[] }>(
+    `SELECT r.rolname AS role, array_agg(x.setting ORDER BY x.setting) AS settings
+       FROM pg_db_role_setting s
+       JOIN pg_roles r ON r.oid = s.setrole
+       LEFT JOIN pg_database d ON d.oid = s.setdatabase
+      CROSS JOIN LATERAL unnest(s.setconfig) AS x(setting)
+      WHERE r.rolname = ANY($1) AND (s.setdatabase = 0 OR d.datname = current_database())
+      GROUP BY r.rolname ORDER BY r.rolname`,
+    [Object.values(ROLES)],
+  );
+  return rows;
 }
 
 async function exists(db: Queryable, role: string): Promise<boolean> {

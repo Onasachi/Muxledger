@@ -16,6 +16,7 @@ import {
   DirectSubmitter,
   type Ed25519Signer,
   LedgerMetaSource,
+  MAX_ARCHIVE_BYTES,
   RelayerSubmitter,
   RpcClient,
   RpcEventSource,
@@ -93,10 +94,15 @@ export function rpcFor(config: Config, use: RpcUse = 'live'): RpcClient {
     return new RpcClient({
       url: config.reconcileBackfillRpcUrl,
       headers: config.reconcileBackfillRpcHeaders,
+      maxBytes: MAX_ARCHIVE_BYTES,
     });
   }
   if (use === 'backfill' && config.backfillRpcUrl) {
-    return new RpcClient({ url: config.backfillRpcUrl, headers: config.backfillRpcHeaders });
+    return new RpcClient({
+      url: config.backfillRpcUrl,
+      headers: config.backfillRpcHeaders,
+      maxBytes: MAX_ARCHIVE_BYTES,
+    });
   }
   if (use === 'reconcile' && config.reconcileRpcUrl) {
     return new RpcClient({ url: config.reconcileRpcUrl, headers: config.reconcileRpcHeaders });
@@ -282,6 +288,7 @@ const reconciler: Service = async (ctx, signal) => {
     onResult: (result, asset) => {
       if (result.status !== 'ok' && result.status !== 'mismatch') return;
       const labels = { tenant: asset.tenantId, asset: asset.contract };
+      metrics.mismatch.set(labels, result.status === 'mismatch' ? 1 : 0);
       metrics.difference.set(labels, Number(result.difference));
       metrics.reconciledAt.set(labels, Date.now() / 1_000);
     },

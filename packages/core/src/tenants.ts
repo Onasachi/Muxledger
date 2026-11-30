@@ -48,19 +48,39 @@ const fromRow = (r: TenantRow): Tenant => ({
   createdAt: r.created_at,
 });
 
+/** What the nonces of payouts are made with. Public, they would tell what payouts are called. */
+const NONCE_KEY_BYTES = 32;
+
 export async function createTenant(
   tx: Tx,
-  params: { name: string; account: string; operatorKeyRef?: string; startLedger: number },
+  params: {
+    name: string;
+    account: string;
+    operatorKeyRef?: string;
+    startLedger: number;
+    /** The one it had, if this database has lost it. */
+    nonceKey?: Buffer;
+    actor?: Actor;
+  },
 ): Promise<Tenant> {
   if (!isContract(params.account)) {
     throw new LedgerError('invalid_request', 'account must be a C... contract address');
   }
+  const { nonceKey = randomBytes(NONCE_KEY_BYTES) } = params;
+  if (nonceKey.length !== NONCE_KEY_BYTES) {
+    throw new LedgerError('invalid_request', `a nonce key has ${NONCE_KEY_BYTES} bytes`);
+  }
   const id = uuid();
   const { rows } = await tx.query<TenantRow>(
-    `INSERT INTO tenants (id, name, account_c, operator_key_ref) VALUES ($1, $2, $3, $4)
-     RETURNING ${COLUMNS}`,
-    [id, params.name, params.account, params.operatorKeyRef ?? null],
+    `INSERT INTO tenants (id, name, account_c, operator_key_ref, nonce_key)
+     VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
+    [id, params.name, params.account, params.operatorKeyRef ?? null, nonceKey],
   );
+  await audit(tx, id, {
+    actor: params.actor ?? 'system',
+    action: 'tenant.created',
+    detail: { account: params.account, nonce_key: params.nonceKey ? 'given' : 'new' },
+  });
   await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
   for (const stream of ['main', 'unlisted']) {
     await tx.query(
@@ -71,6 +91,22 @@ export async function createTenant(
     );
   }
   return fromRow(rows[0]!);
+}
+
+/** What its payouts are recognised by, also in a database that has lost it. */
+export async function nonceKeyOf(
+  db: Queryable,
+  tenantId: string,
+): Promise<{ key: Buffer; given: boolean }> {
+  const { rows } = await db.query<{ nonce_key: Buffer; given: boolean }>(
+    `SELECT nonce_key, EXISTS (
+              SELECT 1 FROM audit_log l
+               WHERE l.tenant_id = t.id AND l.action = 'tenant.created'
+                 AND l.detail ->> 'nonce_key' = 'given') AS given
+       FROM tenants t WHERE id = $1`,
+    [tenantId],
+  );
+  return { key: rows[0]!.nonce_key, given: rows[0]!.given };
 }
 
 export async function getTenant(db: Queryable, id: string): Promise<Tenant> {

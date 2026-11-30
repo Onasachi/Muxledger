@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import {
   assetTotals,
   assignSuspense,
+  audit,
   type Customer,
   checkInvariants,
   type Database,
@@ -369,7 +370,7 @@ describe('verify finds', () => {
     }
 
     it('what somebody else pays back', async () => {
-      const { b, ref, suspense, of } = await undone();
+      const { b, ref, suspense, of, deposit } = await undone();
       const back = (from: string) =>
         write(
           b,
@@ -381,8 +382,21 @@ describe('verify finds', () => {
           ref,
         );
       await back(of.thief);
+      const CHARGED = 'whoever has borne what others had spent was charged by somebody';
+      expect(await found(b)).toEqual([CHARGED]);
+      const charged = (amount: string) =>
+        audit(db, b.tenant.id, {
+          actor: 'cli:ops',
+          action: 'ledger.adjusted',
+          target: randomUUID(),
+          detail: { settled: [{ event_id: deposit.id, amount }] },
+        });
+      await charged('99');
+      expect(await found(b)).toEqual([CHARGED]);
+      await charged('1');
       expect(await found(b)).toEqual([]);
       // But not more than was lost.
+      await charged('301');
       await write(
         b,
         'repayment',

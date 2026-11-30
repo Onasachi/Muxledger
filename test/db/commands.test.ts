@@ -5,12 +5,14 @@
 import {
   adjust,
   type Database,
+  failWithdrawal,
   getBookedEvent,
   ledgerSink,
   ledgerTotalAt,
   listAssets,
   listUnexpectedOutflows,
   MAX_APART,
+  nonceKeyOf,
   type PoolEvent,
   pinNetwork,
   requestWithdrawal,
@@ -34,7 +36,7 @@ import type { Command } from '../../apps/muxledger/src/commands/shared.js';
 import * as tenants from '../../apps/muxledger/src/commands/tenants.js';
 import { asRole, createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc } from '../helpers/fake-rpc.js';
-import { accountAddress, another } from '../helpers/fixtures.js';
+import { accountAddress, another, Books, contractId } from '../helpers/fixtures.js';
 import { serveRpc } from '../helpers/http-rpc.js';
 import {
   availableOf,
@@ -258,6 +260,85 @@ describe('event void', () => {
     honest.ageMs = 1_000;
     expect(JSON.parse(await undo(never))).toMatchObject({ taken_from_customer: '7' });
   });
+});
+
+describe('what somebody says', () => {
+  it('is not longer than what can be written down', async () => {
+    const { s, run } = await operated();
+    const pause = (reason: string) => run(tenants.withdrawalsPause, '--reason', reason);
+    expect(await pause('x'.repeat(2_001))).toContain('--reason is longer than 2000 characters');
+    expect(await pause('😀'.repeat(1_000))).toBe('paused');
+    expect((await s.b.tenantNow()).withdrawalsPausedReason).not.toBeNull();
+    const many = Array.from({ length: 3 }, () => ['--despite', 'x'.repeat(2_001)]).flat();
+    expect(await run(ops.withdrawalFail, 'x', '--reason', 'x', ...many)).toContain('--despite');
+  });
+});
+
+describe('event void-all', () => {
+  it('undoes what nobody could go through one by one, if somebody says so', async () => {
+    const { s, run, rewind } = await operated();
+    const { b, victim, thief, honest, liar } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const w = await b.withdraw(victim, 100n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const real = [b.event({ amount: 7n, toMuxedId: victim.muxedId })];
+    await seen(s, ...real);
+    // Events, outflows, a payout, and a deposit of somebody else's.
+    const made = Array.from({ length: 40 }, () =>
+      b.event({ amount: 10n, toMuxedId: thief.muxedId }),
+    );
+    const strays = Array.from({ length: 3 }, () => b.event({ amount: 10n }));
+    const thefts = Array.from({ length: 3 }, () =>
+      b.event({ from: b.tenant.account, to: accountAddress(), amount: 10n, spentNonces: [] }),
+    );
+    const paid = b.payoutEvent(w, w.nonce);
+    const theirs = b.event({ amount: 50n, toMuxedId: victim.muxedId });
+    happens(s, theirs);
+    saysOf(liar, theirs, { toMuxedId: thief.muxedId });
+    await claimed(s, ...made, ...strays, ...thefts, paid);
+    expect(await verdict(s)).toMatchObject({ status: 'mismatch' });
+    const all = (...more: string[]) =>
+      run(ops.eventVoidAll, '--asset', 'USDC', '--reason', 'INC', ...more);
+    expect(await all()).toContain('does not have 48 events that are booked');
+    expect(await balanceOf(s, thief)).toBe(450n);
+    isHonestAgain(s);
+    const said = JSON.parse(await all('--yes', 'yes'));
+    expect(said).toMatchObject({ undone: 48, note: expect.stringContaining('rewind to ledger') });
+    expect(await balanceOf(s, thief)).toBe(0n);
+    expect((await b.reload(w)).status).toBe('submitted');
+    await rewind(theirs.ledger - 1);
+    await s.ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await balanceOf(s, victim)).toBe(1_057n);
+    expect(JSON.parse(await all('--yes', 'yes'))).toEqual({ undone: 0 });
+    // Nothing is undone on the word of somebody who cannot say.
+    honest.ageMs = 600_000;
+    expect(await all('--yes', 'yes')).toContain('cannot compare with the chain');
+  });
+
+  it('undoes as much as was planted', async () => {
+    const { s, run } = await operated();
+    const { b } = s;
+    const planted = 1_100;
+    const event = b.event({ amount: 1n });
+    await as('ingestor').query(
+      `INSERT INTO chain_events (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash,
+         op_index, event_index, token_c, asset_id, from_addr, to_addr, amount, closed_at, status)
+       SELECT $1, split_part($2, '-', 1) || '-' || lpad(g::text, 10, '0'), 'in', 'transfer', $3,
+              'planted ' || g, 0, g, $4, $5, 'G', $6, 0, now(), 'ignored'
+         FROM generate_series(1, $7::int) g`,
+      [
+        ...[b.tenant.id, event.id, event.ledger, b.asset.contract, b.asset.id, b.tenant.account],
+        planted,
+      ],
+    );
+    passes(s, b.ledger + 1);
+    await s.ingest.pollOnce();
+    const all = run(ops.eventVoidAll, '--asset', 'USDC', '--reason', 'INC', '--yes', 'yes');
+    expect(JSON.parse(await all)).toMatchObject({ undone: planted });
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  }, 120_000);
 });
 
 describe('what no RPC has any more', () => {
@@ -687,6 +768,80 @@ describe('asset add', () => {
     });
   });
 
+  it('does not take a business that was created again for the one that it was', async () => {
+    const { b, victim, add, happened } = await unlisted();
+    const closedAt = new Date(Date.now() - 3_600_000);
+    happened({ amount: 500n, toMuxedId: victim.muxedId, closedAt });
+    const before = b.ledger;
+    // It had other nonces when it paid this. Asked for again, it would be paid again.
+    const paid = happened({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 30n,
+      spentNonces: [5n],
+      closedAt,
+    });
+    const refused = await add('--as-of', String(before));
+    expect(refused).toContain('before this business was created');
+    expect(refused).toContain(`last in ledger ${paid.ledger}, in ${paid.txHash}`);
+    expect(refused).toContain('--nonce-key');
+    // Unless somebody says that nobody will.
+    const added = await add('--as-of', String(before), '--despite-payouts', 'yes');
+    expect(JSON.parse(added)).toMatchObject({ opening_balance: '500', opening_ledger: before });
+  });
+
+  it('knows a business again that was created with the nonce key that it had', async () => {
+    const { s, b, victim, add, happened } = await unlisted();
+    const account = contractId();
+    const create = async (...argv: string[]) => {
+      const printed: string[] = [];
+      const log = vi.spyOn(console, 'log').mockImplementation((line) => void printed.push(line));
+      try {
+        await tenants.tenantCreate(['--name', 'Acme', '--account', account, ...argv]);
+      } finally {
+        log.mockRestore();
+      }
+      return JSON.parse(printed.join('\n')) as { tenant_id: string; nonce_key: string };
+    };
+    for (const wrong of ['', 'x', 'ab'.repeat(31), 'zz'.repeat(32)]) {
+      await expect(create('--nonce-key', wrong)).rejects.toThrow('64 hex digits');
+    }
+    const given = 'ab'.repeat(32);
+    const created = await create('--nonce-key', given);
+    expect(created.nonce_key).toBe(given);
+    expect(await nonceKeyOf(db, created.tenant_id)).toEqual({
+      key: Buffer.from(given, 'hex'),
+      given: true,
+    });
+    // Others have one of their own, and it is shown when there may be no backup with it.
+    const { rows } = await db.query<{ nonce_key: Buffer }>(
+      'SELECT nonce_key FROM tenants WHERE id = $1',
+      [b.tenant.id],
+    );
+    expect(await nonceKeyOf(db, b.tenant.id)).toEqual({ key: rows[0]!.nonce_key, given: false });
+    expect(rows[0]!.nonce_key).toHaveLength(32);
+    // What was paid before it was created here is recognised.
+    await db.query(
+      `INSERT INTO audit_log (tenant_id, actor, action, detail)
+       VALUES ($1, 'cli:ops', 'tenant.created', '{"nonce_key":"given"}')`,
+      [b.tenant.id],
+    );
+    const closedAt = new Date(Date.now() - 3_600_000);
+    happened({ amount: 500n, toMuxedId: victim.muxedId, closedAt });
+    const before = b.ledger;
+    happened({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 30n,
+      spentNonces: [5n],
+      closedAt,
+    });
+    expect(JSON.parse(await add('--as-of', String(before)))).toMatchObject({
+      opening_ledger: before,
+    });
+    void s;
+  });
+
   it('takes somebody’s word that a pool was used for something else', async () => {
     const { b, add, happened } = await unlisted();
     happened({ amount: 500n });
@@ -733,6 +888,77 @@ describe('withdrawal fail', () => {
     expect(await look(as('withdrawals'), s, signed.id)).toBe(1);
     expect(await fail(signed.id)).toContain('is signed and can still happen');
     expect(liar.events).toEqual(honest.events);
+  });
+});
+
+describe('withdrawal fail', () => {
+  it('waits for forgotten signatures, whatever it is told about them', async () => {
+    const { s, run } = await operated();
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // The database took over from another one a moment ago.
+    await db.query(
+      `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id, b.ledger],
+    );
+    const fail = () => run(ops.withdrawalFail, w.id, '--reason', 'x');
+    expect(await fail()).toContain('it may have forgotten a signature');
+    for (const ttl of ['60 ledgers', 'x', '-1', '0', '1e9']) {
+      vi.stubEnv('WITHDRAWAL_AUTH_TTL_LEDGERS', ttl);
+      expect(await fail(), ttl).toContain('WITHDRAWAL_AUTH_TTL_LEDGERS must be an integer');
+    }
+    expect((await b.reload(w)).status).toBe('pending');
+    await expect(
+      db.tx((tx) =>
+        failWithdrawal(
+          tx,
+          w.id,
+          { code: 'x', message: 'x' },
+          { unspentAt: b.ledger, signatureLedgers: Number.NaN },
+        ),
+      ),
+    ).rejects.toThrow('cannot be valid for NaN ledgers');
+  });
+});
+
+describe('reconcile, and doctor,', () => {
+  afterEach(() => {
+    process.exitCode = undefined;
+  });
+
+  it('do not say that all is well when nobody could look', async () => {
+    const { s, run } = await operated();
+    process.exitCode = undefined;
+    expect(JSON.parse(await run(ops.reconcile))).toMatchObject([{ status: 'ok' }]);
+    expect(process.exitCode).toBeUndefined();
+    s.honest.balance = () => {
+      throw new Error('overloaded');
+    };
+    expect(JSON.parse(await run(ops.reconcile))).toMatchObject([
+      { asset: 'USDC', status: 'error', reason: expect.any(String) },
+    ]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('do not say that books match which nobody has compared', async () => {
+    const { s, run } = await operated();
+    const b = await Books.create(db);
+    const said = async () => {
+      const lines = (await run(() => ops.doctor([]))).split('\n');
+      return lines.slice(lines.findIndex((line) => line.includes(b.tenant.account)));
+    };
+    const books = async () => (await said()).find((line) => line.includes('books of USDC'));
+    // It is new,
+    expect(await books()).toContain('note  books of USDC: not compared with the chain yet');
+    // or nobody looks after it.
+    b.ledger += 1_000;
+    s.b.ledger = b.ledger;
+    for (const rpc of [s.honest, s.liar]) rpc.ledger = b.ledger;
+    await b.ingest([]);
+    expect(await books()).toContain('FAIL  books of USDC: have never been compared');
+    await b.reconcile();
+    expect(await books()).toContain('ok    books of USDC: match the chain');
   });
 });
 

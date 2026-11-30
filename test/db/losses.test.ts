@@ -152,17 +152,21 @@ describe.each([0n, 900n, 5_000n])('in a pool that held %s before,', (opening) =>
         customerId: thief.id,
         externalRef: thief.externalRef,
         short: 900n,
+        owed: 900n,
+        payouts: [],
       },
     ]);
     expect(await look(as('withdrawals'), s, w.id)).toBe(0);
     // Whoever has it gives it back. Then nothing is missing.
     expect(await b.fail(w)).toBe('failed');
-    expect(await charge(s, friend.id, 'suspense', 900n)).toMatchObject({
+    expect(await charge(s, friend.id, 'suspense', 900n, lie.id)).toMatchObject({
       repaid: 900n,
       settled: [{ eventId: lie.id, amount: 900n }],
     });
     expect(await resume(s)).toBe(true);
     expect(await suspenseOf(s)).toBe(opening);
+    // (Whoever spent it owes it all the same.)
+    expect(await listLosses(db, b.tenant.id)).toMatchObject([{ short: 0n, owed: 900n }]);
   });
 
   it('a theft stays a theft until somebody bears it', async () => {
@@ -184,33 +188,62 @@ describe.each([0n, 900n, 5_000n])('in a pool that held %s before,', (opening) =>
       settled: [{ eventId: second.id, amount: 100n }],
     });
     expect((await listLosses(db, b.tenant.id)).map((l) => l.short)).toEqual([300n, 300n]);
-    expect(await charge(s, victim.id, 'suspense', 450n)).toMatchObject({
-      settled: [
-        { eventId: first.id, amount: 300n },
-        { eventId: second.id, amount: 150n },
-      ],
-    });
+    await charge(s, victim.id, 'suspense', 300n, first.id);
     expect(await resume(s)).toBe('books_short');
-    // More than is missing of it is an ordinary adjustment.
-    expect(await charge(s, victim.id, 'suspense', 200n, second.id)).toMatchObject({
-      repaid: 150n,
-      settled: [{ eventId: second.id, amount: 150n }],
-    });
+    // No more than is missing of it.
+    await expect(charge(s, victim.id, 'suspense', 301n, second.id)).rejects.toThrow(
+      'no more than 300 is missing of event',
+    );
+    await charge(s, victim.id, 'suspense', 300n, second.id);
     await expect(charge(s, victim.id, 'suspense', 1n, second.id)).rejects.toThrow(
       'nothing is missing of event',
     );
     expect(await resume(s)).toBe(true);
+    expect(await suspenseOf(s)).toBe(opening);
+    expect(await balanceOf(s, victim)).toBe(300n);
+    // Nothing is missing, and nobody is asked what for.
+    await charge(s, victim.id, 'suspense', 50n);
     expect(await suspenseOf(s)).toBe(opening + 50n);
-    expect(await balanceOf(s, victim)).toBe(250n);
+  });
+
+  it('nobody bears anything by accident', async () => {
+    const s = await scene(opening);
+    const { b, victim } = s;
+    const other = await b.customer();
+    const theft = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 300n,
+      spentNonces: [],
+    });
+    happens(s, theft);
+    await s.ingest.pollOnce();
+    // A deposit was assigned to the wrong customer, and is moved by way of suspense.
+    await expect(charge(s, victim.id, 'suspense', 300n)).rejects.toThrow(
+      'say which event this is for, or that it is for nothing',
+    );
+    expect(await charge(s, victim.id, 'suspense', 300n, 'nothing')).toMatchObject({ settled: [] });
+    expect(await resume(s)).toBe('books_short');
+    expect((await charge(s, 'suspense', other.id, 300n)).settled).toEqual([]);
+    expect(await balanceOf(s, other)).toBe(300n);
+    expect(await resume(s)).toBe('books_short');
+    // Nor is anything settled by what goes somewhere else.
+    await expect(charge(s, victim.id, 'fees', 300n, theft.id)).rejects.toThrow(
+      'settled by paying into suspense',
+    );
+    await expect(charge(s, victim.id, 'suspense', 1n, 'x')).rejects.toThrow('nothing is missing');
   });
 
   it('what it held can bear a loss, if somebody says so', async () => {
     const s = await scene(opening);
     const { b } = s;
-    happens(
-      s,
-      b.event({ from: b.tenant.account, to: accountAddress(), amount: 700n, spentNonces: [] }),
-    );
+    const theft = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 700n,
+      spentNonces: [],
+    });
+    happens(s, theft);
     await s.ingest.pollOnce();
     // It is the business's, and there for the taking, as it was before.
     const own = opening < 700n ? opening : 700n;
@@ -220,7 +253,7 @@ describe.each([0n, 900n, 5_000n])('in a pool that held %s before,', (opening) =>
     if (own > 0n) {
       await charge(s, 'suspense', 'fees', own);
       expect(await resume(s)).toBe('books_short');
-      await charge(s, 'fees', 'suspense', own);
+      await charge(s, 'fees', 'suspense', own, theft.id);
     }
     expect(await resume(s)).toBe(own === 700n ? true : 'books_short');
     expect(await shortfalls(db, b.tenant.id)).toEqual(
@@ -271,33 +304,57 @@ describe('what somebody else has borne', () => {
     return { ...s, s, friend, w, gift };
   }
 
-  it.each(['whoever has it', 'fees'])('is not collected a second time (from %s)', async (who) => {
-    const { s, b, victim, friend, w } = await passedOn();
+  it.each(['whoever has it', 'fees'])('is no reason to pay it out (borne by %s)', async (who) => {
+    const { s, b, victim, friend, w, gift } = await passedOn();
     const payer = who === 'fees' ? 'fees' : friend.id;
-    expect(await charge(s, payer, 'suspense', 900n)).toMatchObject({ repaid: 900n });
-    expect(await owedBy(db, w.accountId)).toBe(0n);
+    expect(await charge(s, payer, 'suspense', 900n, gift.id)).toMatchObject({ repaid: 900n });
+    expect(await owedBy(db, w.accountId)).toBe(900n);
     expect(await resume(s)).toBe(true);
-    // Nothing is missing any more, so the payout is made when its signature has expired.
+    // It was passed on, and it was 900 of what they have. So it is not made when its signature has
+    // expired.
+    await follows(s, 130);
+    await verdict(s);
+    const attempt = (await liveAttempt(db, w.id))!;
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(true);
+    expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    expect(await listLosses(db, b.tenant.id)).toMatchObject([
+      { eventId: gift.id, short: 0n, owed: 900n, payouts: [w.id] },
+    ]);
+    // What it held is taken back when it is cancelled, and whoever has borne it can have that.
+    expect(await b.fail(w)).toBe('failed');
+    expect(await availableOf(s, victim)).toBe(100n);
+    expect(await suspenseOf(s)).toBe(900n);
+    await charge(s, 'suspense', payer, 900n);
+    expect(await suspenseOf(s)).toBe(0n);
+    expect(await balanceOf(s, friend)).toBe(1_900n);
+    expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('is given to whoever spent it, if it is to be paid out', async () => {
+    const { s, b, victim, friend, w, gift } = await passedOn();
+    // What was passed on comes back, and they pay it back.
+    await charge(s, friend.id, victim.id, 900n);
+    expect(await sendingStopped(db, w.id)).not.toBeNull();
+    await charge(s, victim.id, 'suspense', 900n, gift.id);
+    expect(await owedBy(db, w.accountId)).toBe(0n);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+    expect(await resume(s)).toBe(true);
     await follows(s, 130);
     await verdict(s);
     const attempt = (await liveAttempt(db, w.id))!;
     expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(true);
     expect(await sendingStopped(db, w.id)).toBeNull();
     expect(await look(as('withdrawals'), s, w.id)).toBe(1);
-    // Or cancelled, and theirs.
-    await follows(s, 130);
-    await verdict(s);
-    const again = (await liveAttempt(db, w.id))!;
-    await db.tx((tx) => closeDeadAttempt(tx, w, again, { ledger: b.ledger }));
-    expect(await b.fail(w)).toBe('failed');
-    expect(await availableOf(s, victim)).toBe(1_000n);
+    expect(await balanceOf(s, victim)).toBe(1_000n);
+    expect(await balanceOf(s, friend)).toBe(1_000n);
     expect(await suspenseOf(s)).toBe(0n);
-    expect(await balanceOf(s, friend)).toBe(who === 'fees' ? 1_900n : 1_000n);
   });
 
   it('is there to be given back, when it turns out to have been real', async () => {
     const { s, b, victim, friend, gift, w } = await passedOn();
-    await charge(s, friend.id, 'suspense', 900n);
+    await charge(s, friend.id, 'suspense', 900n, gift.id);
     expect(await resume(s)).toBe(true);
     // It was RECONCILE_RPC_URL that was wrong.
     happens(s, gift);
@@ -319,30 +376,112 @@ describe('what somebody else has borne', () => {
     const { s, b, victim, friend, gift } = await passedOn();
     happens(s, b.event({ amount: 300n, toMuxedId: victim.muxedId }));
     await s.ingest.pollOnce();
-    expect(await charge(s, victim.id, 'suspense', 300n)).toMatchObject({ repaid: 300n });
-    expect(await charge(s, friend.id, 'suspense', 900n)).toMatchObject({ repaid: 600n });
-    expect(await suspenseOf(s)).toBe(300n);
+    await charge(s, victim.id, 'suspense', 300n, gift.id);
+    await expect(charge(s, friend.id, 'suspense', 900n, gift.id)).rejects.toThrow(
+      'no more than 600',
+    );
+    await charge(s, friend.id, 'suspense', 600n, gift.id);
+    expect(await suspenseOf(s)).toBe(0n);
+    // They still owe what somebody else has borne, and can pay that as well.
+    expect(await listLosses(db, b.tenant.id)).toMatchObject([{ short: 0n, owed: 600n }]);
     happens(s, gift);
     const which = { eventId: gift.id, direction: 'in', reason: 'x', actor: 'cli:ops' } as const;
     await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
     await readAgain(s, gift.ledger - 1);
     // 900 came, they had spent 900, and have paid 300 of that back.
     expect(await balanceOf(s, victim)).toBe(1_300n);
-    expect(await suspenseOf(s)).toBe(900n);
-    await charge(s, 'suspense', friend.id, 900n);
+    expect(await suspenseOf(s)).toBe(600n);
+    await charge(s, 'suspense', friend.id, 600n);
     expect(await balanceOf(s, friend)).toBe(1_900n);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+  });
+});
+
+describe('what never came, and is still there,', () => {
+  /** Invented, and asked for. The payout is not signed, and the runbook was followed. */
+  async function robbed() {
+    const s = await scene();
+    const { b, victim, thief } = s;
+    await charge(s, victim.id, 'fees', 900n);
+    const lie = await claimed(s, b.event({ amount: 900n, toMuxedId: thief.muxedId }));
+    const w = await b.withdraw(thief, 900n);
+    expect(await verdict(s)).toMatchObject({ status: 'mismatch' });
+    isHonestAgain(s);
+    expect((await undo(s, lie)).unfunded).toEqual([w.id]);
+    await readAgain(s, lie.ledger - 1);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    return { s, b, thief, lie, w };
+  }
+
+  it('is not paid out because somebody bears it too early', async () => {
+    const { s, b, thief, lie, w } = await robbed();
+    expect(await listLosses(db, b.tenant.id)).toMatchObject([
+      { short: 900n, owed: 900n, payouts: [w.id] },
+    ]);
+    await charge(s, 'fees', 'suspense', 900n, lie.id);
+    expect(await resume(s)).toBe(true);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    expect((await b.reload(w)).status).toBe('pending');
+    // Nor when it is cancelled, and asked for again.
+    expect(await b.fail(w)).toBe('failed');
+    expect(await availableOf(s, thief)).toBe(0n);
+    await charge(s, 'suspense', 'fees', 900n);
+    expect(await suspenseOf(s)).toBe(0n);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('is not missing any more when the payout is cancelled', async () => {
+    const { s, b, thief, w } = await robbed();
+    expect(await resume(s)).toBe('books_short');
+    expect(await b.fail(w)).toBe('failed');
+    expect(await availableOf(s, thief)).toBe(0n);
+    expect(await resume(s)).toBe(true);
+    expect(await listLosses(db, b.tenant.id)).toEqual([]);
+  });
+
+  it('is not paid out because of something that was not meant for it', async () => {
+    const { s, b, lie, w } = await robbed();
+    const other = await b.customer();
+    happens(s, b.event({ amount: 900n, toMuxedId: other.muxedId }));
+    await s.ingest.pollOnce();
+    await charge(s, other.id, 'suspense', 900n, 'nothing');
+    await verdict(s);
+    expect(await resume(s)).toBe('books_short');
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    await charge(s, 'suspense', other.id, 900n);
+    expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
+      [lie.id, 900n],
+    ]);
+  });
+
+  it('is not given back by whoever signs', async () => {
+    const { s, b, thief, w } = await robbed();
+    await follows(s, 5);
+    await verdict(s);
+    await expect(
+      as('withdrawals').query(
+        `UPDATE withdrawals SET status = 'failed', error_code = 'x' WHERE id = $1`,
+        [w.id],
+      ),
+    ).rejects.toThrow('never came');
+    expect(await availableOf(s, thief)).toBe(0n);
+    expect((await b.reload(w)).status).toBe('pending');
   });
 });
 
 describe('what was lost', () => {
-  it('is settled by whoever owes it first, then in order', async () => {
+  it('is settled by name, by whoever owes it and by others', async () => {
     const s = await scene();
     const { b, victim, thief } = s;
     const friend = await b.customer();
-    happens(
-      s,
-      b.event({ from: b.tenant.account, to: accountAddress(), amount: 50n, spentNonces: [] }),
-    );
+    const theft = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 50n,
+      spentNonces: [],
+    });
+    happens(s, theft);
     await s.ingest.pollOnce();
     const one = await claimed(s, b.event({ amount: 100n, toMuxedId: victim.muxedId }));
     const two = await claimed(s, b.event({ amount: 200n, toMuxedId: thief.muxedId }));
@@ -353,21 +492,41 @@ describe('what was lost', () => {
     await readAgain(s, one.ledger - 1);
     happens(s, b.event({ amount: 500n, toMuxedId: thief.muxedId }));
     await s.ingest.pollOnce();
-    const losses = async () => (await listLosses(db, b.tenant.id)).map((l) => l.short);
-    expect(await losses()).toEqual([50n, 100n, 200n]);
-    // What they owe themselves.
-    expect(await charge(s, thief.id, 'suspense', 180n)).toMatchObject({
-      settled: [{ eventId: two.id, amount: 180n }],
-    });
-    // What they owe, and then what has been missing longest.
-    expect((await charge(s, thief.id, 'suspense', 100n)).settled.map((x) => x.amount)).toEqual([
-      20n,
-      50n,
-      30n,
+    const losses = async () =>
+      (await listLosses(db, b.tenant.id)).map((l) => [l.short, l.owed] as const);
+    expect(await losses()).toEqual([
+      [50n, 0n],
+      [100n, 100n],
+      [200n, 200n],
     ]);
-    expect(await losses()).toEqual([70n]);
-    expect(await charge(s, friend.id, 'suspense', 70n, one.id)).toMatchObject({ repaid: 70n });
-    expect(await losses()).toEqual([]);
+    // Others make up for what is missing. That is no payment by whoever spent it.
+    await charge(s, friend.id, 'suspense', 150n, two.id);
+    expect(await losses()).toEqual([
+      [50n, 0n],
+      [100n, 100n],
+      [50n, 200n],
+    ]);
+    await expect(charge(s, friend.id, 'suspense', 51n, two.id)).rejects.toThrow('no more than 50');
+    await expect(charge(s, thief.id, 'suspense', 201n, two.id)).rejects.toThrow('no more than 200');
+    await charge(s, thief.id, 'suspense', 180n, two.id);
+    expect(await losses()).toEqual([
+      [50n, 0n],
+      [100n, 100n],
+      [0n, 20n],
+    ]);
+    // (Of what they have paid, whoever has borne it can have what is not missing any more.)
+    await charge(s, 'suspense', friend.id, 130n);
+    await expect(charge(s, 'suspense', friend.id, 1n)).rejects.toMatchObject({
+      code: 'insufficient_funds',
+    });
+    // Whoever owes something is asked what they pay for, also if it is not missing.
+    await charge(s, friend.id, 'suspense', 100n, one.id);
+    await charge(s, friend.id, 'suspense', 50n, theft.id);
+    expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+    await expect(charge(s, thief.id, 'suspense', 20n)).rejects.toThrow('say which event');
+    await charge(s, friend.id, 'suspense', 1n);
+    await charge(s, thief.id, 'suspense', 20n, two.id);
+    expect(await losses()).toEqual([[0n, 100n]]);
   });
 
   it('is of one asset, and settled in that', async () => {
@@ -395,12 +554,14 @@ describe('what was lost', () => {
       ['EURC', 30n],
       ['USDC', 30n],
     ]);
-    expect(await charge(s, victim.id, 'suspense', 100n)).toMatchObject({
+    expect(await charge(s, victim.id, 'suspense', 30n, second.id)).toMatchObject({
       settled: [{ eventId: second.id, amount: 30n }],
     });
     await expect(charge(s, victim.id, 'suspense', 1n, first.id)).rejects.toThrow(
       'nothing is missing',
     );
+    // What is missing of another asset is another matter.
+    await charge(s, victim.id, 'suspense', 70n);
     expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ asset: 'EURC', short: 30n }]);
     void euros;
   });

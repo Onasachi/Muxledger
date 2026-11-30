@@ -6,6 +6,7 @@ import {
   createApiKey,
   createAsset,
   type Database,
+  pauseWithdrawals,
   recordIgnored,
   recordReconciliation,
   revokeApiKey,
@@ -602,6 +603,32 @@ describe('operations', () => {
     expect((await call('GET', '/v1/unlisted-tokens')).body.data).toHaveLength(2);
   });
 
+  it('refuse what is no time, or goes too deep', async () => {
+    await db.tx((tx) => pauseWithdrawals(tx, books.tenant.id, 'x', 'cli:ops'));
+    for (const since of ['9999-12-31T23:59:60Z', '2026-12-31T23:59:60Z', '2026-02-30T00:00:00Z']) {
+      const { status } = await call('POST', '/v1/withdrawals/resume', { body: { since } });
+      expect(status, since).toBeLessThan(500);
+      expect(status, since).toBeGreaterThanOrEqual(400);
+    }
+    const deep = (n: number) => `{"external_ref":${'{"a":'.repeat(n)}1${'}'.repeat(n)}}`;
+    for (const payload of [deep(9_000), `${'['.repeat(30_000)}${']'.repeat(30_000)}`]) {
+      const { statusCode } = await app.inject({
+        method: 'POST',
+        url: '/v1/customers',
+        headers: {
+          authorization: `Bearer ${key}`,
+          'idempotency-key': `${Math.random()}`,
+          'content-type': 'application/json',
+        },
+        payload,
+      });
+      expect(statusCode).toBe(400);
+    }
+    // However deep it is, what cannot be stored is refused.
+    const body = { external_ref: { a: [{ b: 'x\0' }] } };
+    expect((await call('POST', '/v1/customers', { body })).status).toBe(400);
+  });
+
   it('do not resume while the books are wrong', async () => {
     const c = await newCustomer();
     await fund(c.customer_id, 100n);
@@ -642,6 +669,7 @@ describe('operations', () => {
         amount: 10n,
         reason: 'INC-3',
         actor: 'cli:ops',
+        for: theft.id,
       }),
     );
     await check(100n);

@@ -17,12 +17,15 @@ export class RpcTransportError extends Error {
   constructor(
     readonly method: string,
     message: string,
-    options?: { cause?: unknown; status?: number },
+    options?: { cause?: unknown; status?: number; final?: boolean },
   ) {
     super(`${method}: ${message}`, { cause: options?.cause });
     this.status = options?.status;
+    this.final = options?.final ?? false;
   }
   readonly status: number | undefined;
+  /** Asking for the same again will not help. */
+  readonly final: boolean;
 }
 
 /** The position asked for is older than anything the RPC still stores. */
