@@ -150,6 +150,11 @@ compared with another RPC lately, and no signature that was forgotten can be val
 the furthest that anybody had seen the chain, and then some. A promotion starts a new timeline of
 Postgres, so it is noticed (Run, with a standby of Postgres 17).
 
+**Undoing what never happened.** Not in the plan, which has no way to take back what an RPC got wrong.
+Undoing a deposit that was spent leaves a debt, not a second credit when it turns out to have been real after
+all. Undoing a payout opens it again. An earlier version put its amount into suspense, where it made up for
+what was missing, so that a reviewer could have invented money paid out with every check satisfied.
+
 **Sequential deposit IDs (6.1).** Kept, with a random tail: customer 1482 gets 1482 followed by nine
 random digits. A plain sequence in a database that was restored, or on a replica that took over,
 issues the numbers it has forgotten a second time, and then the money of one customer is credited to
@@ -175,6 +180,7 @@ and both sides are compared as of the same ledger. There is no in-flight term at
 | Append-only by convention                         | By trigger                                                                                     | `UPDATE`, `DELETE` and `TRUNCATE` on entries fail.                                                                        |
 | Transactions balance                              | And are about one thing, all of it                                                             | Two halves that were left out can cancel out: a payout without a debit, and a deposit without a credit.                   |
 | One user for everything                           | A role per service                                                                             | Whoever takes over the service that reads the chain must not be able to write the proof that payouts wait for.            |
+| `NUMERIC`                                         | And checks that it is a number                                                                 | `NaN` is larger than everything, so a payout of it switched off the check that nobody spends more than they have.         |
 | `ledger_entries`                                  | plus `ledger_seq`, `balance_after`                                                             | Needed to evaluate the books at a ledger.                                                                                 |
 | `withdrawals.tx_hash`                             | plus `withdrawal_attempts`                                                                     | See above.                                                                                                                |
 | not in the plan                                   | `api_keys`, `idempotency_keys`, `reconciliations`, `transfers`, `audit_log`, `unlisted_tokens` | Required by sections 6, 7 and 9, but had no table.                                                                        |

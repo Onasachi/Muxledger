@@ -55,8 +55,10 @@ forgets. `verify` has to be content all the time, nothing may be paid twice, or 
 in the end there has to be a way back, and no payout may be stuck. `CHAOS_RUNS=300` for a long one.
 **Thieves** (`thieves.test.ts`): an RPC that lies in their interest, and an operator who follows the runbook to
 the letter. They must not get more than they brought, and everybody else must have what is theirs in the end.
-**Commands** (`commands.test.ts`): the same commands as they are run, with one RPC that lies, one that does
-not, and an archive. **Crowd** (`crowd.test.ts`): everybody at once. Nobody may be in anybody's way for good.
+**Losses** (`losses.test.ts`): who bears what was lost, and that nobody does twice. **Commands**
+(`commands.test.ts`): the same commands as they are run, with one RPC that lies, one that does not, and an
+archive. **Crowd** (`crowd.test.ts`): everybody at once. Nobody may be in anybody's way for good. **Restores**
+(`restores.test.ts`): backups are put back at random while the chain goes on and forgets.
 
 **Legitimate** (`legitimate.test.ts`): what happens on a chain, with the rights that each service has.
 Nothing may be refused.

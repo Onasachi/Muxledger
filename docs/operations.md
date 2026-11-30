@@ -67,19 +67,19 @@ muxledger account extend C...  # contracts that are archived come back when used
    muxledger event void Acme <event id> --direction in --reason "INC-12"
    ```
 
-   A customer who was credited pays it back as far as they still can; the rest is a negative balance in
-   suspense, and they owe it (`event owed`). Then payouts stop, whoever else has the money now. The business
-   is told (`event.voided`). Payouts that the customer could not have afforded are named, and not made any
-   more, until that is paid back. Cancel them (step 7).
+   A customer who was credited pays it back as far as they still can; the rest is missing, and they owe it
+   (`muxledger event losses Acme`). Then payouts stop, whoever else has the money now. The business is told
+   (`event.voided`). Payouts that the customer could not have afforded are named, and not made any more, until
+   that is paid back. Cancel them (step 7).
 
    A payout that was not made (`--direction out`) is open again, with its amount and its fee held, and is
-   made or fails like any other. If what it was really made in is known, and booked as something else, that
-   is booked as the payout.
+   made or fails like any other. If what it was really made in is known, and booked as something else, the
+   chain is asked about that as well, and it is booked as the payout.
 
    If the explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something
    was undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
-   and step 5. A customer who had spent it is not credited twice. Give others back what you have charged them
-   for it. Where no RPC has the ledger any more, both commands take your word, after you have looked on an
+   and step 5. A customer who had spent it is not credited twice: what they had spent goes to suspense. Give
+   others back from there what you have charged them for it. Where no RPC has the ledger any more, both commands take your word, after you have looked on an
    explorer: `--unverified yes`.
 5. If an event is missing (`not_in_books`), the RPC did not serve it, or served something else, which you
    have undone. Read again:
@@ -97,8 +97,17 @@ muxledger account extend C...  # contracts that are archived come back when used
    is paid back.
 8. `muxledger withdrawals resume Acme` says why payouts were stopped, and since when. If that is what you
    have just dealt with, say so: `--seen <time>`. It refuses while the books are wrong, and while more is
-   promised to customers than there is: suspense is short of what was spent and never came. Somebody has to
-   bear that (`adjust`), or you insist (`--despite-shortfall yes`), and whoever asks last is not paid.
+   promised to customers than there is, because something was lost that nobody has borne. `event losses` names
+   each, and somebody has to bear it:
+
+   ```sh
+   muxledger adjust Acme --asset USDC --from <customer-id|fees> --to suspense --amount N --reason "INC-12"
+   ```
+
+   That settles what the payer owes, then what has been missing longest; `--for <event id>` says which. What
+   else is in suspense, such as what the pool held when the asset was listed, makes up for nothing by itself. If
+   that is to bear it, move it to `fees` first. Or you insist (`--despite-shortfall yes`), and whoever asks last
+   is not paid.
 
 If an RPC has claimed ledgers that do not exist yet, things may wait for those: a command says that it waits
 until a ledger that is far ahead. `rewind`, through an RPC that is right, also says where the chain is.
@@ -140,11 +149,11 @@ muxledger admin sign stop.json --key-env ADMIN_1                         # m adm
 muxledger admin submit stop.json
 ```
 
-Make a new key, add the tokens again with `admin build add-token`, and `admin build unfreeze`. The
-shortfall sits in suspense as a negative balance, and payouts stay stopped, until you decide who bears it:
+Make a new key, add the tokens again with `admin build add-token`, and `admin build unfreeze`. What left
+is missing, and payouts stay stopped, until you decide who bears it:
 
 ```sh
-muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --reason "INC-13"
+muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --reason "INC-13" --for <event id>
 ```
 
 ### A payout is stuck
@@ -169,7 +178,9 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 
 A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. That needs books
 that were found to match the chain within the last hundred ledgers, because only then is it certain that it
-was not made. A `submitted` one cannot be cancelled, because its signature is out. Wait until it expires.
+was not made. If something is said to be that payout and is not, the command wants to hear that from you:
+`--despite <event id>`. A `submitted` one cannot be cancelled, because its signature is out. Wait until it
+expires.
 
 **Never pay a `submitted` payout some other way.** It can still happen.
 
@@ -247,6 +258,23 @@ order. If more are lost than the
 threshold allows, **nobody can ever change anything again**, and only payouts within the limits
 remain possible. This is why 2 of 3 and not 2 of 2.
 
+### Somebody had one of the services
+
+Its secrets, and so its role in the database.
+
+1. `muxledger withdrawals pause Acme --reason INC-16`. If it was the withdrawals service, or a whole server, freeze
+   the account as well, as above.
+2. Stop it. Give its role another password, replace what else it had (keys, tokens, `SUBMITTER_SECRET_KEYS`), and
+   start it somewhere clean.
+3. `muxledger verify`, and against the digests that you have kept.
+4. If it was the ingestor: `rewind` to before that, so that everything is read and compared again. What was
+   planted is named by `reconcile`; undo it, as above. If it was the reconciler: the same.
+5. If it was the API: go through the payouts, transfers and assignments that were asked for since
+   (`GET /v1/withdrawals`, `GET /v1/suspense?status=assigned`), and cancel what nobody wanted while it is still
+   pending. The business uses new `Idempotency-Key`s from then on: an old one may have been answered already, by
+   somebody else.
+6. `muxledger withdrawals resume Acme`.
+
 ### The database was restored
 
 Or a replica took over that lacked the last seconds. The database has forgotten something, and the
@@ -259,11 +287,20 @@ chain has not.
 | Payouts that failed             | Are open again, and would be made after all                                     |
 | Payouts it has never heard of   | Appear as unexpected outflows, at the expense of suspense, and trip the breaker |
 | New customers                   | Their deposits go to suspense (`unknown_id`). Nobody else gets their addresses. |
+| Assets that were listed         | Are not followed. What was paid of them is not known (step 2).                  |
 | Transfers, assignments          | Are gone, also from the balances. They exist nowhere else.                      |
 | Adjustments, API keys, settings | Are gone                                                                        |
 
 1. Start nothing but Postgres. `muxledger withdrawals pause Acme --reason restore`.
-2. Start everything. Wait until `doctor` says that ingestion has caught up.
+2. Start everything but the API and the withdrawals service. List the assets that are missing **as of a ledger
+   before they were listed**, so that what was paid of them since is read. (Without that, `asset add` refuses an
+   asset that the pool has paid out within the window of `RECONCILE_RPC_URL`.)
+
+   ```sh
+   muxledger asset add Acme USDC:G... --as-of <ledger>
+   ```
+
+   Then start the rest, and wait until `doctor` says that ingestion has caught up.
 3. Restore the customers that are missing, **before anybody creates them again**, with the addresses
    that the business has shown them. What arrived for them is credited:
 
@@ -272,17 +309,19 @@ chain has not.
    ```
 4. Charge the payouts it has never heard of. Each is in `muxledger outflows Acme`. The business knows
    whose it was: from the `withdrawal.confirmed` webhook with that `tx_hash`, or by repeating its
-   requests with the same idempotency keys, which are refused as `already_paid` with the hash.
+   requests with the same idempotency keys, which are refused as `already_paid` with the hash and the event.
 
    ```sh
-   muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12" --key ab12
+   muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12" \
+                         --for <event id> --key <event id>
    ```
 
-   With a `--key`, asking twice charges once.
+   With a `--key`, asking twice charges once. (One transaction can have made several payouts, so its hash is not
+   a good one.)
 
    **Until that is done these customers have money on the books that they have already received.**
-   Nothing but the pause keeps them from asking for it again. `withdrawals resume` refuses while suspense
-   is short of it.
+   Nothing but the pause keeps them from asking for it again. `withdrawals resume` refuses while any of it is
+   missing.
 5. Go through the payouts that are still pending (`GET /v1/withdrawals?status=pending`). Those that the
    business was told had failed, it may have made in some other way since:
    `muxledger withdrawal fail Acme <id> --reason restore`.
@@ -313,9 +352,10 @@ muxledger adjust <tenant> --asset USDC --from <customer-id|suspense|fees> \
 ```
 
 It moves money inside the books only. It cannot create any, cannot overdraw a customer or fees, and
-cannot take from suspense what belongs to a deposit waiting there. What a customer pays into suspense settles
-what they owe for deposits that were undone, if they owe anything. It is recorded in `audit_log`, with who did
-it. There is no API for it, on purpose.
+cannot take from suspense what belongs to a deposit waiting there. What is paid into suspense settles what was
+lost (`event losses`): first what the payer owes, then what has been missing longest, or what `--for` says. It
+is recorded in `audit_log`, with who did it (`MUXLEDGER_OPERATOR`, or `USER`). There is no API for it, on
+purpose.
 
 ## Listing another asset
 
@@ -324,7 +364,9 @@ it. There is no API for it, on purpose.
 3. `doctor`.
 
 Only Stellar assets. `asset disable` stops payouts and transfers of it; deposits go to suspense,
-because the money arrives either way.
+because the money arrives either way. What was paid out of the pool before an asset is listed is not read. If
+there was any, `asset add` says so: a database that was restored may have lost it (`--as-of`), or the pool was
+used for something else before (`--despite-payouts yes`).
 
 ## Growth
 

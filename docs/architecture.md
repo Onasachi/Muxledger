@@ -43,26 +43,26 @@ when something moves that MuxLedger did not cause, the ledger follows and raises
 Double entry, in integers of the asset's smallest unit. Every transaction has legs that sum
 to zero. Account kinds, per asset:
 
-| Account    | Holds                                                                                                |
-| ---------- | ---------------------------------------------------------------------------------------------------- |
-| `customer` | What a customer owns. Never negative, not even counting holds.                                       |
-| `suspense` | Money in the pool that nobody has been found for. Negative after a clawback that nobody has covered. |
-| `fees`     | Fees the business kept from payouts.                                                                 |
-| `world`    | The other side of every movement on the chain. Minus `world` is what the pool should hold.           |
+| Account    | Holds                                                                                          |
+| ---------- | ---------------------------------------------------------------------------------------------- |
+| `customer` | What a customer owns. Never negative, not even counting holds.                                 |
+| `suspense` | Money in the pool that nobody has been found for. Short of what was lost and nobody has borne. |
+| `fees`     | Fees the business kept from payouts.                                                           |
+| `world`    | The other side of every movement on the chain. Minus `world` is what the pool should hold.     |
 
-| What happens                   | Debit          | Credit        | Reason       |
-| ------------------------------ | -------------- | ------------- | ------------ |
-| Deposit with a known ID        | world          | customer      | `deposit`    |
-| Deposit without one            | world          | suspense      | `deposit`    |
-| Suspense assigned              | suspense       | customer      | `assignment` |
-| Transfer between customers     | customer       | customer      | `transfer`   |
-| Payout seen on-chain           | customer       | world         | `withdrawal` |
-| Its fee                        | customer       | fees          | `fee`        |
-| Outflow we did not send        | suspense       | world         | `outflow`    |
-| Balance when an asset is added | world          | suspense      | `opening`    |
-| Correction by an operator      | any but world  | any but world | `adjust`     |
-| An event that never happened   | whoever had it | world         | `void`       |
-| What they had spent of it      | customer       | suspense      | `repayment`  |
+| What happens                    | Debit          | Credit        | Reason       |
+| ------------------------------- | -------------- | ------------- | ------------ |
+| Deposit with a known ID         | world          | customer      | `deposit`    |
+| Deposit without one             | world          | suspense      | `deposit`    |
+| Suspense assigned               | suspense       | customer      | `assignment` |
+| Transfer between customers      | customer       | customer      | `transfer`   |
+| Payout seen on-chain            | customer       | world         | `withdrawal` |
+| Its fee                         | customer       | fees          | `fee`        |
+| Outflow we did not send         | suspense       | world         | `outflow`    |
+| Balance when an asset is added  | world          | suspense      | `opening`    |
+| Correction by an operator       | any but world  | any but world | `adjust`     |
+| An event that never happened    | whoever had it | world         | `void`       |
+| What was lost, when it is borne | customer, fees | suspense      | `repayment`  |
 
 Postgres enforces this, not the application: triggers reject a transaction that does not
 balance, any update or delete of an entry, and any direct write to a balance or a hold. An
@@ -70,8 +70,9 @@ available balance below zero violates a check constraint. `world` moves only for
 chain; a deposit is credited once, to the customer whose ID its event has, and in full; a withdrawal is
 only confirmed by an event on its terms; and nothing that says where money came from can be deleted. A
 transaction is about one thing, and what happened has all of its entries when it is committed, or it is not
-committed: leaving out two halves that cancel out would leave every total as it is. Each service has a role
-of its own, and can write the entries that are its business.
+committed: leaving out two halves that cancel out would leave every total as it is. No column takes what is no
+value: a number that is `NaN` satisfies every comparison. Each service has a role of its own, and can write the
+entries that are its business, and of a new row only what is for it to say.
 `muxledger verify` derives everything again without relying on those triggers, in both
 directions: every event, payout, transfer and fee has its entries, and every entry has its reason.
 

@@ -233,7 +233,7 @@ own review.
 | `WITHDRAWAL_AUTH_TTL_LEDGERS`                                  | 60                | How long a signature is valid, and so how long a lost payout takes to resolve                                    |
 | `WITHDRAWAL_MAX_ATTEMPTS`                                      | 3                 | Signatures before giving up                                                                                      |
 | `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`                 |                   |                                                                                                                  |
-| `INGEST_POLL_MS`                                               | 1000              |                                                                                                                  |
+| `INGEST_POLL_MS`                                               | 1000              | Up to 5000                                                                                                       |
 | `WATCH_UNLISTED_TOKENS`                                        | true              | Record payments in tokens that are not listed                                                                    |
 | `RECONCILE_INTERVAL_SECONDS`                                   | 300               | Payouts are checked when they are requested. This is how long a wrong balance can stand until it is noticed.     |
 | `WEBHOOK_ALLOW_HTTP`                                           | false             | For receivers on a private network                                                                               |
@@ -244,6 +244,7 @@ own review.
 | `METRICS_PORT`                                                 |                   | Prometheus metrics at `/metrics`                                                                                 |
 | `LOG_LEVEL`                                                    | info              | JSON logs                                                                                                        |
 | `DEPLOYER_SECRET_KEY`                                          |                   | CLI only: `account deploy`, `admin submit`                                                                       |
+| `MUXLEDGER_OPERATOR`                                           | `USER`            | CLI only: who it was, for the audit log                                                                          |
 | `MIGRATIONS_DIR`, `CONTRACT_ARTIFACTS`                         | set in the image  | Where migrations and contract code are                                                                           |
 | `ALLOW_LOCAL_OPERATOR_KEY`                                     | false             | Accept a `local:` operator key on Mainnet. Do not.                                                               |
 
