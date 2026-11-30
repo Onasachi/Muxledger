@@ -50,6 +50,8 @@ Operate
                                       undo all that the chain does not have
   event reinstate <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       take that back, if the chain has the event after all
+  event reinstate-all <tenant> --asset A --reason R
+                                      take back all that was undone and the chain has after all
   event settle <tenant> <event-id> --reason R [--unverified yes]
                                       book money that left as the payout that it was
   event losses <tenant>               what was lost, what of it nobody has borne, and who owes it
@@ -85,6 +87,7 @@ const COMMANDS: Record<string, Command> = {
   'event void': ops.eventVoid,
   'event void-all': ops.eventVoidAll,
   'event reinstate': ops.eventReinstate,
+  'event reinstate-all': ops.eventReinstateAll,
   'event settle': ops.eventSettle,
   'event losses': ops.eventLosses,
   'event accept': ops.eventAccept,

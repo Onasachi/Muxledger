@@ -343,6 +343,24 @@ describe('an event that an RPC got wrong', () => {
     ).toEqual([third.id]);
   });
 
+  it('is the same by one name only', async () => {
+    const s = await scene(db);
+    const { b, victim, ingest } = s;
+    const real = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+    happens(s, real);
+    await ingest.pollOnce();
+    // The same transaction, the same place in it, and another number.
+    const renamed = {
+      ...real,
+      id: formatEventId({ ledger: real.ledger, tx: 99, op: 0, event: 0 }),
+    };
+    await expect(b.book(renamed)).rejects.toThrow(
+      `event ${renamed.id} is not what it was when it was booked, as ${real.id}`,
+    );
+    expect(await b.book(real)).toEqual(['duplicate']);
+    expect(await balanceOf(s, victim)).toBe(1_005n);
+  });
+
   it('is not another payout, whoever says so', async () => {
     const s = await scene(db);
     const { b, victim, liar, ingest } = s;

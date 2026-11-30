@@ -10,6 +10,7 @@ import {
   ledgerSink,
   ledgerTotalAt,
   listAssets,
+  listLosses,
   listUnexpectedOutflows,
   MAX_APART,
   nonceKeyOf,
@@ -315,6 +316,61 @@ describe('event void-all', () => {
     // Nothing is undone on the word of somebody who cannot say.
     honest.ageMs = 600_000;
     expect(await all('--yes', 'yes')).toContain('cannot compare with the chain');
+  });
+
+  it('undoes what is true, if the second RPC is wrong, and that can be taken back', async () => {
+    const { s, run, rewind } = await operated();
+    const { b, victim, thief, honest, liar } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const friend = await b.customer();
+    const real = Array.from({ length: 12 }, () =>
+      b.event({ amount: 10n, toMuxedId: thief.muxedId }),
+    );
+    const theft = b.event({
+      from: b.tenant.account,
+      to: accountAddress(),
+      amount: 4n,
+      spentNonces: [],
+    });
+    await seen(s, ...real, theft);
+    const made = b.event({ amount: 7n, toMuxedId: thief.muxedId });
+    await claimed(s, made);
+    await db.tx((tx) =>
+      transfer(tx, b.tenant.id, {
+        from: thief.id,
+        to: friend.id,
+        asset: b.asset.id,
+        amount: 50n,
+      }),
+    );
+    // It is the one that is asked which has lost something.
+    const events = honest.events.splice(0);
+    const all = (command: Command, ...more: string[]) =>
+      run(command, '--asset', 'USDC', '--reason', 'INC', ...more);
+    expect(JSON.parse(await all(ops.eventVoidAll, '--yes', 'yes'))).toMatchObject({ undone: 14 });
+    expect(await balanceOf(s, thief)).toBe(0n);
+    honest.events.push(...events);
+    // All of it comes back, but for what never was.
+    const said = JSON.parse(await all(ops.eventReinstateAll));
+    expect(said).toMatchObject({
+      reinstated: 13,
+      note: expect.stringContaining('rewind to ledger'),
+    });
+    expect(JSON.parse(await all(ops.eventReinstateAll))).toEqual({ reinstated: 0 });
+    isHonestAgain(s);
+    await rewind(Number(/ledger (\d+)/.exec(said.note)![1]));
+    await s.ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await balanceOf(s, victim)).toBe(1_000n);
+    expect(await balanceOf(s, friend)).toBe(50n);
+    // What they had spent is taken to be what was made up, which they owe.
+    expect(await balanceOf(s, thief)).toBe(77n);
+    const losses = await listLosses(db, b.tenant.id);
+    expect(losses.map((l) => [l.eventId, l.short, l.owed])).toEqual([
+      [made.id, 7n, 7n],
+      [theft.id, 4n, 0n],
+    ]);
+    void liar;
   });
 
   it('undoes as much as was planted', async () => {

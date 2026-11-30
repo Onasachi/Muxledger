@@ -774,6 +774,12 @@ it('what others had been charged for is settled, and nothing else is', async () 
       b.event({ from: b.tenant.account, to: 'G', amount, spentNonces: [] });
     // What the pool held before is there as well. It was nobody's decision that it bears anything.
     await b.deposit(null, 5n);
+    // What was said to be nobody's, and never came, was lost by nobody.
+    const stray = await b.deposit(null, 60n);
+    await was.voided(stray.id, stray.ledger, [
+      ['world', 60],
+      ['suspense', -60],
+    ]);
     const lie = await b.deposit(c, 100n);
     const [first, second] = [theft(300n), theft(400n)];
     await b.ingest([first, second]);
@@ -1047,6 +1053,39 @@ describe('what had been borne before it was said of what', () => {
     });
   });
 
+  it('is paid back for the first, and then for the next, as far as it goes', async () => {
+    await before(19, async (db, b, _, upgrade) => {
+      const was = old(db, b);
+      const [c, friend] = [await b.customer(), await b.customer()];
+      await b.deposit(c, 1_000n);
+      // Before there was anything to pay back, it was for something else.
+      await was.adjusted(c.id, 'suspense', 70);
+      const lies = [await b.deposit(c, 300n), await b.deposit(c, 100n)];
+      await db.tx((tx) =>
+        transfer(tx, b.tenant.id, { from: c.id, to: friend.id, asset: b.asset.id, amount: 1_330n }),
+      );
+      for (const lie of lies) {
+        await was.voided(lie.id, lie.ledger, [
+          ['world', Number(lie.amount)],
+          ['suspense', -Number(lie.amount)],
+        ]);
+      }
+      await b.deposit(c, 350n);
+      await was.adjusted(c.id, 'suspense', 350);
+      await upgrade();
+      expect(await checkInvariants(db)).toEqual([]);
+      const { rows } = await db.query<{ paid_before: string; covered_before: string }>(
+        `SELECT paid_before, covered_before FROM chain_events WHERE status = 'void' ORDER BY id`,
+      );
+      // (What had been there before makes up for the rest of it, as it did then.)
+      expect(rows).toEqual([
+        { paid_before: '300', covered_before: '300' },
+        { paid_before: '50', covered_before: '100' },
+      ]);
+      expect(await owedBy(db, await was.account(c.id))).toBe(50n);
+    });
+  });
+
   it('is nothing, if a payout that was undone was made in another transaction', async () => {
     await before(19, async (db, b, _, upgrade) => {
       const was = old(db, b);
@@ -1080,40 +1119,65 @@ describe('what had been borne before it was said of what', () => {
     });
   });
 
-  it('was guessed by 0021, and is found out again as of then', async () => {
-    await before(20, async (db, b, _, upgrade) => {
-      const was = old(db, b);
-      const c = await b.customer();
-      await b.deposit(c, 2_000n);
-      await was.adjusted(c.id, 'suspense', 100);
-      const theft = (amount: bigint) =>
-        b.event({ from: b.tenant.account, to: 'G', amount, spentNonces: [] });
-      const [first, second] = [theft(600n), theft(300n)];
-      await b.ingest([first]);
-      await was.adjusted(c.id, 'suspense', 500);
-      // It came as far as 0021, and something happened there.
-      await upgrade(21);
-      expect(await b.ingest([second])).toEqual(['unexpected']);
-      const waiting = await b.deposit(null, 70n);
-      const row = await was.rowOf(second.id);
-      await was.post('repayment', ['chain_event', row], null, [
-        [c.id, -100],
-        ['suspense', 100],
-      ]);
-      await audit(db, b.tenant.id, {
-        actor: 'cli:ops',
-        action: 'ledger.adjusted',
-        target: randomUUID(),
-        detail: { settled: [{ event_id: second.id, amount: '100' }] },
-      });
-      await migrate(db, MIGRATIONS);
-      expect(await checkInvariants(db)).toEqual([]);
-      expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
-        [second.id, 200n],
-      ]);
-      expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 200n }]);
-      expect(await was.suspense()).toBe(-200n + waiting.amount);
+  it.each([0n, 5_000n])(
+    'was guessed by 0021, and is found out again as of then (%s there before)',
+    async (openingBalance) => {
+      const work: Parameters<typeof before>[1] = async (db, b, _, upgrade) => {
+        const was = old(db, b);
+        const c = await b.customer();
+        await b.deposit(c, 2_000n);
+        await was.adjusted(c.id, 'suspense', 100);
+        const theft = (amount: bigint) =>
+          b.event({ from: b.tenant.account, to: 'G', amount, spentNonces: [] });
+        const [first, second] = [theft(600n), theft(300n)];
+        await b.ingest([first]);
+        await was.adjusted(c.id, 'suspense', 500);
+        // It came as far as 0021, and something happened there.
+        await upgrade(21);
+        expect(await b.ingest([second])).toEqual(['unexpected']);
+        const waiting = await b.deposit(null, 70n);
+        const row = await was.rowOf(second.id);
+        await was.post('repayment', ['chain_event', row], null, [
+          [c.id, -100],
+          ['suspense', 100],
+        ]);
+        await audit(db, b.tenant.id, {
+          actor: 'cli:ops',
+          action: 'ledger.adjusted',
+          target: randomUUID(),
+          detail: { settled: [{ event_id: second.id, amount: '100' }] },
+        });
+        await migrate(db, MIGRATIONS);
+        expect(await checkInvariants(db)).toEqual([]);
+        expect((await listLosses(db, b.tenant.id)).map((l) => [l.eventId, l.short])).toEqual([
+          [second.id, 200n],
+        ]);
+        expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ short: 200n }]);
+        expect(await was.suspense()).toBe(openingBalance - 200n + waiting.amount);
+      };
+      await before(20, work, { openingBalance });
+    },
+  );
+});
+
+it('what is longer than it may be now is as it was', async () => {
+  await before(20, async (db, b, _, upgrade) => {
+    await audit(db, b.tenant.id, {
+      actor: 'cli:ops',
+      action: 'ledger.adjusted',
+      target: 'x',
+      detail: { reason: 'x'.repeat(300_000) },
     });
+    await db.query('UPDATE tenants SET name = $2 WHERE id = $1', [b.tenant.id, 'A'.repeat(5_000)]);
+    await upgrade();
+    const { rows } = await db.query<{ long: boolean }>(
+      `SELECT length(detail ->> 'reason') = 300000 AS long FROM audit_log WHERE target = 'x'`,
+    );
+    expect(rows).toEqual([{ long: true }]);
+    // What is new is not.
+    await expect(
+      db.query('UPDATE tenants SET name = $2 WHERE id = $1', [b.tenant.id, 'B'.repeat(5_000)]),
+    ).rejects.toThrow('tenants_short');
   });
 });
 

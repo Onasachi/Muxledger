@@ -19,6 +19,7 @@ import {
   listBookings,
   listLosses,
   listTenants,
+  listUndone,
   listUnexpectedOutflows,
   MAX_APART,
   noticeLineage,
@@ -460,6 +461,36 @@ export const eventReinstate: Command = async (argv) => {
       }),
     );
     print({ event_id: eventId, note: `rewind to ledger ${ledger - 1} to book it` });
+  });
+};
+
+/** Takes back whatever was undone and the chain has after all: it was the second RPC that was wrong. */
+export const eventReinstateAll: Command = async (argv) => {
+  const { options, args } = parse(argv, { asset: {}, reason: {} }, ['tenant']);
+  const { reason } = options;
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const asset = await resolveAsset(db, tenant.id, options.asset);
+    let reinstated = 0;
+    let earliest = Number.POSITIVE_INFINITY;
+    const unknown: string[] = [];
+    for (const { eventId, direction } of await listUndone(db, tenant.id, asset.id)) {
+      for (const booked of await listBookings(db, tenant.id, eventId, direction)) {
+        const found = await lookUp(tenant, booked);
+        if (found === 'unknown_nonces') unknown.push(eventId);
+        if (found !== 'same') continue;
+        const which = { eventId, direction, row: booked.row, reason, actor: operator() };
+        await db.tx((tx) => reinstateEvent(tx, tenant.id, which));
+        reinstated += 1;
+        earliest = Math.min(earliest, booked.ledger);
+        break;
+      }
+    }
+    print({
+      reinstated,
+      ...(reinstated > 0 && { note: `rewind to ledger ${earliest - 1} to book them` }),
+      ...(unknown.length > 0 && { what_they_spent_is_not_known: unknown.slice(0, 20) }),
+    });
   });
 };
 

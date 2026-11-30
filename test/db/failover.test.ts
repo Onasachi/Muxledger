@@ -591,6 +591,26 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     }
   });
 
+  it('does not wait for ledgers that nobody knows, if somebody says where the chain is', async () => {
+    const s = await followed();
+    await replaceDatabase();
+    for (const role of ['reconciler', 'withdrawals'] as const) {
+      await noticeLineage(as(role), 4_000_000_000);
+    }
+    const behind = async () => {
+      const { rows } = await db.query<{ behind_ledger: string }>(
+        `SELECT behind_ledger FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main'`,
+        [s.b.tenant.id],
+      );
+      return Number(rows[0]!.behind_ledger);
+    };
+    expect(await behind()).toBe(4_000_000_000);
+    await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, s.b.ledger - 1));
+    expect(await behind()).toBe(4_000_000_000);
+    await db.tx((tx) => rewindCursor(tx, s.b.tenant.id, s.b.ledger - 1, s.b.ledger));
+    expect(await behind()).toBe(s.b.ledger);
+  });
+
   it('knows how far anybody has seen the chain, when it notices', async () => {
     const s = await followed();
     await follows(s, 50);

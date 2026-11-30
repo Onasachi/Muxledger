@@ -492,6 +492,25 @@ export async function reinstateEvent(
   return event;
 }
 
+/** Events that were undone, and are nothing else now. */
+export async function listUndone(
+  db: Queryable,
+  tenantId: string,
+  assetId: string,
+): Promise<{ eventId: string; direction: 'in' | 'out' }[]> {
+  const { rows } = await db.query<{ event_id: string; direction: 'in' | 'out' }>(
+    `SELECT DISTINCT v.event_id, v.direction FROM chain_events v
+      WHERE v.tenant_id = $1 AND v.asset_id = $2 AND v.status = 'void'
+        AND NOT EXISTS (
+          SELECT 1 FROM chain_events n
+           WHERE n.tenant_id = v.tenant_id AND n.event_id = v.event_id
+             AND n.direction = v.direction AND (n.status <> 'void' OR n.void_lifted))
+      ORDER BY v.event_id`,
+    [tenantId, assetId],
+  );
+  return rows.map((r) => ({ eventId: r.event_id, direction: r.direction }));
+}
+
 /**
  * Corrects the balance that an asset was listed with, because the RPC had it wrong. Only as
  * long as the books never matched the chain: afterwards, a difference is something that

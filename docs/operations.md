@@ -75,7 +75,7 @@ muxledger account extend C...  # contracts that are archived come back when used
 
    If there is more than anybody can go through, look some of them up on an explorer, and then
    `muxledger event void-all Acme --asset USDC --reason "INC-12"` undoes all that `RECONCILE_RPC_URL` does not
-   have.
+   have. (If that was the one that was wrong: `event reinstate-all`, with another one, and step 5.)
 
    A payout that was not made (`--direction out`) is open again, with its amount and its fee held, and is
    made or fails like any other. If what it was really made in is known, and booked as something else, the

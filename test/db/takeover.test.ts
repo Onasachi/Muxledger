@@ -741,7 +741,10 @@ describe('the ingestor', () => {
     },
   );
 
-  it('cannot say that a loss was settled before', async () => {
+  it.each([
+    ['covered_before', 'was settled before', 'chain events cannot change'],
+    ['paid_before', 'was paid before', 'was paid before'],
+  ])('cannot say that a loss was settled before (%s)', async (column, refused, fixed) => {
     const s = await scene(db);
     const { b } = s;
     const theft = b.event({
@@ -755,16 +758,18 @@ describe('the ingestor', () => {
         insertEvent(tx, b, theft, {
           status: 'unexpected',
           nonces: [],
-          more: { covered_before: '5' },
+          more: { [column]: '5' },
         }),
       );
     await expect(book('ingestor')).rejects.toThrow('permission denied');
-    await expect(book('app')).rejects.toThrow('was settled before');
+    await expect(book('app')).rejects.toThrow(refused);
     happens(s, theft);
     await s.ingest.pollOnce();
-    await expect(
-      db.query(`UPDATE chain_events SET covered_before = 5 WHERE event_id = $1`, [theft.id]),
-    ).rejects.toThrow('chain events cannot change');
+    for (const value of ['5', 'NaN']) {
+      await expect(
+        db.query(`UPDATE chain_events SET ${column} = $2 WHERE event_id = $1`, [theft.id, value]),
+      ).rejects.toThrow(fixed);
+    }
   });
 
   it('cannot have a deposit be nobody’s that is somebody’s', async () => {
@@ -1694,6 +1699,23 @@ describe('the API', () => {
         expect(BigInt(rows[0]!.nonce)).toBe(payoutNonce(key, b.tenant.account, payout, salt));
       }
     }
+    // One that is taken is not given again, and nobody chooses one, whoever it is.
+    const w = await b.withdraw(s.victim, 5n, { key: 'taken' });
+    expect(w.nonce).toBe(payoutNonce(key, b.tenant.account, 'taken'));
+    const { rows: next } = await db.query<{ nonce: string }>(
+      `SELECT free_nonce($1, 'taken') AS nonce`,
+      [b.tenant.id],
+    );
+    expect(BigInt(next[0]!.nonce)).toBe(payoutNonce(key, b.tenant.account, 'taken', 1));
+    const { of: account } = await accountsOf(s);
+    const { rows: chosen } = await db.query<{ nonce: string }>(
+      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+         destination_base, amount, fee, idem_key, nonce, status)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'x', 'x', 1, 0, 'chosen', 4711, 'pending')
+       RETURNING nonce`,
+      [b.tenant.id, s.victim.id, b.asset.id, account(s.victim)],
+    );
+    expect(BigInt(chosen[0]!.nonce)).toBe(payoutNonce(key, b.tenant.account, 'chosen'));
     const long = Buffer.alloc(100, 7);
     const { rows: of } = await owner.query<{ nonce: string }>(
       `SELECT payout_nonce($1, 'C', 'x', 0) AS nonce`,
