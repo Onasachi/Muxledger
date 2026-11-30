@@ -24,7 +24,7 @@ The software is self-hosted. Its vendor holds no key and no funds, and cannot re
 | A MuxLedger server, completely                                                 | One rolling window of payouts per payout rule, and another as each one passes, until somebody freezes the account. Authorizations signed meanwhile stay valid for up to half a year. | On-chain limits. Any one guardian can freeze. Afterwards the key has to leave every rule. An unexpected outflow alerts, unless the attacker controls that too: alert on chain events from somewhere else.                                                                                                                       |
 | The operator key                                                               | The same                                                                                                                                                                             | The breaker trips at the first transfer MuxLedger did not send. Admins remove the signer.                                                                                                                                                                                                                                       |
 | The ingestor, completely                                                       | Invented balances until the next reconciliation, webhooks that are not true, and payouts that stop                                                                                   | Payouts wait for the reconciler, which looks at the chain itself and compares every event, and what it spent. The database accepts no entry without what it follows from, nothing that happened without all of its entries, and no event for a ledger that was compared. Only the API and the command line can resume payouts.  |
-| The API, completely                                                            | Payouts and transfers out of any customer's balance, up to the limits. Answers that are not true, also to requests that will be made later.                                          | The limits. A payout goes where it says and nowhere else. It cannot create money, nor report what is not its business, nor resume while the books are wrong.                                                                                                                                                                    |
+| The API, completely                                                            | Payouts and transfers out of any customer's balance, up to the limits. Answers and webhooks that are not true, also to requests that will be made later.                             | The limits. A payout goes where it says and nowhere else. It cannot create money, choose nonces or deposit addresses, act in somebody else's name, keep a true webhook from being sent, nor resume while the books are wrong.                                                                                                   |
 | The database, writing                                                          | False balances, which a following payout can turn into one window of real money                                                                                                      | The same limits, and reconciliation. `verify` re-derives every balance and its reasons, and compares with an earlier digest.                                                                                                                                                                                                    |
 | The database, reading                                                          | Customer references, addresses, balances. Signed authorizations that are still valid, which pay only who was going to be paid anyway.                                                | Keys and webhook secrets are not in there in usable form                                                                                                                                                                                                                                                                        |
 | An API key with `withdraw`                                                     | Payouts from customers' balances, up to the limits. It can also resume after the breaker tripped.                                                                                    | Scopes, limits, and giving that scope to one backend only                                                                                                                                                                                                                                                                       |
@@ -67,6 +67,9 @@ Described in [architecture.md](architecture.md). What matters for security:
   command line, who says which pause they have seen. While the books are wrong, or more is promised to
   customers than there is, only the command line. The services that can trip the breaker have no right to
   reset it.
+- What never came is not paid out because somebody bears it. Whoever spent it owes it until they have paid it
+  back, and their payouts that were to be paid with it are not made. Nothing is borne by accident, or by a balance
+  that happens to be there.
 
 ## Limits of this software
 
@@ -75,9 +78,12 @@ Described in [architecture.md](architecture.md). What matters for security:
   each other's operators.
 - **Whoever can write to the database is trusted** up to the on-chain limits. Each service has a role that can
   neither change nor remove an entry, nor switch off triggers, and that can do what that service does and
-  no more. (Whoever has the role of the API can still ask for payouts out of every customer's balance, and
-  whoever has the operator key can sign them, up to the on-chain limits.) The rules go by who has connected, so services connect as these roles, not as members of them.
-  Give nobody else a writing one.
+  no more. What it writes has bounds, so that nobody who reads it runs out of memory. (Whoever has the role of
+  the API can still ask for payouts out of every customer's balance, whoever has the operator key can sign them, up
+  to the on-chain limits, and whoever has any role can fill the disk.) The rules go by who has connected, so
+  services connect as these roles, not as members of them. Give nobody else a writing one. What somebody leaves
+  behind who had one, the runbook takes back: see
+  [operations.md](operations.md#somebody-had-one-of-the-services).
 - **Reconciliation sees the chain.** It proves that the pool holds what all customers together should
   own, and that every deposit was for the customer who was credited. What happens between customers, the
   chain does not know: transfers and assignments are as right as whoever asked for them.
@@ -115,5 +121,5 @@ service and its database role; an operator undoes the wrong thing; an old backup
 back; the operator key is used behind MuxLedger's back; admins try
 to lock the account. After each, the books must equal the chain.
 
-Nine reviews of the code by the same kind of author that wrote it found what is fixed here. Each of the last
-five found that what had come before was not enough. That is not an audit.
+Ten reviews of the code by the same kind of author that wrote it found what is fixed here. Each of the last
+six found that what had come before was not enough. That is not an audit.

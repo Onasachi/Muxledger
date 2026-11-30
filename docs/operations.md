@@ -8,7 +8,7 @@ Metrics are at `/metrics` on `METRICS_PORT`, prefixed `muxledger_`. Rules for Pr
 | When                                                         | It means                                                      |
 | ------------------------------------------------------------ | ------------------------------------------------------------- |
 | `withdrawals_paused` is 1                                    | The breaker tripped, or somebody paused. Nothing is paid out. |
-| `reconciliation_difference` is not 0                         | Books and chain disagree                                      |
+| `reconciliation_mismatch` is 1                               | Books and chain disagree                                      |
 | `time() - reconciliation_timestamp_seconds` above 15 minutes | Nobody is checking                                            |
 | `ingest_lag_ledgers` above 60 for 5 minutes                  | Deposits are late, and payouts cannot be confirmed            |
 | `chain_tip_age_seconds` above 120                            | The RPC is stuck, and says that it has caught up              |
@@ -70,7 +70,12 @@ muxledger account extend C...  # contracts that are archived come back when used
    A customer who was credited pays it back as far as they still can; the rest is missing, and they owe it
    (`muxledger event losses Acme`). Then payouts stop, whoever else has the money now. The business is told
    (`event.voided`). Payouts that the customer could not have afforded are named, and not made any more, until
-   that is paid back. Cancel them (step 7).
+   they have paid that back themselves. That somebody else bears the loss is no reason to make them. Cancel
+   them (step 7).
+
+   If there is more than anybody can go through, look some of them up on an explorer, and then
+   `muxledger event void-all Acme --asset USDC --reason "INC-12"` undoes all that `RECONCILE_RPC_URL` does not
+   have.
 
    A payout that was not made (`--direction out`) is open again, with its amount and its fee held, and is
    made or fails like any other. If what it was really made in is known, and booked as something else, the
@@ -79,8 +84,8 @@ muxledger account extend C...  # contracts that are archived come back when used
    If the explorer agrees with the books, it is `RECONCILE_RPC_URL` that is wrong: replace it. If something
    was undone that did happen: `muxledger event reinstate Acme <event id> --direction in --reason "INC-12"`,
    and step 5. A customer who had spent it is not credited twice: what they had spent goes to suspense. Give
-   others back from there what you have charged them for it. Where no RPC has the ledger any more, both commands take your word, after you have looked on an
-   explorer: `--unverified yes`.
+   others back from there what you have charged them for it. Where no RPC has the ledger any more, both
+   commands take your word, after you have looked on an explorer: `--unverified yes`.
 5. If an event is missing (`not_in_books`), the RPC did not serve it, or served something else, which you
    have undone. Read again:
 
@@ -93,21 +98,28 @@ muxledger account extend C...  # contracts that are archived come back when used
 6. If the books of an asset have never matched, not even once, although all events are right, it was
    listed with a wrong opening balance: `muxledger asset correct-opening Acme USDC --reason "INC-12"`.
 7. `muxledger reconcile Acme`. When it says ok, cancel the payouts that `event void` has named, with
-   `muxledger withdrawal fail`. (Those that are signed: when their signatures have expired.) What they held
-   is paid back.
+   `muxledger withdrawal fail`. (After a rewind it may say that this database may have forgotten a signature,
+   and until when: that takes some minutes. Those that are signed: when their signatures have expired.) What
+   they held is paid back, so it is not lost.
 8. `muxledger withdrawals resume Acme` says why payouts were stopped, and since when. If that is what you
    have just dealt with, say so: `--seen <time>`. It refuses while the books are wrong, and while more is
    promised to customers than there is, because something was lost that nobody has borne. `event losses` names
-   each, and somebody has to bear it:
+   each, the payouts that still hold some of it (step 7), and who owes it. Somebody has to bear it, first of
+   all whoever has it now:
 
    ```sh
-   muxledger adjust Acme --asset USDC --from <customer-id|fees> --to suspense --amount N --reason "INC-12"
+   muxledger adjust Acme --asset USDC --from <customer-id|fees> --to suspense --amount N --reason "INC-12" \
+                         --for <event id>
    ```
 
-   That settles what the payer owes, then what has been missing longest; `--for <event id>` says which. What
-   else is in suspense, such as what the pool held when the asset was listed, makes up for nothing by itself. If
-   that is to bear it, move it to `fees` first. Or you insist (`--despite-shortfall yes`), and whoever asks last
-   is not paid.
+   Only what is borne by name is borne. What else is in suspense, such as what the pool held when the asset was
+   listed, makes up for nothing by itself. If that is to bear it, move it to `fees` first. Or you insist
+   (`--despite-shortfall yes`), and whoever asks last is not paid.
+
+   Whoever spent what never came owes it until they have paid it back, whoever else has borne it. If what they
+   bring, or what their payout held, comes back later, give it to whoever has borne it: `adjust --from suspense`.
+   If it is not their fault, and their payouts are to be made all the same, give it to them, and have them pay it:
+   `adjust --from fees --to <customer-id>`, then `adjust --from <customer-id> --to suspense --for <event id>`.
 
 If an RPC has claimed ledgers that do not exist yet, things may wait for those: a command says that it waits
 until a ledger that is far ahead. `rewind`, through an RPC that is right, also says where the chain is.
@@ -200,14 +212,15 @@ says so, and `muxledger event settle Acme <event id> --reason "INC-15"` books it
 
 ### Ingestion stopped
 
-| Error                                                |                                                                                                                                                                                           |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cannot decode event`                                | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder.                                                                 |
-| cursor has left the RPC's window                     | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                                                                                            |
-| `is not what it was when it was booked`              | One of two answers of your RPCs was wrong. Find out which on an explorer. If it was the first, `event void` (if it was booked by another name, that is said last), and ingestion goes on. |
-| `was compared with the chain, and has no event`      | Your RPCs left something out before, all of them, or named it differently. `rewind` to before that ledger. What is then there twice, by two names, the reconciler says.                   |
-| `cannot have closed yet`, `served event ... between` | The RPC is on another network, or makes things up. Use another one, and `rewind` to the last ledger that reconciled.                                                                      |
-| HTTP errors                                          | The RPC. Deposits are late, not lost.                                                                                                                                                     |
+| Error                                                                          |                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cannot decode event`                                                          | A listed token emitted something unexpected. Deliberately not skipped. Read the event, then report it or fix the decoder.                                                                 |
+| cursor has left the RPC's window                                               | Down for longer than the RPC keeps events. Set `BACKFILL_RPC_URL` and restart.                                                                                                            |
+| `is not what it was when it was booked`                                        | One of two answers of your RPCs was wrong. Find out which on an explorer. If it was the first, `event void` (if it was booked by another name, that is said last), and ingestion goes on. |
+| `was compared with the chain, and has no event`                                | Your RPCs left something out before, all of them, or named it differently. `rewind` to before that ledger. What is then there twice, by two names, the reconciler says.                   |
+| `cannot have closed yet`, `served event ... between`                           | The RPC is on another network, or makes things up. Use another one, and `rewind` to the last ledger that reconciled.                                                                      |
+| `without the hash of a transaction`, `of no contract`, `longer than ... bytes` | The RPC makes things up. Use another one.                                                                                                                                                 |
+| HTTP errors                                                                    | The RPC. Deposits are late, not lost.                                                                                                                                                     |
 
 ### A customer says their deposit is missing
 
@@ -264,41 +277,61 @@ Its secrets, and so its role in the database.
 
 1. `muxledger withdrawals pause Acme --reason INC-16`. If it was the withdrawals service, or a whole server, freeze
    the account as well, as above.
-2. Stop it. Give its role another password, replace what else it had (keys, tokens, `SUBMITTER_SECRET_KEYS`), and
-   start it somewhere clean.
+2. Stop it. Give its role another password, **end its sessions**, which another password does not, and have
+   `migrate` take back what the role was set to (`doctor` says if there is something left). Replace what else it
+   had (keys, tokens, `SUBMITTER_SECRET_KEYS`), and start it somewhere clean.
+
+   ```sql
+   ALTER ROLE muxledger_api PASSWORD '...';
+   SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'muxledger_api';
+   ```
 3. `muxledger verify`, and against the digests that you have kept.
 4. If it was the ingestor: `rewind` to before that, so that everything is read and compared again. What was
    planted is named by `reconcile`; undo it, as above. If it was the reconciler: the same.
-5. If it was the API: go through the payouts, transfers and assignments that were asked for since
+5. If it was the API: go through the payouts, transfers, assignments and customers that were asked for since
    (`GET /v1/withdrawals`, `GET /v1/suspense?status=assigned`), and cancel what nobody wanted while it is still
    pending. The business uses new `Idempotency-Key`s from then on: an old one may have been answered already, by
-   somebody else.
-6. `muxledger withdrawals resume Acme`.
+   somebody else. It also looks again at what webhooks have told it since, and at what it has not heard of: a
+   deposit that was reported twice, differently, is the one that `GET /v1/customers/:id/entries` shows.
+6. If it was the API or the webhooks service: webhooks since then may have been said to be delivered, or given up
+   on. Deliver them again: `POST /v1/webhooks/deliveries/:id/redeliver`.
+7. `muxledger withdrawals resume Acme`.
 
 ### The database was restored
 
 Or a replica took over that lacked the last seconds. The database has forgotten something, and the
 chain has not.
 
-| What happened since             | What becomes of it                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------- |
-| Deposits                        | Come back by themselves                                                         |
-| Payouts that it has as open     | Are recognised by their nonce, and settle by themselves                         |
-| Payouts that failed             | Are open again, and would be made after all                                     |
-| Payouts it has never heard of   | Appear as unexpected outflows, at the expense of suspense, and trip the breaker |
-| New customers                   | Their deposits go to suspense (`unknown_id`). Nobody else gets their addresses. |
-| Assets that were listed         | Are not followed. What was paid of them is not known (step 2).                  |
-| Transfers, assignments          | Are gone, also from the balances. They exist nowhere else.                      |
-| Adjustments, API keys, settings | Are gone                                                                        |
+| What happened since                                      | What becomes of it                                                              |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Deposits                                                 | Come back by themselves                                                         |
+| Payouts that it has as open                              | Are recognised by their nonce, and settle by themselves                         |
+| Payouts that failed                                      | Are open again, and would be made after all                                     |
+| Payouts it has never heard of                            | Appear as unexpected outflows, at the expense of suspense, and trip the breaker |
+| New customers                                            | Their deposits go to suspense (`unknown_id`). Nobody else gets their addresses. |
+| Assets that were listed                                  | Are not followed. What was paid of them is not known (step 2).                  |
+| Businesses that were created                             | Are gone, and with them what their payouts are recognised by (step 2).          |
+| Transfers, assignments                                   | Are gone, also from the balances. They exist nowhere else.                      |
+| Adjustments, API keys, settings                          | Are gone                                                                        |
+| What was revoked or disabled                             | **Is valid again**: API keys, customers, assets (step 1)                        |
+| A changed pause-on-alert, webhook secret or operator key | Is what it was                                                                  |
 
-1. Start nothing but Postgres. `muxledger withdrawals pause Acme --reason restore`.
-2. Start everything but the API and the withdrawals service. List the assets that are missing **as of a ledger
-   before they were listed**, so that what was paid of them since is read. (Without that, `asset add` refuses an
-   asset that the pool has paid out within the window of `RECONCILE_RPC_URL`.)
+1. Start nothing but Postgres. `muxledger withdrawals pause Acme --reason restore`. Revoke the API keys again that
+   were revoked since the backup, and disable what was disabled.
+2. Start everything but the API and the withdrawals service. Create the businesses that are missing with the
+   **nonce key** that `tenant create` has printed. It is what makes a payout that is asked for again the same
+   payout. Then list the assets that are missing **as of a ledger before they were listed**, so that what was paid
+   of them since is read. (Without that, `asset add` refuses an asset that the pool has paid out within the window
+   of `RECONCILE_RPC_URL`. And it refuses one that was paid before the business was created, unless that was with
+   its nonce key.)
 
    ```sh
+   muxledger tenant create --name Acme --account C... --operator-key ... --nonce-key <hex>
    muxledger asset add Acme USDC:G... --as-of <ledger>
    ```
+
+   Without the nonce key nothing tells a payout that was made from one that was not. Then the business must never
+   repeat what it has asked for before, and say so: `--despite-payouts yes`.
 
    Then start the rest, and wait until `doctor` says that ingestion has caught up.
 3. Restore the customers that are missing, **before anybody creates them again**, with the addresses
@@ -309,7 +342,9 @@ chain has not.
    ```
 4. Charge the payouts it has never heard of. Each is in `muxledger outflows Acme`. The business knows
    whose it was: from the `withdrawal.confirmed` webhook with that `tx_hash`, or by repeating its
-   requests with the same idempotency keys, which are refused as `already_paid` with the hash and the event.
+   requests with the same idempotency keys, which are refused as `already_paid` with the hash and the event, also
+   while payouts are paused, or when there is nothing left to pay it from. (Not if it was created again without
+   its nonce key.)
 
    ```sh
    muxledger adjust Acme --asset USDC --from <customer-id> --to suspense --amount N --reason "tx ab12" \
@@ -332,7 +367,8 @@ chain has not.
 If somebody skips all this and starts everything at once, no payout is made twice: nothing is signed until
 every event up to the last hundred ledgers was read, and compared with what `RECONCILE_RPC_URL` has, and
 what was paid since then the chain remembers. By then the first unexpected outflow has tripped the breaker
-(unless the tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had.
+(unless the tenant turned `pause-on-alert` off), and a payout that is requested again has the nonce it had
+(unless its business was created again without its nonce key, which `asset add` does not let you do by accident).
 Nor is one refunded that was made, or still can be: payouts do not fail before the same comparison, nor
 until the longest signature that may have been forgotten has expired. Steps 4 and 5 are the ones that
 nothing replaces: what was paid but is not on the books, and what had failed but is in the queue. Synchronous
@@ -353,9 +389,10 @@ muxledger adjust <tenant> --asset USDC --from <customer-id|suspense|fees> \
 
 It moves money inside the books only. It cannot create any, cannot overdraw a customer or fees, and
 cannot take from suspense what belongs to a deposit waiting there. What is paid into suspense settles what was
-lost (`event losses`): first what the payer owes, then what has been missing longest, or what `--for` says. It
-is recorded in `audit_log`, with who did it (`MUXLEDGER_OPERATOR`, or `USER`). There is no API for it, on
-purpose.
+lost of one event (`--for <event id>`), or nothing (`--for nothing`). While something is missing (`event losses`),
+or the payer owes something, it has to be said which, so that nobody bears anything by accident. A deposit that
+was assigned to the wrong customer is moved from one to the other directly. It is recorded in `audit_log`, with
+who did it (`MUXLEDGER_OPERATOR`, or `USER`). There is no API for it, on purpose.
 
 ## Listing another asset
 

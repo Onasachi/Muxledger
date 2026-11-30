@@ -71,8 +71,9 @@ chain; a deposit is credited once, to the customer whose ID its event has, and i
 only confirmed by an event on its terms; and nothing that says where money came from can be deleted. A
 transaction is about one thing, and what happened has all of its entries when it is committed, or it is not
 committed: leaving out two halves that cancel out would leave every total as it is. No column takes what is no
-value: a number that is `NaN` satisfies every comparison. Each service has a role of its own, and can write the
-entries that are its business, and of a new row only what is for it to say.
+value, because a number that is `NaN` satisfies every comparison, nor a text that nobody has the memory to read.
+Each service has a role of its own, and can write the entries that are its business, and of a new row only what is
+for it to say: nonces, deposit addresses and the names of webhooks are for the database, which derives them.
 `muxledger verify` derives everything again without relying on those triggers, in both
 directions: every event, payout, transfer and fee has its entries, and every entry has its reason.
 
@@ -82,6 +83,13 @@ somewhere else shows it.
 
 A **hold** is part of a customer's balance that is promised to an open withdrawal. It is
 derived from the withdrawal row by a trigger, so it cannot leak or be released twice.
+
+A **loss** is what suspense is short of because of one event: money that left and was no payout, or what was spent of
+a deposit that never came. It is borne by name (`repayment`), and as long as any of it is not, payouts that were
+stopped go on only if somebody insists. That is one question. The other is who **owes** it: whoever spent what never
+came, until they have paid it back themselves. Payouts of theirs that were to be paid with it are not made, and what
+those hold is taken back when they are cancelled, or when the deposit turns out to have been real, also if somebody
+else has borne the loss meanwhile. They can be given that back.
 
 ## Deposits
 

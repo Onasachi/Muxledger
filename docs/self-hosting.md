@@ -115,9 +115,10 @@ muxledger webhook set Acme --url https://acme.example/hooks/muxledger
 muxledger doctor
 ```
 
-The API key and the webhook secret are shown once. If the account already holds some of an asset
-when it is added, that amount is booked to suspense as an opening balance; attribute it with
-`muxledger adjust`.
+The API key and the webhook secret are shown once. Keep the nonce key that `tenant create` prints at least until
+there is a backup with this business in it: a database that has lost the business recognises its payouts by that. If
+the account already holds some of an asset when it is added, that amount is booked to suspense as an opening
+balance; attribute it with `muxledger adjust`.
 
 **Who submits**
 
@@ -191,7 +192,8 @@ Node 22.12 or later, Postgres 15 or later. Run `migrate` as whoever owns the dat
 `muxledger_api`, `muxledger_ingestor`, `muxledger_withdrawals`, `muxledger_reconciler` and
 `muxledger_webhooks`, or everything in one process as `muxledger_app`. Create the roles
 (`CREATE ROLE muxledger_app LOGIN PASSWORD ...`), and `migrate` grants them what they need, every time it
-runs. Services have to connect _as_ these roles: what each may say is decided by who has connected, so a role
+runs, and takes back what they are set to when they connect (`ALTER ROLE ... SET`): every role can do that to
+itself. Services have to connect _as_ these roles: what each may say is decided by who has connected, so a role
 that was made a member of `muxledger_ingestor` can do more than `muxledger_ingestor` itself.
 
 ## Upgrading
@@ -233,7 +235,7 @@ own review.
 | `WITHDRAWAL_AUTH_TTL_LEDGERS`                                  | 60                | How long a signature is valid, and so how long a lost payout takes to resolve                                    |
 | `WITHDRAWAL_MAX_ATTEMPTS`                                      | 3                 | Signatures before giving up                                                                                      |
 | `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`                 |                   |                                                                                                                  |
-| `INGEST_POLL_MS`                                               | 1000              | Up to 5000                                                                                                       |
+| `INGEST_POLL_MS`                                               | 1000              | More than 5000 is 5000                                                                                           |
 | `WATCH_UNLISTED_TOKENS`                                        | true              | Record payments in tokens that are not listed                                                                    |
 | `RECONCILE_INTERVAL_SECONDS`                                   | 300               | Payouts are checked when they are requested. This is how long a wrong balance can stand until it is noticed.     |
 | `WEBHOOK_ALLOW_HTTP`                                           | false             | For receivers on a private network                                                                               |

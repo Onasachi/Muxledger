@@ -41,7 +41,8 @@ whoever took one over, trying what they should not.
 **Takeovers** (`takeover.test.ts`). Whoever took over the ingestor or the API has its role in the database,
 and the other services and the second RPC are honest: entries that are left out so that totals stay as they
 are, events that are planted, hidden in the future, or said to have moved nothing. Nothing may be paid, and
-whatever can be planted can be undone.
+whatever can be planted can be undone. Texts, numbers, times, names and settings that nobody could live with are
+among it.
 
 **Failovers** (`failover.test.ts`). A database that has forgotten a signature: a payout that was made, or
 still can be, must not be refunded. And one that is older than what the chain remembers, with an RPC that
@@ -54,8 +55,9 @@ operator who corrects things at random, rightly or wrongly, payouts that land to
 forgets. `verify` has to be content all the time, nothing may be paid twice, or given back after it was paid,
 in the end there has to be a way back, and no payout may be stuck. `CHAOS_RUNS=300` for a long one.
 **Thieves** (`thieves.test.ts`): an RPC that lies in their interest, and an operator who follows the runbook to
-the letter. They must not get more than they brought, and everybody else must have what is theirs in the end.
-**Losses** (`losses.test.ts`): who bears what was lost, and that nobody does twice. **Commands**
+the letter, or is too quick. They must not get more than they brought, and everybody else must have what is theirs in
+the end. **Losses** (`losses.test.ts`): who bears what was lost, that nobody does twice, and that nothing is paid
+out because of it. **Commands**
 (`commands.test.ts`): the same commands as they are run, with one RPC that lies, one that does not, and an
 archive. **Crowd** (`crowd.test.ts`): everybody at once. Nobody may be in anybody's way for good. **Restores**
 (`restores.test.ts`): backups are put back at random while the chain goes on and forgets.
