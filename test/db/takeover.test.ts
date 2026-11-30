@@ -5,7 +5,9 @@
 import {
   accountId,
   bookAsPayout,
+  type Customer,
   checkInvariants,
+  closeDeadAttempt,
   createCustomer,
   Database,
   derivedEventId,
@@ -22,6 +24,7 @@ import {
   type PoolEvent,
   pauseWithdrawals,
   ROLES,
+  reinstateEvent,
   rewindCursor,
   roleSettings,
   setAssetEnabled,
@@ -679,6 +682,65 @@ describe('the ingestor', () => {
     ).rejects.toThrow('has a signature out');
   });
 
+  it.each([
+    ['somebody else’s account', 'thief', 600n, 5n, 'payout'],
+    ['another fee', 'victim', 600n, 4n, 'payout'],
+    ['a fee that fees do not get', 'victim', 600n, 5n, 'payout', 4n],
+    ['another amount', 'victim', 599n, 5n, 'payout'],
+    ['another transaction', 'victim', 600n, 5n, 'another'],
+  ] as const)(
+    'cannot settle a payout with %s',
+    async (_, payer, amount, fee, hash, kept: bigint = fee) => {
+      const s = await scene(db);
+      const { b, victim } = s;
+      happens(s, b.event({ amount: 1_000n, toMuxedId: s.thief.muxedId }));
+      await s.ingest.pollOnce();
+      const w = await b.withdraw(victim, 600n, { fee: 5n });
+      await b.attempt(w);
+      await db.tx((tx) =>
+        accountId(tx, { tenantId: b.tenant.id, assetId: b.asset.id, kind: 'fees' }),
+      );
+      const paid = b.payoutEvent(w, w.nonce);
+      const { world, fees, of } = await accountsOf(s);
+      const settle = (who: Customer, what: bigint, cost: bigint, keeps: bigint, txHash: string) =>
+        as('ingestor').tx(async (tx) => {
+          await insertEvent(tx, b, paid, {
+            status: 'settled',
+            customer: victim.id,
+            withdrawal: w.id,
+            nonces: [w.nonce],
+          });
+          await tx.query(
+            `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3
+              WHERE id = $1`,
+            [w.id, paid.txHash, paid.ledger],
+          );
+          await tx.query(
+            `UPDATE withdrawal_attempts SET state = 'landed', tx_hash = $2, closed_at = now()
+              WHERE withdrawal_id = $1 AND state = 'live'`,
+            [w.id, txHash],
+          );
+          const ref = { type: 'withdrawal', id: w.id };
+          await insertLegs(tx, b, [
+            { ...ref, reason: 'withdrawal', ledger: paid.ledger, account: of(who), amount: -what },
+            { ...ref, reason: 'withdrawal', ledger: paid.ledger, account: world, amount: what },
+          ]);
+          await insertLegs(tx, b, [
+            { ...ref, reason: 'fee', account: of(who), amount: -cost },
+            { ...ref, reason: 'fee', account: fees!, amount: keeps },
+          ]);
+        });
+      const other = payer === 'thief' ? s.thief : victim;
+      await expect(
+        settle(other, amount, fee, kept, hash === 'another' ? '0'.repeat(64) : paid.txHash),
+      ).rejects.toThrow(/nothing happened that|cannot be that from here|unbalanced/);
+      expect((await b.reload(w)).status).toBe('submitted');
+      // As it was, it can be.
+      await settle(victim, 600n, 5n, 5n, paid.txHash);
+      expect(await balanceOf(s, victim)).toBe(395n);
+    },
+  );
+
   it('cannot say that a loss was settled before', async () => {
     const s = await scene(db);
     const { b } = s;
@@ -1285,6 +1347,54 @@ describe('the ingestor', () => {
     await expect(collect('app', of(thief), 51n)).rejects.toThrow('nothing happened that');
     await collect('app', of(thief), 50n);
     expect(await balanceOf(s, thief)).toBe(700n);
+  });
+
+  it('cannot collect from somebody else what a customer had spent', async () => {
+    const s = await scene(db);
+    const { b, victim, thief } = s;
+    const real = b.event({ amount: 100n, toMuxedId: thief.muxedId });
+    happens(s, real, b.event({ amount: 700n, toMuxedId: thief.muxedId }));
+    await s.ingest.pollOnce();
+    await db.tx((tx) =>
+      transfer(tx, b.tenant.id, {
+        from: thief.id,
+        to: victim.id,
+        asset: b.asset.id,
+        amount: 800n,
+      }),
+    );
+    await undo(s, real.id);
+    await db.tx((tx) =>
+      reinstateEvent(tx, b.tenant.id, {
+        eventId: real.id,
+        direction: 'in',
+        reason: 'x',
+        actor: 'cli:ops',
+      }),
+    );
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2 AND status = 'void'`,
+      [b.tenant.id, real.id],
+    );
+    const { world, suspense, of } = await accountsOf(s);
+    const again = (payer: Customer) =>
+      as('ingestor').tx(async (tx) => {
+        const id = await insertEvent(tx, b, real, { status: 'credited', customer: thief.id });
+        const got = { reason: 'deposit', type: 'chain_event', id, ledger: real.ledger };
+        await insertLegs(tx, b, [
+          { ...got, account: world, amount: -100n },
+          { ...got, account: of(thief), amount: 100n },
+        ]);
+        const back = { reason: 'repayment', type: 'chain_event', id: rows[0]!.id };
+        await insertLegs(tx, b, [
+          { ...back, account: of(payer), amount: -100n },
+          { ...back, account: suspense, amount: 100n },
+        ]);
+      });
+    await expect(again(victim)).rejects.toThrow('nothing happened that');
+    await again(thief);
+    expect(await balanceOf(s, victim)).toBe(1_800n);
+    expect(await balanceOf(s, thief)).toBe(0n);
   });
 
   it('cannot collect from whoever a deposit was not for', async () => {
@@ -2075,6 +2185,55 @@ describe('the withdrawals service', () => {
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     await fail();
     expect(await availableOf(s, victim)).toBe(1_000n);
+  });
+
+  it('cannot bring a signature back to life that is over, nor can anybody', async () => {
+    const s = await scene(db);
+    const { b, victim, thief } = s;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const attempt = (await liveAttempt(db, w.id))!;
+    await follows(s, 100);
+    await verdict(s);
+    expect(await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }))).toBe(true);
+    for (const role of ['withdrawals', 'app'] as const) {
+      await expect(
+        as(role).query(`UPDATE withdrawal_attempts SET state = 'live' WHERE id = $1`, [attempt.id]),
+        role,
+      ).rejects.toThrow('is already dead');
+    }
+    expect((await b.reload(w)).status).toBe('pending');
+    // A payout that is open again has been made nowhere, whoever opens it.
+    const paid = await signedPayout({ ...s, thief });
+    const lie = b.payoutEvent(paid, paid.nonce);
+    s.liar.events.push(lie);
+    passes(s, b.ledger);
+    await s.ingest.pollOnce();
+    expect((await b.reload(paid)).status).toBe('confirmed');
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+      await tx.query(`UPDATE chain_events SET status = 'void' WHERE event_id = $1`, [lie.id]);
+      await tx.query('ALTER TABLE chain_events ENABLE TRIGGER USER');
+    });
+    const open = (role: RoleName, more = '') =>
+      as(role).query(
+        `UPDATE withdrawals SET status = 'pending', settled_ledger = NULL${more} WHERE id = $1`,
+        [paid.id],
+      );
+    await expect(open('app')).rejects.toThrow('is already confirmed');
+    for (const role of ['ingestor', 'withdrawals', 'api', 'reconciler', 'webhooks'] as const) {
+      await expect(open(role, ', tx_hash = NULL'), role).rejects.toThrow(
+        /permission denied|cannot be made|is already confirmed/,
+      );
+    }
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+      await tx.query(`UPDATE chain_events SET status = 'settled' WHERE event_id = $1`, [lie.id]);
+      await tx.query('ALTER TABLE chain_events ENABLE TRIGGER USER');
+    });
+    isHonestAgain(s);
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: paid.id });
   });
 
   it('cannot sign what is over, or for ever', async () => {
