@@ -41,7 +41,8 @@ nothing else. The dashboard is reached through SSH, and is not for anybody else:
 ssh -L 3000:127.0.0.1:3000 root@<server>      # then http://localhost:3000, with an API key
 ```
 
-(Browsers take `localhost` for secure, so the session cookie works there.)
+(Browsers take `localhost` for secure, so the session cookie works there.) Or it runs
+[on Vercel](vercel.md), and asks the API over HTTPS.
 
 ## Bringing a database along
 

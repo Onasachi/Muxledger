@@ -1,8 +1,8 @@
 import type { NextConfig } from 'next';
 
 const config: NextConfig = {
-  // A self-contained server for the Docker image.
-  output: 'standalone',
+  // A self-contained server for the Docker image. Vercel makes something of its own.
+  output: process.env['VERCEL'] ? undefined : 'standalone',
   outputFileTracingRoot: new URL('../..', import.meta.url).pathname,
   poweredByHeader: false,
   reactStrictMode: true,
