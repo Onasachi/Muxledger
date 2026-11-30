@@ -273,6 +273,43 @@ describe('the ingestor', () => {
     ).rejects.toThrow('cannot be settled');
   });
 
+  it('cannot leave out the fee of a payout', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 40n, { fee: 2n });
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const payout = b.payoutEvent(await b.reload(w), w.nonce);
+    const { world, of } = await accountsOf(s);
+    const fees = await db.tx((tx) =>
+      accountId(tx, { tenantId: b.tenant.id, assetId: b.asset.id, kind: 'fees' }),
+    );
+    const book = (fee: boolean) =>
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, payout, {
+          status: 'settled',
+          customer: victim.id,
+          withdrawal: w.id,
+          nonces: [w.nonce],
+        });
+        await confirm(tx, w, payout);
+        const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger: payout.ledger };
+        await insertLegs(tx, b, [
+          { ...paid, account: of(victim), amount: -40n },
+          { ...paid, account: world, amount: 40n },
+        ]);
+        if (!fee) return;
+        const kept = { reason: 'fee', type: 'withdrawal', id: w.id };
+        await insertLegs(tx, b, [
+          { ...kept, account: of(victim), amount: -2n },
+          { ...kept, account: fees, amount: 2n },
+        ]);
+      });
+    await expect(book(false)).rejects.toThrow(`withdrawal ${w.id} was not entered`);
+    await book(true);
+    expect(await balanceOf(s, victim)).toBe(958n);
+  });
+
   it('cannot name an event by another number that means the same', async () => {
     const s = await scene(db);
     const { b, victim } = s;
@@ -428,6 +465,19 @@ describe('the ingestor', () => {
         ),
       ).rejects.toThrow('cannot be ignored');
     }
+    // Nor that what moved nothing was somebody's, not even in the opening balance.
+    const opening = inLedger(deposit, 900);
+    await as('ingestor').tx((tx) => insertEvent(tx, b, opening, { status: 'ignored' }));
+    await expect(
+      as('ingestor').tx((tx) =>
+        insertEvent(
+          tx,
+          b,
+          { ...inLedger(deposit, 901), txHash: 'another' },
+          { status: 'ignored', customer: victim.id },
+        ),
+      ),
+    ).rejects.toThrow();
     // Nor the other way round.
     const nothing = b.event({ amount: 0n, toMuxedId: victim.muxedId });
     const minus = b.event({ amount: -5n, toMuxedId: victim.muxedId });
