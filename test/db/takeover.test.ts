@@ -14,7 +14,7 @@ import {
   voidEvent,
   type Withdrawal,
 } from '@muxledger/core';
-import { endOfLedgerCursor, formatEventId } from '@muxledger/stellar';
+import { endOfLedgerCursor, formatEventId, startOfLedger } from '@muxledger/stellar';
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { accountAddress } from '../helpers/fixtures.js';
@@ -38,11 +38,12 @@ import {
 } from '../helpers/two-rpcs.js';
 
 let db: Database;
+let owner: Database;
 let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 
 beforeAll(async () => {
-  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterEach(async () => {
   expect(await checkInvariants(db)).toEqual([]);
@@ -167,8 +168,8 @@ describe('the ingestor', () => {
         await tx.query(
           `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
              expiration_ledger, func_xdr, auth_xdr, state, outcome, tx_hash, closed_at)
-           VALUES (gen_random_uuid(), $1, $2, $3, 1, 1, '', '', 'landed', 'found', $4, now())`,
-          [b.tenant.id, theirs.id, theirs.nonce.toString(), lie.txHash],
+           VALUES (gen_random_uuid(), $1, $2, $3, $5, $5, '', '', 'landed', 'found', $4, now())`,
+          [b.tenant.id, theirs.id, theirs.nonce.toString(), lie.txHash, lie.ledger],
         );
         const row = await insertEvent(tx, b, gift, { status: 'credited', customer: thief.id });
         const paid = {
@@ -254,7 +255,7 @@ describe('the ingestor', () => {
         await insertEvent(tx, b, payout, settled);
         await insertEvent(tx, b, second, settled);
       }),
-    ).rejects.toThrow('chain_events_withdrawal');
+    ).rejects.toThrow('chain_events_settled');
     expect(await availableOf(s, thief)).toBe(0n);
 
     // Once, and whole, it is what happened. And not again.
@@ -311,6 +312,229 @@ describe('the ingestor', () => {
     expect(await balanceOf(s, victim)).toBe(958n);
   });
 
+  it('cannot name an event so that nobody looks for it there', async () => {
+    const s = await scene(db);
+    const { b, thief } = s;
+    const w = await signedPayout(s);
+    passes(s, b.ledger + 1);
+    const { ledger } = b;
+    const { world, of } = await accountsOf(s);
+    const end = endOfLedgerCursor(ledger).split('-')[0]!;
+    // After the last that a ledger can have, or with another place than it says.
+    for (const [name, place] of [
+      [`${end}-9999999999`, { opIndex: 4_095, eventIndex: 2_147_483_647 }],
+      [`${end}-4294967295`, { opIndex: 4_095, eventIndex: 2_147_483_647 }],
+      [`${end}-0000000000`, { opIndex: 4_095, eventIndex: 1 }],
+      [`${end}-0000000000`, { opIndex: 0, eventIndex: 0 }],
+      [`${startOfLedger(ledger + 1)}-0000000000`, { opIndex: 0, eventIndex: 0 }],
+      [`${startOfLedger(ledger)}-000000000`, { opIndex: 0, eventIndex: 0 }],
+      [`${startOfLedger(ledger)}-٠٠٠٠٠٠٠٠٠٠`, { opIndex: 0, eventIndex: 0 }],
+    ] as const) {
+      const lie = { ...b.payoutEvent(w, w.nonce), ledger, id: name, ...place };
+      b.ledger = ledger;
+      await expect(
+        as('ingestor').tx(async (tx) => {
+          await insertEvent(tx, b, lie, {
+            status: 'settled',
+            customer: thief.id,
+            withdrawal: w.id,
+            nonces: [w.nonce],
+          });
+          await confirm(tx, w, lie);
+          const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger };
+          await insertLegs(tx, b, [
+            { ...paid, account: of(thief), amount: -600n },
+            { ...paid, account: world, amount: 600n },
+          ]);
+        }),
+        name,
+      ).rejects.toThrow('is not of ledger');
+    }
+    // The last that it can have is looked for.
+    const last = {
+      ...b.event({ amount: 5n, toMuxedId: thief.muxedId }),
+      ledger,
+      id: `${end}-2147483647`,
+      opIndex: 4_095,
+      eventIndex: 2_147_483_647,
+    };
+    b.ledger = ledger;
+    await as('ingestor').tx(async (tx) => {
+      const id = await insertEvent(tx, b, last, { status: 'credited', customer: thief.id });
+      const got = { reason: 'deposit', type: 'chain_event', id, ledger };
+      await insertLegs(tx, b, [
+        { ...got, account: world, amount: -5n },
+        { ...got, account: of(thief), amount: 5n },
+      ]);
+    });
+    await s.ingest.pollOnce();
+    expect(await complaints(s)).toEqual([`not_on_chain ${last.id}`]);
+  });
+
+  it('cannot say later when a payout was made, or that its entries are of another ledger', async () => {
+    const s = await scene(db);
+    const { b, victim } = s;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const payout = b.payoutEvent(await b.reload(w), w.nonce);
+    happens(s, payout);
+    const { world, of } = await accountsOf(s);
+    const never = 2_000_000_000;
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        await insertEvent(tx, b, payout, {
+          status: 'settled',
+          customer: victim.id,
+          withdrawal: w.id,
+          nonces: [w.nonce],
+        });
+        await confirm(tx, w, payout);
+        await tx.query('UPDATE withdrawals SET settled_ledger = $2 WHERE id = $1', [w.id, never]);
+        const paid = { reason: 'withdrawal', type: 'withdrawal', id: w.id, ledger: never };
+        await insertLegs(tx, b, [
+          { ...paid, account: of(victim), amount: -600n },
+          { ...paid, account: world, amount: 600n },
+        ]);
+        await tx.query('UPDATE withdrawals SET settled_ledger = $2 WHERE id = $1', [
+          w.id,
+          payout.ledger,
+        ]);
+      }),
+    ).rejects.toThrow(/terms cannot change|from here/);
+    await s.ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    for (const change of [
+      'settled_ledger = 5',
+      `tx_hash = 'ff'`,
+      `lease_until = 'infinity'`,
+      `updated_at = now()`,
+    ]) {
+      await expect(
+        as('ingestor').query(`UPDATE withdrawals SET ${change} WHERE id = $1`, [w.id]),
+        change,
+      ).rejects.toThrow(/terms cannot change|from here/);
+    }
+  });
+
+  it('cannot keep a payout from being looked at, or given up on', async () => {
+    const s = await scene(db);
+    const { b, victim, ingest } = s;
+    const paid = await b.withdraw(victim, 600n);
+    const open = await b.withdraw(victim, 1n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, paid.id)).toBe(1);
+    await expect(
+      as('ingestor').query(`UPDATE withdrawals SET lease_until = 'infinity' WHERE id = $1`, [
+        open.id,
+      ]),
+    ).rejects.toThrow('from here');
+    const live = await b.reload(paid);
+    for (const change of [`closed_at = 'infinity'`, `tx_hash = 'x'`]) {
+      await expect(
+        as('ingestor').query(`UPDATE withdrawal_attempts SET ${change} WHERE withdrawal_id = $1`, [
+          live.id,
+        ]),
+        change,
+      ).rejects.toThrow('cannot be that from here');
+    }
+    happens(s, b.payoutEvent(live, live.nonce));
+    await ingest.pollOnce();
+    // Signatures that nobody has made.
+    for (const [signed, until, func] of [
+      [1, '2000000000', ''],
+      [1, '9000000000000000000', ''],
+      [b.ledger, String(b.ledger), 'f'],
+      [b.ledger - 1, String(b.ledger - 1), ''],
+    ] as const) {
+      await expect(
+        as('ingestor').query(
+          `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+             expiration_ledger, func_xdr, auth_xdr, state, tx_hash, closed_at)
+           VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, '', 'landed',
+                   (SELECT tx_hash FROM withdrawals WHERE id = $2), now())`,
+          [b.tenant.id, live.id, live.nonce.toString(), signed, until, func],
+        ),
+        until,
+      ).rejects.toThrow('cannot be that from here');
+    }
+    // And if there were some, they would not count.
+    await db.query(
+      `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+         expiration_ledger, func_xdr, auth_xdr, state, closed_at)
+       VALUES (gen_random_uuid(), $1, $2, $3, 1, 2000000000, '', '', 'landed', now())`,
+      [b.tenant.id, live.id, live.nonce.toString()],
+    );
+    await db.query(
+      `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id, b.ledger - 200],
+    );
+    expect(await b.fail(open)).toBe('failed');
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE withdrawal_attempts DISABLE TRIGGER USER');
+      await tx.query('DELETE FROM withdrawal_attempts WHERE expiration_ledger = 2000000000');
+      await tx.query('ALTER TABLE withdrawal_attempts ENABLE TRIGGER USER');
+    });
+  });
+
+  it('cannot leave out what an outflow spent', async () => {
+    const s = await scene(db);
+    const { b, victim, honest } = s;
+    const w = await b.withdraw(victim, 600n);
+    const paid = b.payoutEvent(w, w.nonce);
+    happens(s, paid);
+    const { world, suspense } = await accountsOf(s);
+    await expect(
+      as('ingestor').tx(async (tx) => {
+        const id = await insertEvent(tx, b, paid, { status: 'unexpected' });
+        const out = { reason: 'outflow', type: 'chain_event', id, ledger: paid.ledger };
+        await insertLegs(tx, b, [
+          { ...out, account: world, amount: 600n },
+          { ...out, account: suspense, amount: -600n },
+        ]);
+      }),
+    ).rejects.toThrow('cannot be unexpected');
+    const deposit = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+    await expect(
+      as('ingestor').tx((tx) =>
+        insertEvent(tx, b, deposit, { status: 'credited', customer: victim.id, nonces: [5n] }),
+      ),
+    ).rejects.toThrow('cannot be credited');
+    expect(honest.events).toContain(paid);
+  });
+
+  it('cannot read backwards, or say that it is where it is not', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    await follows(s, 20);
+    const at = b.ledger;
+    const cursor = endOfLedgerCursor;
+    for (const [name, ledger] of [
+      ['x', 0],
+      ['x', at],
+      ['', at],
+      [cursor(at - 1), at - 1],
+      [cursor(at - 1), at],
+      [cursor(at), at - 1],
+      [cursor(at + 5), at],
+      [cursor(at + 5), at + 3],
+      [cursor(at + 5), at + 6],
+      [`${cursor(at + 5)}0`, at + 5],
+    ] as const) {
+      await expect(
+        as('ingestor').query(
+          `UPDATE ingest_cursor SET cursor = $2, ledger_seq = $3
+            WHERE tenant_id = $1 AND stream = 'main'`,
+          [b.tenant.id, name, ledger],
+        ),
+        `${name} ${ledger}`,
+      ).rejects.toThrow('reading cannot go to');
+    }
+    await follows(s, 1);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(b.ledger);
+  });
+
   it('cannot name an event by another number that means the same', async () => {
     const s = await scene(db);
     const { b, victim } = s;
@@ -359,8 +583,8 @@ describe('the ingestor', () => {
       await tx.query(
         `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
            expiration_ledger, func_xdr, auth_xdr, state, outcome, tx_hash, closed_at)
-         VALUES (gen_random_uuid(), $1, $2, $3, 1, 1, '', '', 'landed', 'found', $4, now())`,
-        [b.tenant.id, theirs.id, theirs.nonce.toString(), lie.txHash],
+         VALUES (gen_random_uuid(), $1, $2, $3, $5, $5, '', '', 'landed', 'found', $4, now())`,
+        [b.tenant.id, theirs.id, theirs.nonce.toString(), lie.txHash, never],
       );
       const row = await insertEvent(tx, b, gift, { status: 'credited', customer: thief.id });
       const paid = { reason: 'withdrawal', type: 'withdrawal', id: theirs.id, ledger: never };
@@ -380,6 +604,8 @@ describe('the ingestor', () => {
     // Nor can anybody say that it does not have to wait, as long as that is in the books.
     await db.tx((tx) => rewindCursor(tx, b.tenant.id, now - 1, s.honest.ledger));
     expect((await b.reload(w)).requestedLedger).toBe(never);
+    await db.query('UPDATE withdrawals SET requested_ledger = 0 WHERE id = $1', [w.id]);
+    expect((await b.reload(w)).requestedLedger).toBe(never);
     await expect(
       db.query('UPDATE withdrawals SET requested_ledger = $2 WHERE id = $1', [w.id, never - 1]),
     ).rejects.toThrow('terms cannot change');
@@ -387,31 +613,27 @@ describe('the ingestor', () => {
     expect(await complaints(s)).toEqual([`not_on_chain ${lie.id}`, `not_on_chain ${gift.id}`]);
     expect(await look(as('withdrawals'), s, w.id)).toBe(0);
 
-    // The service is taken back, and what it did is undone. (The payout cannot be made any more
-    // before the ledger in which it is said to have been made. So nobody waits for that.)
+    // The service is taken back, and what it did is undone.
     expect(await undo(s, gift.id)).toEqual({
       fromCustomer: 1n,
       suspense: -599n,
       unfunded: [w.id],
+      reopened: null,
+      madeIn: null,
     });
     expect(await complaints(s)).toEqual([`not_on_chain ${lie.id}`]);
-    await db.tx((tx) =>
-      voidEvent(tx, b.tenant.id, {
-        eventId: lie.id,
-        direction: 'out',
-        reason: 'INC-30',
-        actor: 'cli:ops',
-        payout: { spent: false, ledger: never + 60 },
-      }),
-    );
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: theirs.id });
     await follows(s, 1);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // What the thief asked for still holds what they were given. The victim's is theirs again.
+    expect(await b.fail(w)).toBe('failed');
+    expect(await availableOf(s, victim)).toBe(400n);
+    expect((await b.reload(theirs)).status).toBe('pending');
     await b.resume();
     // Neither what is asked for now waits for that ledger, nor what was asked for then.
     expect((await b.reload(w)).requestedLedger).toBeLessThanOrEqual(b.ledger);
     const later = await b.withdraw(victim, 1n);
     expect(later.requestedLedger).toBeLessThanOrEqual(b.ledger);
-    expect(await b.fail(w)).toBe('failed');
   });
 
   it('cannot stop payouts for good by claiming a ledger that will never come', async () => {
@@ -441,11 +663,27 @@ describe('the ingestor', () => {
       expect(await isBacked(db, await b.reload(w), b.ledger)).toBe(true);
     }
     // Nobody else says that a payout has waited long enough.
-    for (const what of [b.ledger + 1, b.ledger - 1, 0]) {
+    await follows(s, 5);
+    const now = await b.withdraw(victim, 1n);
+    expect(now.requestedLedger).toBe(b.ledger);
+    for (const [w, what] of [
+      [before, before.requestedLedger + 1],
+      [before, before.requestedLedger - 1],
+      [now, now.requestedLedger + 1],
+      [now, now.requestedLedger - 1],
+    ] as const) {
       await expect(
-        db.query('UPDATE withdrawals SET requested_ledger = $2 WHERE id = $1', [before.id, what]),
+        db.query('UPDATE withdrawals SET requested_ledger = $2 WHERE id = $1', [w.id, what]),
         String(what),
       ).rejects.toThrow('terms cannot change');
+    }
+    // What can be asked for is that it waits no longer than it has to, and that is how long.
+    await db.query('UPDATE withdrawals SET requested_ledger = 0 WHERE id = ANY($1)', [
+      [before.id, now.id],
+    ]);
+    for (const w of [before, now]) {
+      const { requestedLedger } = await b.reload(w);
+      expect(requestedLedger).toBe(Math.min(w.requestedLedger, b.ledger));
     }
     for (const role of ['api', 'ingestor', 'withdrawals', 'reconciler'] as const) {
       await expect(
@@ -524,7 +762,13 @@ describe('the ingestor', () => {
       // It says which one that is.
       expect(refused).toMatch(`event ${next.id} is not what it was when it was booked`);
       if (inTheWay.id !== next.id) expect(refused).toContain(`, as ${inTheWay.id}`);
-      expect(await undo(s, inTheWay.id)).toEqual({ fromCustomer: 0n, suspense: 0n, unfunded: [] });
+      expect(await undo(s, inTheWay.id)).toEqual({
+        fromCustomer: 0n,
+        suspense: 0n,
+        unfunded: [],
+        reopened: null,
+        madeIn: null,
+      });
     }
     await s.ingest.pollOnce();
     expect(await balanceOf(s, victim)).toBe(1_005n);
@@ -554,7 +798,7 @@ describe('the ingestor', () => {
       [b.tenant.id, ahead],
     );
     await as('api').query(
-      `INSERT INTO audit_log (id, tenant_id, actor, action) VALUES ($2, $1, 'x', 'planted')`,
+      `INSERT INTO audit_log (id, tenant_id, actor, action) VALUES ($2, $1, 'x', 'customer.active')`,
       [b.tenant.id, ahead],
     );
     await as('reconciler').query(
@@ -618,7 +862,13 @@ describe('the ingestor', () => {
       }),
     );
     isHonestAgain(s);
-    expect(await undo(s, lie.id)).toEqual({ fromCustomer: 300n, suspense: -200n, unfunded: [] });
+    expect(await undo(s, lie.id)).toEqual({
+      fromCustomer: 300n,
+      suspense: -200n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     const { rows } = await db.query<{ id: string }>(
       'SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2',
       [b.tenant.id, lie.id],
@@ -665,7 +915,13 @@ describe('the ingestor', () => {
     await s.ingest.pollOnce();
     const all = { from: thief.id, to: victim.id, asset: b.asset.id, amount: 500n };
     await db.tx((tx) => transfer(tx, b.tenant.id, all));
-    expect(await undo(s, real.id)).toEqual({ fromCustomer: 0n, suspense: -500n, unfunded: [] });
+    expect(await undo(s, real.id)).toEqual({
+      fromCustomer: 0n,
+      suspense: -500n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     isHonestAgain(s);
     happens(s, b.event({ amount: 900n, toMuxedId: thief.muxedId }));
     await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1, s.honest.ledger));
@@ -732,6 +988,52 @@ describe('the API', () => {
         [b.tenant.id, b.asset.id, victim.id, thief.id],
       ),
     ).rejects.toThrow('was not entered');
+  });
+
+  it('cannot say that somebody else has done something', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    for (const action of [
+      'asset.added',
+      'asset.opening_corrected',
+      'ledger.adjusted',
+      'event.voided',
+      'withdrawal.declared_unpaid',
+      'x',
+    ]) {
+      await expect(
+        as('api').query(
+          `INSERT INTO audit_log (tenant_id, actor, action, target, detail)
+           VALUES ($1, 'x', $2, $3, '{"difference":"5"}')`,
+          [b.tenant.id, action, b.asset.id],
+        ),
+        action,
+      ).rejects.toThrow('is not done from here');
+    }
+  });
+
+  it('cannot have a payout signed to somewhere else than it says', async () => {
+    const s = await scene(db);
+    const { b, thief, ingest } = s;
+    happens(s, b.event({ amount: 600n, toMuxedId: thief.muxedId }));
+    await ingest.pollOnce();
+    await verdict(s);
+    const { of } = await accountsOf(s);
+    for (const [n, destination] of [accountAddress(), 'x', b.tenant.account].entries()) {
+      const { rows } = await as('api').query<{ id: string }>(
+        `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+           destination_base, amount, fee, idem_key, nonce, status)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, 600, 0, $7, $8, 'pending')
+         RETURNING id`,
+        [
+          ...[b.tenant.id, thief.id, b.asset.id, of(thief), destination, accountAddress()],
+          ...[`x${n}`, n],
+        ],
+      );
+      await verdict(s);
+      expect(await look(as('withdrawals'), s, rows[0]!.id)).toBe(0);
+      expect(await b.fail({ id: rows[0]!.id })).toBe('failed');
+    }
   });
 
   it('cannot give away fees that were not kept', async () => {

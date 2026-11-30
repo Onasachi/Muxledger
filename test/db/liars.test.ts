@@ -799,11 +799,13 @@ describe('whoever took over the ingestor', () => {
     liar.events.push(b.event({ amount: 800n, toMuxedId: thief.muxedId }));
     liar.ledger = b.ledger;
     await ingest.pollOnce();
-    const move = (ledger: number) =>
-      as('ingestor').query(
+    const move = (ledger: number, by = db) =>
+      by.query(
         `UPDATE ingest_cursor SET ledger_seq = $2 WHERE tenant_id = $1 AND stream = 'main'`,
         [b.tenant.id, ledger],
       );
+    await expect(move(1, as('ingestor'))).rejects.toThrow('reading cannot go to');
+    // Where everything runs as one, it can.
     await move(1);
     const w = await b.withdraw(thief, 800n);
     await move(b.ledger);
@@ -824,11 +826,12 @@ describe('whoever took over the ingestor', () => {
     const w = await b.withdraw(victim, 40n);
     await verdict(s);
     expect(await b.backed(w)).toBe(true);
-    const move = (ledger: number) =>
-      as('ingestor').query(
+    const move = (ledger: number, by = db) =>
+      by.query(
         `UPDATE ingest_cursor SET ledger_seq = $2 WHERE tenant_id = $1 AND stream = 'main'`,
         [b.tenant.id, ledger],
       );
+    await expect(move(b.ledger - 1, as('ingestor'))).rejects.toThrow('reading cannot go to');
     await move(b.ledger - 1);
     expect(await b.backed(w)).toBe(false);
     const { worker, signed } = payouts(db, liar, { proof: honest });

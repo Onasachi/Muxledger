@@ -101,6 +101,7 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (status, customer_id, resolved_at) ON chain_events',
     DELIVERY,
     ...lock('ledger_accounts'),
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
   ],
   ingestor: [
     START,
@@ -118,7 +119,7 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (state, tx_hash, closed_at) ON withdrawal_attempts',
     ...lock('ledger_accounts'),
     'DELETE ON ignored_events',
-    'EXECUTE ON FUNCTION short_of(bigint)',
+    'EXECUTE ON FUNCTION owed(uuid), short_of(bigint)',
   ],
   withdrawals: [
     START,
@@ -162,7 +163,7 @@ const GRANTS: Record<Role, string[]> = {
 export async function applyGrants(db: Database): Promise<string[]> {
   const granted: string[] = [];
   const { rows } = await db.query<{ ready: boolean }>(
-    `SELECT to_regprocedure('owed(uuid)') IS NOT NULL AS ready`,
+    `SELECT to_regprocedure('times_undone(uuid)') IS NOT NULL AS ready`,
   );
   if (!rows[0]!.ready) return granted; // a schema from before there were roles
   // Nobody needs temporary tables, and what nobody has cannot be put in front of anything.

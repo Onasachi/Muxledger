@@ -1348,7 +1348,9 @@ describe('withdrawals', () => {
     // The database does not take the application's word for it.
     const forge = (sql: string, values: unknown[]) =>
       expect(db.query(sql, values)).rejects.toThrow();
-    await forge('UPDATE withdrawals SET requested_ledger = 0 WHERE id = $1', [w.id]);
+    await forge('UPDATE withdrawals SET requested_ledger = 1 WHERE id = $1', [w.id]);
+    await db.query('UPDATE withdrawals SET requested_ledger = 0 WHERE id = $1', [w.id]);
+    expect((await b.reload(w)).requestedLedger).toBe(w.requestedLedger);
     await forge(
       `INSERT INTO reconciliations (tenant_id, asset_id, ledger_seq, on_chain, ledger_total, status)
        VALUES ($1, $2, $3, 100, 600, 'ok')`,

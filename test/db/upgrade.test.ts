@@ -3,17 +3,23 @@ import { cp, mkdtemp, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  audit,
   beginAttempt,
   bookEvent,
   checkInvariants,
   createCustomer,
+  customerBalances,
   Database,
   getTenant,
   getWithdrawal,
   idempotent,
   listAssets,
+  listDebts,
   migrate,
+  owedBy,
   recordReconciliation,
+  reinstateEvent,
+  rewindCursor,
 } from '@muxledger/core';
 import { encodeMuxedContract, formatEventId } from '@muxledger/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -301,6 +307,151 @@ it('a database from before comes through all migrations with everything it had',
   await db.close();
   await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
   await admin.end();
+});
+
+it('what was undone before stays what it was, and what was paid back is not collected again', async () => {
+  const name = `upgrade_undone_${randomUUID().slice(0, 8)}`;
+  const admin = new pg.Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  const url = new URL(inject('databaseUrl'));
+  url.pathname = `/${name}`;
+  const db = new Database(url.href);
+  try {
+    await migrate(db, await only(17));
+    const b = await Books.create(db);
+    const [c, other] = [await b.customer(), await b.customer()];
+    const real = await b.deposit(c, 900n);
+    await b.deposit(other, 100n);
+    await db.query(
+      `INSERT INTO ledger_accounts (id, tenant_id, asset_id, kind)
+       VALUES (gen_random_uuid(), $1, $2, 'fees')`,
+      [b.tenant.id, b.asset.id],
+    );
+    const { rows: accounts } = await db.query<{
+      id: string;
+      kind: string;
+      customer_id: string | null;
+    }>('SELECT id, kind, customer_id FROM ledger_accounts WHERE tenant_id = $1', [b.tenant.id]);
+    const of = (kind: string) =>
+      accounts.find((a) => a.kind === kind || a.customer_id === kind)!.id;
+    const post = (reason: string, ref: [string, string], ledger: number | null, legs: object) =>
+      db.tx(async (tx) => {
+        const txn = randomUUID();
+        for (const [account, amount] of Object.entries(legs)) {
+          await tx.query(
+            `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after,
+                                         reason, ref_type, ref_id, ledger_seq, note)
+             VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, 'INC')`,
+            [b.tenant.id, txn, account, amount, reason, ...ref, ledger],
+          );
+        }
+      });
+    const requested = async (who: string, amount: number, fee: number, nonce: number) => {
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+                                  destination_base, amount, fee, idem_key, nonce, status)
+         VALUES ($1, $2, $3, $4, $5, 'G', 'G', $6, $7, 'k' || $8::bigint, $8, 'pending')`,
+        [id, b.tenant.id, who, b.asset.id, of(who), amount, fee, nonce],
+      );
+      await db.query(
+        `INSERT INTO withdrawal_attempts (id, tenant_id, withdrawal_id, nonce, signed_ledger,
+                                          expiration_ledger, func_xdr, auth_xdr, state)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'f', 'a', 'live')`,
+        [b.tenant.id, id, nonce, b.ledger, b.ledger + 60],
+      );
+      await db.query(`UPDATE withdrawals SET status = 'submitted' WHERE id = $1`, [id]);
+      return id;
+    };
+    const undone = (eventId: string) =>
+      audit(db, b.tenant.id, {
+        actor: 'cli:ops',
+        action: 'event.voided',
+        target: eventId,
+        detail: {},
+      });
+
+    // A deposit was undone after a payout of it was signed. When that had expired, it was given up
+    // on, and what had never arrived was taken back.
+    const { rows: rowsOf } = await db.query<{ id: string }>(
+      'SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2',
+      [b.tenant.id, real.id],
+    );
+    const w = await requested(c.id, 900, 0, 77);
+    const never: [string, string] = ['chain_event', rowsOf[0]!.id];
+    await post('void', never, real.ledger, { [of('world')]: 900, [of('suspense')]: -900 });
+    await db.query('UPDATE withdrawals SET unfunded = 900 WHERE id = $1', [w]);
+    await db.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [rowsOf[0]!.id]);
+    await undone(real.id);
+    // Somebody else's payout was said to have been made, and had not been. It stayed confirmed, and
+    // its amount came back to suspense, and from there to them.
+    const p = await requested(other.id, 40, 2, 78);
+    const lie = b.event({ from: b.tenant.account, to: 'G', amount: 40n });
+    const { rows: said } = await db.query<{ id: string }>(
+      `INSERT INTO chain_events
+         (tenant_id, event_id, direction, event_type, ledger_seq, tx_hash, op_index, event_index,
+          token_c, asset_id, from_addr, to_addr, amount, closed_at, status, customer_id,
+          withdrawal_id, spent_nonces)
+       VALUES ($1, $2, 'out', 'transfer', $3, $4, 0, 0, $5, $6, $7, 'G', 40, now(), 'settled', $8,
+               $9, '{78}')
+       RETURNING id`,
+      [
+        b.tenant.id,
+        lie.id,
+        lie.ledger,
+        lie.txHash,
+        b.asset.contract,
+        b.asset.id,
+        b.tenant.account,
+        other.id,
+        p,
+      ],
+    );
+    await db.query(
+      `UPDATE withdrawals SET status = 'confirmed', tx_hash = $2, settled_ledger = $3 WHERE id = $1`,
+      [p, lie.txHash, lie.ledger],
+    );
+    await db.query(
+      `UPDATE withdrawal_attempts SET state = 'landed', tx_hash = $2 WHERE withdrawal_id = $1`,
+      [p, lie.txHash],
+    );
+    const paid: [string, string] = ['withdrawal', p];
+    await post('withdrawal', paid, lie.ledger, { [of(other.id)]: -40, [of('world')]: 40 });
+    await post('fee', paid, null, { [of(other.id)]: -2, [of('fees')]: 2 });
+    const unmade: [string, string] = ['chain_event', said[0]!.id];
+    await post('void', unmade, lie.ledger, { [of('world')]: -40, [of('suspense')]: 40 });
+    await db.query(`UPDATE chain_events SET status = 'void' WHERE id = $1`, [said[0]!.id]);
+    await undone(lie.id);
+    b.ledger += 100;
+    await db.query(
+      `UPDATE withdrawal_attempts SET state = 'dead', unspent_ledger = $2 WHERE withdrawal_id = $1`,
+      [w, b.ledger],
+    );
+    await db.query(`UPDATE withdrawals SET status = 'pending' WHERE id = $1`, [w]);
+    await db.query(`UPDATE withdrawals SET status = 'failed', error_code = 'x' WHERE id = $1`, [w]);
+    await post('void', ['withdrawal', w], null, { [of(c.id)]: -900, [of('suspense')]: 900 });
+
+    await migrate(db, MIGRATIONS);
+    expect(await checkInvariants(db)).toEqual([]);
+    expect(await owedBy(db, of(c.id))).toBe(0n);
+    expect(await listDebts(db, b.tenant.id)).toEqual([]);
+    expect((await getWithdrawal(db, b.tenant.id, p)).status).toBe('confirmed');
+    // It was made after all, and nobody believes that it is the same.
+    const made = b.event({ from: b.tenant.account, to: 'G', amount: 40n, spentNonces: [78n] });
+    expect(await b.ingest([made])).toEqual(['unexpected']);
+    // And the deposit was real.
+    const which = { eventId: real.id, direction: 'in', reason: 'x', actor: 'cli:ops' } as const;
+    await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1, b.ledger));
+    expect(await b.ingest([real])).toEqual(['credited']);
+    expect((await customerBalances(db, b.tenant.id, c.id))[0]!.balance).toBe(900n);
+    expect(await checkInvariants(db)).toEqual([]);
+  } finally {
+    await db.close();
+    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+    await admin.end();
+  }
 });
 
 it('entries that were numbered out of order before there was an order are no violation', async () => {

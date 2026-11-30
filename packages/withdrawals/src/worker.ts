@@ -35,7 +35,9 @@ import {
   checkPayout,
   type Ed25519Signer,
   hostFunction,
+  InvalidAddressError,
   type PayoutRefusal,
+  parseAddress,
   type RpcClient,
   readContextRules,
   readNonce,
@@ -214,10 +216,10 @@ export class WithdrawalWorker {
     }
 
     const elsewhere = await spentElsewhere(db, withdrawal);
-    if (elsewhere === 'fits') {
+    if (typeof elsewhere === 'object' && 'fits' in elsewhere) {
       logger.error(
-        { withdrawal: withdrawal.id },
-        'money left on terms that fit this payout; a human has to decide',
+        { withdrawal: withdrawal.id, event: elsewhere.fits },
+        'this payout was made, and is booked as something else; see event settle',
       );
       return releaseWithdrawal(db, withdrawal.id, 60);
     }
@@ -238,6 +240,12 @@ export class WithdrawalWorker {
     if (!(await isBacked(db, withdrawal, tip))) {
       await requestReconciliation(db, tenant.id, withdrawal.assetId);
       return releaseWithdrawal(db, withdrawal.id, unprovenFor(withdrawal));
+    }
+
+    // What is signed is where it goes. What is recognised is this.
+    if (baseOf(withdrawal.destination) !== withdrawal.destinationBase) {
+      logger.error({ withdrawal: withdrawal.id }, 'the destination is not what it says it is');
+      return releaseWithdrawal(db, withdrawal.id, 300);
     }
 
     const signer = await this.#o.signerFor(tenant);
@@ -619,7 +627,8 @@ export class WithdrawalWorker {
       return onOutcome?.('failed');
     }
     if (result === 'replaced') {
-      await noticeLineage(db, Math.max(ledger, await this.#o.rpc.getLatestLedger()));
+      const latest = await this.#o.rpc.getLatestLedger();
+      await noticeLineage(db, Math.max(ledger, Math.min(latest, ledger + MAX_APART)));
       logger.error({ ledger }, 'this database was restored, or has taken over from another');
     } else if (result === 'unproven') {
       await requestReconciliation(db, withdrawal.tenantId, withdrawal.assetId);
@@ -707,6 +716,16 @@ function nextLook(outcome: SubmitOutcome): number {
       return 5;
     default:
       return 10;
+  }
+}
+
+/** Where an address leads, if it is one. */
+function baseOf(address: string): string | null {
+  try {
+    return parseAddress(address).base;
+  } catch (error) {
+    if (!(error instanceof InvalidAddressError)) throw error;
+    return null;
   }
 }
 

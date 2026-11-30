@@ -10,6 +10,7 @@ import {
   checkInvariants,
   type Database,
   recordReconciliation,
+  reinstateEvent,
   transfer,
   voidEvent,
 } from '@muxledger/core';
@@ -440,6 +441,109 @@ describe('verify finds', () => {
       );
       expect(await found(b)).toContain(PLACE);
     });
+  });
+
+  describe('of a payout that turned out not to have been made,', () => {
+    async function reopened() {
+      const { b, victim, thief } = await scene();
+      const w = await b.withdraw(victim, 10n, { fee: 2n });
+      const { nonce } = await b.attempt(w);
+      const lie = b.payoutEvent(w, nonce);
+      await b.ingest([lie]);
+      const which = { eventId: lie.id, direction: 'out', reason: 'x', actor: 'cli:ops' } as const;
+      await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
+      expect(await found(b)).toEqual([]);
+      const ref = { type: 'chain_event', id: await eventRow(b, lie.id), ledger: lie.ledger };
+      return { b, victim, thief, w, nonce, lie, ref };
+    }
+    const WHOLE = 'every confirmed withdrawal was debited exactly once, with its fee';
+    const BACK = 'what a payout cost came back when it turned out not to have been made';
+
+    it('what did not come back to whom it was taken from', async () => {
+      const { b, victim, thief, ref } = await reopened();
+      await write(
+        b,
+        'void',
+        [
+          [await account(b, victim), -12n],
+          [await account(b, thief), 12n],
+        ],
+        ref,
+      );
+      expect(await found(b)).toEqual([PLACE, BACK].sort());
+    });
+
+    it('a second time that it was made, if it is booked twice', async () => {
+      const { b, victim, w, nonce } = await reopened();
+      await b.ingest([b.payoutEvent(w, nonce)]);
+      expect((await b.reload(w)).status).toBe('confirmed');
+      expect(await found(b)).toEqual([]);
+      await write(
+        b,
+        'withdrawal',
+        [
+          [await account(b, victim), -10n],
+          [await account(b, 'world'), 10n],
+        ],
+        { type: 'withdrawal', id: w.id, ledger: b.ledger },
+      );
+      expect(await found(b)).toEqual(expect.arrayContaining([ONCE, WHOLE]));
+    });
+
+    it('that it stayed confirmed, or says that it was made elsewhere', async () => {
+      const { b, w, nonce, lie } = await reopened();
+      await b.ingest([b.payoutEvent(w, nonce)]);
+      const seen = async (sql: string, ...values: unknown[]) =>
+        owner
+          .tx(async (tx) => {
+            for (const table of ['withdrawals', 'chain_events', 'withdrawal_attempts']) {
+              await tx.query(`ALTER TABLE ${table} DISABLE TRIGGER USER`);
+            }
+            await tx.query(sql, values);
+            throw new Found(await checkInvariants(tx, b.tenant.id));
+          })
+          .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+      const EVENT = 'every settling event is the payout it settled';
+      for (const change of ['settled_ledger = 5', `tx_hash = 'x'`]) {
+        expect(await seen(`UPDATE withdrawals SET ${change} WHERE id = $1`, w.id)).toEqual([EVENT]);
+      }
+      expect(
+        await seen(
+          `UPDATE chain_events SET status = 'void' WHERE withdrawal_id = $1 AND event_id <> $2`,
+          w.id,
+          lie.id,
+        ),
+      ).toEqual(
+        expect.arrayContaining([
+          'every confirmed withdrawal has exactly one settling event and one landed attempt',
+        ]),
+      );
+    });
+  });
+
+  it('what somebody has, and owes for', async () => {
+    const { b, victim, thief, deposit } = await scene();
+    await db.tx((tx) =>
+      transfer(tx, b.tenant.id, {
+        from: victim.id,
+        to: thief.id,
+        asset: b.asset.id,
+        amount: 400n,
+      }),
+    );
+    const which = { eventId: deposit.id, direction: 'in', reason: 'x', actor: 'cli:ops' } as const;
+    await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
+    await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
+    await b.ingest([deposit]);
+    expect(await found(b)).toEqual([]);
+    const violations = await owner
+      .tx(async (tx) => {
+        await tx.query('ALTER TABLE ledger_entries DISABLE TRIGGER USER');
+        await tx.query(`DELETE FROM ledger_entries WHERE reason = 'repayment'`);
+        throw new Found(await checkInvariants(tx, b.tenant.id));
+      })
+      .catch((error: unknown) => (error as Found).violations.map((v) => v.invariant));
+    expect(violations).toContain('nobody has what they owe for');
   });
 
   it('something that was ignored although it moved something', async () => {

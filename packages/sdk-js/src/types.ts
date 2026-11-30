@@ -306,6 +306,8 @@ export type WebhookEvent =
         suspense: Amount;
         /** Payouts that the customer could not have afforded. They are not signed any more. */
         unfunded_payouts?: string[];
+        /** The payout that was said to have been made is open again. */
+        reopened?: boolean;
         reason: string;
       }
     >;

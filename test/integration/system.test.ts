@@ -11,6 +11,7 @@ import {
   DirectSubmitter,
   findEvent,
   RpcClient,
+  RpcEventSource,
   type Submitter,
   simulateRead,
   sleep,
@@ -810,7 +811,13 @@ describe('attacks and crashes', () => {
         reason: 'test',
         actor: 'cli:ops',
       });
-      expect(undone).toEqual({ fromCustomer: 0n, suspense: -300n, unfunded: [id] });
+      expect(undone).toEqual({
+        fromCustomer: 0n,
+        suspense: -300n,
+        unfunded: [id],
+        reopened: null,
+        madeIn: null,
+      });
       await rewindCursor(tx, b.tenant.id, before);
     });
     await balanceIs(victim, 300n, b);
@@ -875,7 +882,10 @@ describe('attacks and crashes', () => {
     );
     const known = await Promise.all(
       rows.map((e) =>
-        findEvent(system.chain.rpc, b.pool.address, { id: e.event_id, token: e.token_c }),
+        findEvent(new RpcEventSource({ rpc: system.chain.rpc }), b.pool.address, {
+          id: e.event_id,
+          token: e.token_c,
+        }),
       ),
     );
     expect(known.map((e) => e?.id ?? null)).toEqual([rows[0]!.event_id, null]);
@@ -888,7 +898,13 @@ describe('attacks and crashes', () => {
           actor: 'cli:ops',
         }),
       );
-    expect(await undo()).toEqual({ fromCustomer: 0n, suspense: -100n, unfunded: [id] });
+    expect(await undo()).toEqual({
+      fromCustomer: 0n,
+      suspense: -100n,
+      unfunded: [id],
+      reopened: null,
+      madeIn: null,
+    });
     await reconciled(b);
     await cancel(id);
     await balanceIs(thief, 100n, b);

@@ -5,6 +5,7 @@ import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { accountId, post } from './ledger.js';
 import { enqueue } from './outbox.js';
+import { repay } from './repayments.js';
 
 export interface SuspenseItem {
   /**
@@ -149,19 +150,21 @@ export async function assignSuspense(
       WHERE id = $1`,
     [item.id, customer.id],
   );
+  const suspense = await accountId(tx, { ...scope, kind: 'suspense' });
+  const account = await accountId(tx, { ...scope, kind: 'customer', customerId: customer.id });
   await post(tx, {
     tenantId,
     reason: 'assignment',
     refType: 'chain_event',
     refId: item.id,
     legs: [
-      { account: await accountId(tx, { ...scope, kind: 'suspense' }), amount: -amount },
-      {
-        account: await accountId(tx, { ...scope, kind: 'customer', customerId: customer.id }),
-        amount,
-      },
+      { account: suspense, amount: -amount },
+      { account, amount },
     ],
   });
+  // They may have had it before, and spent it.
+  const again = { ...scope, customerId: customer.id, eventId: item.event_id };
+  await repay(tx, { ...again, account, suspense, most: amount });
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'suspense.assigned',

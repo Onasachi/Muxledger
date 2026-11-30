@@ -16,6 +16,7 @@ import {
   RpcEventSource,
   type SubmitOutcome,
   type Submitter,
+  type TopicFilter,
 } from '@muxledger/stellar';
 import { WithdrawalWorker, type WithdrawalWorkerOptions } from '@muxledger/withdrawals';
 import {
@@ -29,6 +30,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { contractId } from './fixtures.js';
+import { contractEvent, type FakeTransaction, ledgerMeta, transactionMeta } from './ledger-meta.js';
 
 const PASSPHRASE = 'a network that does not exist';
 
@@ -50,6 +52,10 @@ export class FakeRpc {
   /** Answers `getEvents` instead. */
   page: ((cursor: string) => Page) | null = null;
   balance: () => bigint = () => 0n;
+  /** Of other accounts. */
+  readonly balances = new Map<string, () => bigint>();
+  /** Whether it looks at what it is asked for. (One that does not is a lie that has to be seen.) */
+  filters = false;
   /** Nonces that the chain remembers. */
   readonly spent = new Set<bigint>();
   rememberedFor = 17_280;
@@ -104,6 +110,8 @@ export class FakeRpc {
         return { result: { sequence: this.ledger, id: 'ff', protocolVersion: 30 } };
       case 'getEvents':
         return this.#getEvents(params, closed);
+      case 'getLedgers':
+        return this.#getLedgers(params);
       case 'getTransaction':
         return ok(this.#getTransaction((params as { hash: string }).hash));
       case 'getLedgerEntries':
@@ -116,7 +124,11 @@ export class FakeRpc {
   }
 
   #getEvents(
-    params: { startLedger?: number; pagination: { cursor?: string; limit: number } },
+    params: {
+      startLedger?: number;
+      filters: TopicFilter[];
+      pagination: { cursor?: string; limit: number };
+    },
     closed: string,
   ): object {
     const { limit } = params.pagination;
@@ -131,6 +143,7 @@ export class FakeRpc {
     if (!page) {
       const events = this.events
         .filter((e) => isAfter(e.id, cursor) && e.ledger <= this.ledger)
+        .filter((e) => !this.filters || params.filters.some((f) => isWanted(e, f)))
         .sort((a, b) => (isAfter(a.id, b.id) ? 1 : -1))
         .slice(0, limit);
       const last = events.length === limit ? events.at(-1)!.id : endOfLedgerCursor(this.ledger);
@@ -147,10 +160,30 @@ export class FakeRpc {
     };
   }
 
+  #getLedgers(params: { startLedger: number; pagination: { limit: number } }): object {
+    const { startLedger: start, pagination } = params;
+    if (start < this.oldest || start > this.ledger) {
+      const range = `oldest ledger: ${this.oldest} and the latest ledger: ${this.ledger}`;
+      return { error: { code: -32_600, message: `start ledger must be between the ${range}` } };
+    }
+    const ledgers = [];
+    for (let n = start; n <= this.ledger && ledgers.length < pagination.limit; n++) {
+      const events = this.events.filter((e) => e.ledger === n);
+      const closedAt = events[0]?.closedAt ?? new Date(0);
+      const metadataXdr = ledgerMeta(n, closedAt, transactionsOf(this.account, events));
+      ledgers.push({ sequence: n, headerXdr: '', metadataXdr });
+    }
+    const { ledger: latestLedger, oldest: oldestLedger } = this;
+    return { result: { ledgers, latestLedger, oldestLedger, cursor: '' } };
+  }
+
   #getTransaction(hash: string): object {
-    const event = this.events.find((e) => e.txHash === hash && e.from === this.account);
-    if (!event || this.forgotten.has(hash)) return { status: 'NOT_FOUND' };
-    return { status: 'SUCCESS', resultMetaXdr: meta(this.account, event.spentNonces ?? []) };
+    const events = this.events.filter((e) => e.txHash === hash && e.spentNonces !== null);
+    if (events.length === 0 || this.forgotten.has(hash)) return { status: 'NOT_FOUND' };
+    const nonces = new Map(events.reverse().map((e) => [e.from!, e.spentNonces!]));
+    const changes = [...nonces].flatMap(([account, list]) => spending(account, list));
+    const resultMetaXdr = transactionMeta([{ changes, events: [] }]).toXdr('base64');
+    return { status: 'SUCCESS', resultMetaXdr };
   }
 
   #entries(keys: string[]): object[] {
@@ -184,7 +217,7 @@ export class FakeRpc {
     });
     switch (functionName.toString()) {
       case 'balance':
-        return done(i128(this.balance()));
+        return done(i128((this.balances.get(scValToNative(args[0]!)) ?? this.balance)()));
       case 'transfer':
         return this.transferError ? { error: this.transferError } : done(xdr.ScVal.scvVoid());
       case 'get_context_rules_count':
@@ -293,22 +326,59 @@ const map = (entries: Record<string, xdr.ScVal>) =>
       .map((key) => new xdr.ScMapEntry({ key: symbol(key), val: entries[key]! })),
   );
 
-function rawEvent(e: PoolEvent): object {
+/** In the places that their IDs name. What else is there says nothing. */
+function transactionsOf(account: string, events: PoolEvent[]): FakeTransaction[] {
+  const placed = events.map((e) => ({ e, at: parseEventId(e.id) }));
+  const noise = contractEvent(contractId(), [symbol('noise')], xdr.ScVal.scvVoid());
+  const upTo = (list: number[]) => [...Array(Math.max(-1, ...list) + 1).keys()];
+  return upTo(placed.map(({ at }) => at.tx))
+    .slice(1)
+    .map((tx) => {
+      const here = placed.filter(({ at }) => at.tx === tx);
+      const operations = upTo(here.map(({ at }) => at.op)).map((op) => ({
+        changes: op === 0 ? spending(account, here[0]!.e.spentNonces ?? []) : [],
+        events: upTo(here.filter(({ at }) => at.op === op).map(({ at }) => at.event)).map(
+          (event) => {
+            const found = here.find(({ at }) => at.op === op && at.event === event);
+            return found ? contractEvent(found.e.token, topicsOf(found.e), dataOf(found.e)) : noise;
+          },
+        ),
+      }));
+      return { hash: here[0]?.e.txHash ?? '00'.repeat(32), operations };
+    });
+}
+
+function topicsOf(e: PoolEvent): xdr.ScVal[] {
   const parties = {
     transfer: [e.from, e.to],
     mint: [e.to],
     burn: [e.from],
     clawback: [e.from],
   }[e.type];
-  const topics = [
+  return [
     symbol(e.type),
     ...parties.map((party) => address(party!)),
     xdr.ScVal.scvString(e.asset ?? 'X'),
   ];
-  const value =
-    e.toMuxedId === null
-      ? i128(e.amount)
-      : map({ amount: i128(e.amount), to_muxed_id: u64(e.toMuxedId) });
+}
+
+const dataOf = (e: PoolEvent): xdr.ScVal =>
+  e.toMuxedId === null
+    ? i128(e.amount)
+    : map({ amount: i128(e.amount), to_muxed_id: u64(e.toMuxedId) });
+
+function isWanted(e: PoolEvent, { contractIds, topics }: TopicFilter): boolean {
+  const own = topicsOf(e).map((topic) => topic.toXdr('base64'));
+  const fits = (pattern: string[]) =>
+    pattern.every((segment, i) => ['*', '**', own[i]].includes(segment)) &&
+    (pattern.at(-1) === '**' || pattern.length === own.length);
+  return (
+    (!contractIds?.length || contractIds.includes(e.token)) &&
+    (!topics?.length || topics.some(fits))
+  );
+}
+
+function rawEvent(e: PoolEvent): object {
   return {
     id: e.id,
     type: 'contract',
@@ -316,8 +386,8 @@ function rawEvent(e: PoolEvent): object {
     ledgerClosedAt: e.closedAt.toISOString(),
     contractId: e.token,
     txHash: e.txHash,
-    topic: topics.map((topic) => topic.toXdr('base64')),
-    value: value.toXdr('base64'),
+    topic: topicsOf(e).map((topic) => topic.toXdr('base64')),
+    value: dataOf(e).toXdr('base64'),
   };
 }
 
@@ -369,9 +439,9 @@ function archival(minTemporaryTtl: number): xdr.LedgerEntryData {
   );
 }
 
-/** Of a transaction in which the account spent nonces. */
-function meta(account: string, nonces: bigint[]): string {
-  const changes = nonces.map((nonce) =>
+/** What spending nonces changes. */
+function spending(account: string, nonces: bigint[]): xdr.LedgerEntryChange[] {
+  return nonces.map((nonce) =>
     xdr.LedgerEntryChange.ledgerEntryCreated(
       new xdr.LedgerEntry({
         lastModifiedLedgerSeq: 1,
@@ -383,17 +453,4 @@ function meta(account: string, nonces: bigint[]): string {
       } as never),
     ),
   );
-  return xdr.TransactionMeta.v4(
-    new xdr.TransactionMetaV4({
-      ext: xdr.ExtensionPoint.v0(),
-      txChangesBefore: [],
-      operations: [
-        new xdr.OperationMetaV2({ ext: xdr.ExtensionPoint.v0(), changes, events: [] } as never),
-      ],
-      txChangesAfter: [],
-      sorobanMeta: null,
-      events: [],
-      diagnosticEvents: [],
-    } as never),
-  ).toXdr('base64');
 }

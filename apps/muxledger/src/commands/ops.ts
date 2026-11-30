@@ -3,6 +3,7 @@ import {
   adjust,
   audit,
   type BookedEvent,
+  bookAsPayout,
   booksDigest,
   checkInvariants,
   comparedThrough,
@@ -14,6 +15,7 @@ import {
   latestReconciliations,
   listAssets,
   listBookings,
+  listDebts,
   listTenants,
   listUnexpectedOutflows,
   MAX_APART,
@@ -33,6 +35,8 @@ import { Reconciler } from '@muxledger/reconciler';
 import {
   closeTime,
   decodeTokenEvent,
+  type EventSource,
+  EventWindowExpiredError,
   findEvent,
   LedgerMetaSource,
   RpcEventSource,
@@ -94,12 +98,7 @@ export const reconcile: Command = async (argv) => {
   const { args } = parse(argv, {}, ['tenant']);
   // The one that the service asks. Another opinion would overrule it.
   const { rpc, networkPassphrase } = await connect('reconcile');
-  const older = archiveOf({
-    reconcile: read(process.env, 'RECONCILE_RPC_URL'),
-    backfill: read(process.env, 'BACKFILL_RPC_URL'),
-    reconcileBackfill: read(process.env, 'RECONCILE_BACKFILL_RPC_URL'),
-  });
-  const archive = older && new LedgerMetaSource({ rpc: (await connect(older)).rpc });
+  const archive = await archiveSource();
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const reconciler = new Reconciler({
@@ -162,6 +161,7 @@ export const rewind: Command = async (argv) => {
         `the RPC only has ledgers from ${oldestLedger}; set BACKFILL_RPC_URL to read earlier ones`,
       );
     }
+    const compared = (await (await connect('reconcile')).rpc.getHealth()).oldestLedger;
     const { ledgerSeq } = await getCursor(db, tenant.id, 'main');
     // Whatever has been claimed before, this is where the chain is.
     const tip = await chainTip();
@@ -178,7 +178,16 @@ export const rewind: Command = async (argv) => {
       return ok;
     });
     if (!moved) throw new UsageError(`ingestion is at ledger ${ledgerSeq}, not past ${toLedger}`);
-    print({ from_ledger: ledgerSeq, to_ledger: toLedger });
+    print({
+      from_ledger: ledgerSeq,
+      to_ledger: toLedger,
+      ...(toLedger + 1 < compared &&
+        !archiveUse() && {
+          note:
+            `RECONCILE_RPC_URL has events only from ledger ${compared}; payouts wait until those ` +
+            'before were accepted (event accept), or compared with RECONCILE_BACKFILL_RPC_URL',
+        }),
+    });
   });
 };
 
@@ -200,6 +209,19 @@ async function chainTip(): Promise<number> {
   return Math.max(live, other);
 }
 
+const archiveUse = () =>
+  archiveOf({
+    reconcile: read(process.env, 'RECONCILE_RPC_URL'),
+    backfill: read(process.env, 'BACKFILL_RPC_URL'),
+    reconcileBackfill: read(process.env, 'RECONCILE_BACKFILL_RPC_URL'),
+  });
+
+/** Where the reconciler looks for what its RPC has no more. */
+async function archiveSource(): Promise<LedgerMetaSource | null> {
+  const use = archiveUse();
+  return use && new LedgerMetaSource({ rpc: (await connect(use)).rpc });
+}
+
 /** What the chain has in the place of an event that was booked. */
 async function lookUp(
   tenant: Tenant,
@@ -214,9 +236,19 @@ async function lookUp(
     }
     return 'nothing'; // that ledger has not come yet
   }
-  const found = await findEvent(rpc, tenant.account, {
-    id: booked.eventId,
-    token: booked.token,
+  let source: EventSource = new RpcEventSource({ rpc });
+  const find = () => findEvent(source, tenant.account, { id: booked.eventId, token: booked.token });
+  const found = await find().catch(async (error: unknown) => {
+    if (!(error instanceof EventWindowExpiredError)) throw error;
+    const archive = await archiveSource();
+    if (!archive) {
+      throw new UsageError(
+        `RECONCILE_RPC_URL does not have ledger ${booked.ledger} any more; set ` +
+          'RECONCILE_BACKFILL_RPC_URL, or look it up on an explorer, and say --unverified yes',
+      );
+    }
+    source = archive;
+    return find();
   });
   if (!found) return 'nothing';
   const decoded = decodeTokenEvent(found.topics, found.data);
@@ -230,7 +262,6 @@ async function lookUp(
     decoded.event.toMuxedId === booked.toMuxedId;
   if (!same) return 'other';
   if (booked.direction === 'in' || !booked.spentNonces) return 'same';
-  const source = new RpcEventSource({ rpc });
   const nonces = await source.spentNonces(booked.txHash, booked.ledger, tenant.account);
   const set = (list: bigint[]) => [...new Set(list)].sort().join();
   return nonces && set(nonces) !== set(booked.spentNonces) ? 'other_nonces' : 'same';
@@ -272,26 +303,14 @@ export const eventVoid: Command = async (argv) => {
         );
       }
     }
-    const payout = booked.withdrawalId
-      ? await readNonce(
-          (await connect('reconcile')).rpc,
-          tenant.account,
-          (await getWithdrawal(db, tenant.id, booked.withdrawalId)).nonce,
-        )
-      : undefined;
-    if (payout?.spent) {
-      notes.push('the chain says that this payout was made: do not give its amount back');
-    }
     const moved = await db.tx((tx) =>
-      voidEvent(tx, tenant.id, {
-        eventId,
-        direction,
-        reason,
-        actor: operator(),
-        signatureLedgers: signatureLedgers(),
-        ...(payout && { payout }),
-      }),
+      voidEvent(tx, tenant.id, { eventId, direction, reason, actor: operator() }),
     );
+    if (moved.madeIn) {
+      notes.push(`its payout was made in event ${moved.madeIn}, which is booked as that now`);
+    } else if (moved.reopened) {
+      notes.push('its payout is open again: it is paid, or fails, as if it had never been said');
+    }
     if (moved.unfunded.length > 0) {
       notes.push(
         'these payouts are not made any more; cancel them with withdrawal fail, those that are ' +
@@ -303,6 +322,7 @@ export const eventVoid: Command = async (argv) => {
       taken_from_customer: moved.fromCustomer,
       moved_to_suspense: moved.suspense,
       ...(moved.unfunded.length > 0 && { payouts_without_money: moved.unfunded }),
+      ...(moved.reopened && { reopened: moved.reopened }),
       ...(notes.length > 0 && { notes }),
     });
   });
@@ -310,17 +330,25 @@ export const eventVoid: Command = async (argv) => {
 
 /** Takes back that an event was undone, if the chain has it after all. */
 export const eventReinstate: Command = async (argv) => {
-  const { options, args } = parse(argv, { direction: {}, reason: {} }, ['tenant', 'event-id']);
+  const { options, args } = parse(
+    argv,
+    { direction: {}, reason: {}, unverified: { default: 'no' } },
+    ['tenant', 'event-id'],
+  );
   const direction = parseDirection(options.direction);
   const eventId = args['event-id'];
   await withDatabase(async (db) => {
     const tenant = await findTenant(db, args.tenant);
     const bookings = await listBookings(db, tenant.id, eventId, direction);
     if (bookings.length === 0) throw new UsageError('no such event');
-    // It may have been undone more than once, and only one of them was right.
+    // It may have been undone more than once, and only one of them was right. (The last, says
+    // whoever has not asked.)
     let right: BookedEvent | undefined;
     for (const booked of bookings) {
-      right ??= (await lookUp(tenant, booked)) === 'same' ? booked : undefined;
+      right ??=
+        options.unverified === 'yes' || (await lookUp(tenant, booked)) === 'same'
+          ? booked
+          : undefined;
     }
     if (!right) throw new UsageError('the chain does not have this event as it was booked');
     const { row } = right;
@@ -335,6 +363,39 @@ export const eventReinstate: Command = async (argv) => {
     );
     print({ event_id: eventId, note: `rewind to ledger ${ledger - 1} to book it` });
   });
+};
+
+/**
+ * Books money that left as the payout that it was, if the chain has it. It was not recognised
+ * when it was read.
+ */
+export const eventSettle: Command = async (argv) => {
+  const { options, args } = parse(argv, { reason: {}, unverified: { default: 'no' } }, [
+    'tenant',
+    'event-id',
+  ]);
+  const eventId = args['event-id'];
+  const { reason } = options;
+  await withDatabase(async (db) => {
+    const tenant = await findTenant(db, args.tenant);
+    const booked = await getBookedEvent(db, tenant.id, eventId, 'out');
+    if (!booked) throw new UsageError('no such event');
+    if (options.unverified !== 'yes' && (await lookUp(tenant, booked)) !== 'same') {
+      throw new UsageError('the chain does not have this event as it was booked');
+    }
+    const payout = await db.tx((tx) =>
+      bookAsPayout(tx, tenant.id, { eventId, reason, actor: operator() }),
+    );
+    print({ event_id: eventId, settled: payout });
+  });
+};
+
+/** Who owes what they had spent of deposits that were undone. */
+export const eventOwed: Command = async (argv) => {
+  const { args } = parse(argv, {}, ['tenant']);
+  await withDatabase(async (db) =>
+    print(await listDebts(db, (await findTenant(db, args.tenant)).id)),
+  );
 };
 
 /**
@@ -370,6 +431,10 @@ export const outflows: Command = async (argv) => {
   });
 };
 
+const wasMadeIn = (eventId: string) =>
+  `this payout was made, in event ${eventId}, which is booked as something else; ` +
+  `to book it as what it is: event settle <tenant> ${eventId}`;
+
 /** Gives up on a payout that was never signed, releasing its hold. */
 export const withdrawalFail: Command = async (argv) => {
   const { options, args } = parse(argv, { reason: {} }, ['tenant', 'withdrawal-id']);
@@ -381,12 +446,9 @@ export const withdrawalFail: Command = async (argv) => {
     const { rpc } = await connect('reconcile');
     const { spent, ledger } = await readNonce(rpc, tenant.account, withdrawal.nonce);
     const elsewhere = await spentElsewhere(db, withdrawal);
-    if (withdrawal.status === 'pending' && elsewhere === 'fits') {
-      const paid = await spentBy(db, tenant.id, withdrawal.nonce);
-      throw new UsageError(
-        `this payout was made, in ${paid?.tx_hash}, before it was known here; to book it as what ` +
-          `it is: event void ${paid?.event_id} --direction out --unverified yes, event reinstate, rewind`,
-      );
+    const open = ['pending', 'submitted'].includes(withdrawal.status);
+    if (open && typeof elsewhere === 'object' && 'fits' in elsewhere) {
+      throw new UsageError(wasMadeIn(elsewhere.fits));
     }
     if (withdrawal.status === 'pending' && spent && elsewhere === 'no') {
       throw new UsageError(
@@ -462,6 +524,15 @@ export const withdrawalUnpaid: Command = async (argv) => {
         'its signature is written off; it will be paid, or cancel it with withdrawal fail',
       );
     }
+    if (typeof result === 'object' && 'madeIn' in result) {
+      throw new UsageError(wasMadeIn(result.madeIn));
+    }
+    if (typeof result === 'object' && 'spentIn' in result) {
+      throw new UsageError(
+        `its signature was used in event ${result.spentIn}, which is not explained; ` +
+          `find out what it was, then add --despite ${result.spentIn}`,
+      );
+    }
     if (typeof result === 'object') {
       throw new UsageError(
         `event ${result.fits} took the same amount to the same place and is not explained; ` +
@@ -527,6 +598,18 @@ export const doctor: Command = async (argv) => {
     );
   }
 
+  for (const [one, other, names] of [
+    [config.reconcileRpcUrl, config.rpcUrl, 'RECONCILE_RPC_URL and STELLAR_RPC_URL'],
+    [
+      config.reconcileBackfillRpcUrl,
+      config.backfillRpcUrl,
+      'RECONCILE_BACKFILL_RPC_URL and BACKFILL_RPC_URL',
+    ],
+  ]) {
+    if (one && one === other) {
+      print(`  note  ${names} are the same: whoever is wrong is asked whether they are`);
+    }
+  }
   if (config.reconcileRpcUrl && config.backfillRpcUrl && !config.reconcileBackfillRpcUrl) {
     print(
       '  note  reconcile backfill: RECONCILE_BACKFILL_RPC_URL is not set; events from before the window of RECONCILE_RPC_URL will have to be compared by hand',

@@ -9,12 +9,15 @@ import {
   closeDeadAttempt,
   comparedThrough,
   correctOpening,
+  countAttempts,
   customerBalances,
   type Database,
   failWithdrawal,
+  lastAttempt,
   leaseWithdrawals,
   ledgerTotalAt,
   listSuspense,
+  liveAttempt,
   recordReconciliation,
   reinstateEvent,
   requestWithdrawal,
@@ -48,21 +51,9 @@ const balanceOf = async (b: Books, id: string) =>
 const totals = (b: Books) => assetTotals(db, b.tenant.id, b.asset.id);
 const move = (b: Books, from: string, to: string, amount: bigint) =>
   db.tx((tx) => transfer(tx, b.tenant.id, { from, to, asset: b.asset.id, amount }));
-/** The chain, at its tip, has not seen the nonce of a payout. */
-const undo = (
-  b: Books,
-  eventId: string,
-  direction: 'in' | 'out' = 'in',
-  payout: { spent: boolean; ledger: number } | null = { spent: false, ledger: b.ledger },
-) =>
+const undo = (b: Books, eventId: string, direction: 'in' | 'out' = 'in') =>
   db.tx((tx) =>
-    voidEvent(tx, b.tenant.id, {
-      eventId,
-      direction,
-      reason: 'INC-20',
-      actor: 'cli:ops',
-      ...(payout && { payout }),
-    }),
+    voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-20', actor: 'cli:ops' }),
   );
 const mismatch = async (b: Books, onChain: bigint) =>
   (await recordReconciliation(db, b.asset, { onChain, ledgerSeq: b.ledger })).status;
@@ -110,8 +101,20 @@ describe('an event that never happened', () => {
     const invented = await b.deposit(c, 40n);
     const stray = await b.deposit(null, 7n);
     expect(await mismatch(b, 100n)).toBe('mismatch');
-    expect(await undo(b, invented.id)).toEqual({ fromCustomer: 40n, suspense: 0n, unfunded: [] });
-    expect(await undo(b, stray.id)).toEqual({ fromCustomer: 0n, suspense: -7n, unfunded: [] });
+    expect(await undo(b, invented.id)).toEqual({
+      fromCustomer: 40n,
+      suspense: 0n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
+    expect(await undo(b, stray.id)).toEqual({
+      fromCustomer: 0n,
+      suspense: -7n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     expect(await mismatch(b, 100n)).toBe('ok');
     expect(await balanceOf(b, c.id)).toBe(100n);
     expect(await totals(b)).toMatchObject({ suspense: 0n, world: -100n });
@@ -143,6 +146,8 @@ describe('an event that never happened', () => {
       fromCustomer: 25n,
       suspense: -75n,
       unfunded: [queued.id, signed.id],
+      reopened: null,
+      madeIn: null,
     });
     expect(await balances(b, c)).toMatchObject({ balance: 15n, held: 15n, available: 0n });
     await expect(b.attempt(queued)).rejects.toThrow('attempt refused');
@@ -178,32 +183,115 @@ describe('an event that never happened', () => {
 
     await b.resume();
     const w = await b.withdraw(c, 40n, { fee: 2n });
-    const attempt = await b.attempt(w);
+    const attempt = await b.attempt(w, 15);
     const lie = b.payoutEvent(w, attempt.nonce);
     await b.ingest([lie]);
-    // It may happen yet, as long as its signature is valid. Ingestion does not decide that.
-    await expect(undo(b, lie.id, 'out', null)).rejects.toThrow('was not asked');
-    await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
-    b.ledger = attempt.expirationLedger - 1;
-    await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
-    b.ledger = lie.ledger + 59;
-    await expect(undo(b, lie.id, 'out')).rejects.toThrow('can still be made until ledger');
-    b.ledger += 1;
-    // The payout was booked. The money turns up in suspense, for whoever makes it good.
-    expect(await undo(b, lie.id, 'out')).toMatchObject({ fromCustomer: 0n, suspense: 40n });
+    expect(await balances(b, c)).toMatchObject({ balance: 58n, held: 0n });
+    // It may happen yet. So it is what it was before: signed, with its money held.
+    expect(await undo(b, lie.id, 'out')).toEqual({
+      fromCustomer: 0n,
+      suspense: 0n,
+      unfunded: [],
+      reopened: w.id,
+      madeIn: null,
+    });
+    expect(await b.reload(w)).toMatchObject({ status: 'submitted', settledLedger: null });
+    expect(await liveAttempt(db, w.id)).toMatchObject({ id: attempt.id, state: 'live' });
+    expect(await balances(b, c)).toMatchObject({ balance: 100n, held: 42n, available: 58n });
+    expect(await totals(b)).toMatchObject({ suspense: 0n, fees: 0n, world: -100n });
+    await expect(undo(b, lie.id, 'out')).rejects.toThrow('undone before');
+    expect(await b.fail(w)).toBe('not_pending');
+
+    // It does happen, as a payout that was never told of before. The business hears it again.
+    const real = b.payoutEvent(w, attempt.nonce);
+    expect(await b.ingest([real])).toEqual(['settled']);
+    expect(await b.reload(w)).toMatchObject({ status: 'confirmed', txHash: real.txHash });
+    expect(await balances(b, c)).toMatchObject({ balance: 58n, held: 0n });
+    expect(await totals(b)).toMatchObject({ suspense: 0n, fees: 2n, world: -60n });
+    const told = (await b.outbox()).filter((o) => o.data['withdrawal_id'] === w.id);
+    expect(told.map((o) => `${o.type} ${o.data['tx_hash']}`)).toEqual([
+      `withdrawal.confirmed ${lie.txHash}`,
+      `event.voided ${lie.txHash}`,
+      `withdrawal.confirmed ${real.txHash}`,
+    ]);
+    expect(told[1]!.data).toMatchObject({ reopened: true, direction: 'out' });
+
+    // Undone a second time, it expires, and is not made.
+    expect(await undo(b, real.id, 'out')).toMatchObject({ reopened: w.id });
+    b.ledger = attempt.expirationLedger;
+    await b.ingest([], b.ledger);
     expect(await mismatch(b, 100n)).toBe('ok');
+    await b.compared();
+    await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: b.ledger }));
+    expect(await b.fail(w, 'cancelled')).toBe('failed');
+    expect(await balances(b, c)).toMatchObject({ balance: 100n, held: 0n });
+    await expect(undo(b, real.id, 'out')).rejects.toThrow('undone before');
+  });
+
+  it('opens a payout again that was never signed here, and whose fee was given away', async () => {
+    const b = await Books.create(db);
+    const [c, friend] = [await b.customer(), await b.customer()];
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n, { fee: 9n });
+    const lie = b.payoutEvent(w, w.nonce);
+    await b.ingest([lie]);
     await db.tx((tx) =>
-      adjust(tx, b.tenant.id, {
-        asset: 'USDC',
-        from: SUSPENSE,
-        to: c.id,
-        amount: 40n,
-        reason: 'INC-20',
-        actor: 'cli:ops',
-      }),
+      transfer(tx, b.tenant.id, { from: 'fees', to: friend.id, asset: b.asset.id, amount: 7n }),
     );
-    expect(await balanceOf(b, c.id)).toBe(98n);
-    expect(await checkInvariants(db, b.tenant.id)).toEqual([]);
+    expect(await undo(b, lie.id, 'out')).toEqual({
+      fromCustomer: 0n,
+      suspense: -7n,
+      unfunded: [],
+      reopened: w.id,
+      madeIn: null,
+    });
+    expect((await b.reload(w)).status).toBe('pending');
+    expect(await liveAttempt(db, w.id)).toBeNull();
+    expect(await balances(b, c)).toMatchObject({ balance: 100n, held: 49n });
+    expect(await totals(b)).toMatchObject({ suspense: -7n, fees: 0n });
+    // What was only inferred was no try.
+    expect(await countAttempts(db, w.id)).toBe(0);
+    expect(await lastAttempt(db, w.id)).toBeNull();
+    const attempt = await b.attempt(w);
+    expect(await b.ingest([b.payoutEvent(w, attempt.nonce)])).toEqual(['settled']);
+    expect(await totals(b)).toMatchObject({ suspense: -7n, fees: 9n });
+  });
+
+  it('is nothing that services could do with a payout', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const w = await b.withdraw(c, 40n);
+    const attempt = await b.attempt(w);
+    const paid = b.payoutEvent(w, attempt.nonce);
+    await b.ingest([paid]);
+    const set = {
+      withdrawals: `UPDATE withdrawals SET status = 'submitted', tx_hash = NULL,
+                           settled_ledger = NULL WHERE id = '${w.id}'`,
+      attempts: `UPDATE withdrawal_attempts SET state = 'live' WHERE id = '${attempt.id}'`,
+    };
+    for (const role of ['api', 'ingestor', 'withdrawals', 'reconciler'] as const) {
+      for (const sql of Object.values(set)) {
+        await expect(as(role).query(sql), role).rejects.toThrow(
+          /permission denied|already|from here/,
+        );
+      }
+    }
+    // Nor anybody, as long as it is settled.
+    await expect(db.query(set.withdrawals)).rejects.toThrow('is already confirmed');
+    await expect(db.query(set.attempts)).rejects.toThrow('is already landed');
+    for (const change of [`settled_ledger = 5`, `tx_hash = 'x'`]) {
+      await expect(
+        db.query(`UPDATE withdrawals SET ${change} WHERE id = $1`, [w.id]),
+      ).rejects.toThrow('terms cannot change');
+    }
+    // And whoever says that it was not made, opens it again.
+    await expect(
+      db.query(`UPDATE chain_events SET status = 'void' WHERE event_id = $1 AND tenant_id = $2`, [
+        paid.id,
+        b.tenant.id,
+      ]),
+    ).rejects.toThrow('is not open again');
   });
 
   it('makes room for what really happened there', async () => {
@@ -426,7 +514,13 @@ describe('an event that never happened', () => {
       await new Promise((resolve) => setTimeout(resolve, 300)); // it is about to commit
       return requested;
     });
-    expect(await voided).toEqual({ fromCustomer: 0n, suspense: -100n, unfunded: [w.id] });
+    expect(await voided).toEqual({
+      fromCustomer: 0n,
+      suspense: -100n,
+      unfunded: [w.id],
+      reopened: null,
+      madeIn: null,
+    });
     await expect(b.attempt(w)).rejects.toThrow('attempt refused');
     expect(await b.fail(w)).toBe('failed');
     expect(await balanceOf(b, c.id)).toBe(0n);
@@ -446,6 +540,8 @@ describe('an event that never happened', () => {
       fromCustomer: 10n,
       suspense: -90n,
       unfunded: [second.id, w.id],
+      reopened: null,
+      madeIn: null,
     });
     // Its signature dies, and the books are right again.
     b.ledger = attempt.expirationLedger;
@@ -465,6 +561,10 @@ describe('an event that never happened', () => {
       }),
     );
     expect(await again).toBeNull();
+    // What was spent of it stopped all payouts, until somebody insists.
+    expect(await sendingStopped(db, w.id)).toBe('payouts are paused');
+    expect((await b.tenantNow()).withdrawalsPausedReason).toContain('90 of it had been spent');
+    expect(await b.resume({ despiteShortfall: true })).toBe(true);
     expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
     const leased = await leaseWithdrawals(db, { limit: 100, leaseSeconds: 1 });
     expect(leased.map((x) => x.id)).not.toContain(w.id);

@@ -617,8 +617,9 @@ export async function rewindCursor(
  * RPC had claimed ledgers to come, and has been put right, they do not wait for those.
  */
 export async function capRequestedLedgers(tx: Tx, tenantId: string): Promise<void> {
+  // The database says how long they have to wait.
   await tx.query(
-    `UPDATE withdrawals w SET requested_ledger = m.ledger
+    `UPDATE withdrawals w SET requested_ledger = 0
        FROM (SELECT a.id, GREATEST(c.latest_ledger, a.opening_ledger, last_movement(a.id)) AS ledger
                FROM assets a
                JOIN ingest_cursor c ON c.tenant_id = a.tenant_id AND c.stream = 'main'

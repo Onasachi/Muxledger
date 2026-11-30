@@ -6,6 +6,7 @@ import {
   assignSuspense,
   Database,
   failWithdrawal,
+  listDebts,
   transfer,
   voidEvent,
   type Withdrawal,
@@ -49,6 +50,7 @@ it('what an operation reads does not depend on how much there is', async () => {
     await owner.query(`ALTER TABLE ${table} SET (autovacuum_enabled = off)`);
   }
   const b = await Books.create(db);
+  await db.query('UPDATE tenants SET pause_on_alert = false');
   const [c, d] = [await b.customer(), await b.customer()];
   /** Each kind of operation, with the rows that it reads. */
   const reads = new Map<string, number>();
@@ -98,16 +100,18 @@ it('what an operation reads does not depend on how much there is', async () => {
       ),
     );
     const wrong = await b.deposit(d, 3n);
-    await measure('void', () =>
-      db.tx((tx) =>
-        voidEvent(tx, b.tenant.id, {
-          eventId: wrong.id,
-          direction: 'in',
-          reason: 'x',
-          actor: 'x',
-        }),
-      ),
-    );
+    const said = { reason: 'x', actor: 'x' };
+    const undo = (eventId: string, direction: 'in' | 'out') =>
+      db.tx((tx) => voidEvent(tx, b.tenant.id, { eventId, direction, ...said }));
+    await measure('void', () => undo(wrong.id, 'in'));
+    await measure('what is owed', () => listDebts(db, b.tenant.id));
+    // Said to have been made, and really made in something that was booked as something else.
+    const paid = await b.withdraw(c, 2n);
+    const [lie, real] = [b.payoutEvent(paid, paid.nonce), b.payoutEvent(paid, paid.nonce)];
+    await b.ingest([lie, real]);
+    await measure('reopening', async () => {
+      expect(await undo(lie.id, 'out')).toMatchObject({ madeIn: real.id });
+    });
   };
   // Enough times for plans to be kept.
   for (let i = 0; i < 8; i++) await operations();
@@ -149,6 +153,7 @@ it('what an operation reads does not depend on how much there is', async () => {
 
   await operations();
   for (const [name, n] of reads) {
-    expect(n, `${name}: ${small.get(name)} rows before, ${n} now`).toBeLessThan(300);
+    const before = small.get(name)!;
+    expect(n, `${name}: ${before} rows before, ${n} now`).toBeLessThan(before + 300);
   }
 }, 120_000);

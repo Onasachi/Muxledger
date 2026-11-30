@@ -173,12 +173,11 @@ export class RpcEventSource implements EventSource {
 
 /** An event of an account's balance, by its ID, or null if its ledger does not have it. */
 export async function findEvent(
-  rpc: RpcClient,
+  source: EventSource,
   account: string,
   event: { id: string; token: string },
 ): Promise<ContractEvent | null> {
   const { ledger } = parseEventId(event.id);
-  const source = new RpcEventSource({ rpc });
   const filters = balanceEventFilters(account, [event.token]);
   for (let cursor = endOfLedgerCursor(ledger - 1); ; ) {
     const page = await source.read(cursor, filters);

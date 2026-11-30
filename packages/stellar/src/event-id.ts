@@ -52,6 +52,11 @@ export function endOfLedgerCursor(ledger: number): string {
   return formatEventId({ ledger, tx: TX_MAX, op: OP_MAX, event: EVENT_MAX });
 }
 
+/** Comes before every event of a ledger, and after every one of the ledger before, as text. */
+export function startOfLedger(ledger: number): string {
+  return (BigInt(ledger) << 32n).toString().padStart(19, '0');
+}
+
 /**
  * The last ledger that a cursor fully covers.
  *

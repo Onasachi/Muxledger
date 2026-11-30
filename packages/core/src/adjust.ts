@@ -5,6 +5,7 @@ import type { Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { derivedUuid, uuid } from './ids.js';
 import { type AccountKind, accountId, lockAvailable, post } from './ledger.js';
+import { repay } from './repayments.js';
 import { FEES, insufficient } from './transfers.js';
 
 export const SUSPENSE = 'suspense';
@@ -30,7 +31,7 @@ export async function adjust(
     /** Done once, however often it is asked for. */
     key?: string;
   },
-): Promise<{ txnId: string; repeated: boolean }> {
+): Promise<{ txnId: string; repeated: boolean; repaid: bigint }> {
   if (params.from === params.to) {
     throw new LedgerError('invalid_request', 'both sides are the same account');
   }
@@ -51,15 +52,21 @@ export async function adjust(
   ]);
 
   const txnId = params.key === undefined ? uuid() : derivedUuid(tenantId, 'adjust', params.key);
-  const { rows: before } = await tx.query<{ account_id: string; amount: string }>(
-    `SELECT account_id, amount FROM ledger_entries WHERE ref_type = 'adjustment' AND ref_id = $1`,
-    [txnId],
+  const what = {
+    asset: asset.code,
+    from: params.from,
+    to: params.to,
+    amount: params.amount.toString(),
+  };
+  const { rows: before } = await tx.query<{ same: boolean; repaid: string | null }>(
+    `SELECT detail @> $2::jsonb AS same, detail ->> 'repaid' AS repaid FROM audit_log
+      WHERE action = 'ledger.adjusted' AND target = $1`,
+    [txnId, JSON.stringify(what)],
   );
+  if (before[0]?.same) {
+    return { txnId, repeated: true, repaid: BigInt(before[0].repaid ?? 0) };
+  }
   if (before.length > 0) {
-    const on = (account: string) => before.find((e) => e.account_id === account)?.amount;
-    if (on(source) === `-${params.amount}` && on(target) === `${params.amount}`) {
-      return { txnId, repeated: true };
-    }
     throw new LedgerError('invalid_request', 'this key was used for something else');
   }
 
@@ -75,29 +82,42 @@ export async function adjust(
   }
   if (available < params.amount) throw insufficient(available);
 
-  await post(tx, {
-    tenantId,
-    txnId,
-    reason: 'adjust',
-    refType: 'adjustment',
-    refId: txnId,
-    note: params.reason,
-    legs: [
-      { account: source, amount: -params.amount },
-      { account: target, amount: params.amount },
-    ],
-  });
+  // Whoever owes something pays that back first.
+  const repaid =
+    params.to === SUSPENSE && params.from !== FEES
+      ? await repay(tx, {
+          tenantId,
+          assetId: asset.id,
+          customerId: params.from,
+          account: source,
+          suspense: target,
+          most: params.amount,
+        })
+      : 0n;
+  const amount = params.amount - repaid;
+  if (amount > 0n) {
+    await post(tx, {
+      tenantId,
+      txnId,
+      reason: 'adjust',
+      refType: 'adjustment',
+      refId: txnId,
+      note: params.reason,
+      legs: [
+        { account: source, amount: -amount },
+        { account: target, amount },
+      ],
+    });
+  }
   await audit(tx, tenantId, {
     actor: params.actor,
     action: 'ledger.adjusted',
     target: txnId,
     detail: {
-      asset: asset.code,
-      from: params.from,
-      to: params.to,
-      amount: params.amount.toString(),
+      ...what,
       reason: params.reason,
+      ...(repaid > 0n && { repaid: repaid.toString() }),
     },
   });
-  return { txnId, repeated: false };
+  return { txnId, repeated: false, repaid };
 }

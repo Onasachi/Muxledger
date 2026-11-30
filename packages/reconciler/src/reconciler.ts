@@ -70,6 +70,11 @@ export type ReconcileResult =
 /** A chain that has not moved for so long is an RPC that is stuck. */
 const MAX_AGE_MS = 120_000;
 
+/** Transactions that are asked for at the same time. */
+const AT_ONCE = 10;
+/** An answer may turn out to have been wrong. */
+const NONCES_KNOWN_MS = 600_000;
+
 /** More than a ledger can have. */
 const MANY_EVENTS = 50_000;
 
@@ -87,6 +92,8 @@ export class Reconciler {
   readonly #o: ReconcilerOptions;
   readonly #concurrency: number;
   readonly #events: EventSource;
+  /** As long as something differs, the same events are looked at again and again. */
+  readonly #nonces = new Map<string, { at: number; nonces: bigint[] }>();
 
   constructor(options: ReconcilerOptions) {
     this.#o = options;
@@ -274,13 +281,17 @@ export class Reconciler {
       }
       // (An RPC that repeats itself says nothing new about ledgers that were compared.)
       const fresh = page.events.filter((event) => event.ledger > from);
-      for (const event of fresh) {
-        const understood = await this.#understand(account, asset, event, source, deadline, signal);
-        if (!understood) {
-          const unknown = `the RPC does not have transaction ${event.txHash} of ledger ${event.ledger}, so what it spent cannot be compared`;
+      for (let at = 0; at < fresh.length; at += AT_ONCE) {
+        const some = fresh.slice(at, at + AT_ONCE);
+        const understood = await Promise.all(
+          some.map((event) => this.#understand(account, asset, event, source, deadline, signal)),
+        );
+        const missing = some[understood.indexOf(null)];
+        if (missing) {
+          const unknown = `the RPC does not have transaction ${missing.txHash} of ledger ${missing.ledger}, so what it spent cannot be compared`;
           return { differences: [], unknown };
         }
-        seen.push(...understood);
+        seen.push(...understood.flatMap((movements) => movements ?? []));
       }
       cursor = page.cursor;
       const upTo = Math.min(page.scannedThrough, through);
@@ -333,19 +344,41 @@ export class Reconciler {
     }
     let spentNonces: bigint[] | null = null;
     if (decoded.event.from === account) {
-      for (;;) {
-        spentNonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
-        // (Events can be there a little before their transactions.)
-        if (spentNonces || Date.now() >= deadline) break;
-        await sleep(200, signal);
-      }
-      spentNonces ??=
-        (await this.#o.archive
-          ?.spentNonces(event.txHash, event.ledger, account, signal)
-          .catch(() => null)) ?? null;
+      spentNonces = await this.#spentNonces(account, event, source, deadline, signal);
       if (!spentNonces) return null;
     }
     return movements(account, { ...event, ...decoded.event, spentNonces });
+  }
+
+  async #spentNonces(
+    account: string,
+    event: ContractEvent,
+    source: EventSource,
+    deadline: number,
+    signal?: AbortSignal,
+  ): Promise<bigint[] | null> {
+    // (One transaction can pay out of several pools.)
+    const key = `${account}/${event.txHash}`;
+    const known = this.#nonces.get(key);
+    if (known && Date.now() - known.at < NONCES_KNOWN_MS) return known.nonces;
+    let nonces: bigint[] | null;
+    for (;;) {
+      nonces = await source.spentNonces(event.txHash, event.ledger, account, signal);
+      // (Events can be there a little before their transactions.)
+      if (nonces || Date.now() >= deadline) break;
+      await sleep(200, signal);
+    }
+    nonces ??=
+      (await this.#o.archive
+        ?.spentNonces(event.txHash, event.ledger, account, signal)
+        .catch(() => null)) ?? null;
+    if (!nonces) return null;
+    for (const oldest of this.#nonces.keys()) {
+      if (this.#nonces.size < 5_000) break;
+      this.#nonces.delete(oldest);
+    }
+    this.#nonces.set(key, { at: Date.now(), nonces });
+    return nonces;
   }
 
   /** Why a balance of this ledger is too old to prove anything, if it is. */

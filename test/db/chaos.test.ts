@@ -1,7 +1,8 @@
 /**
- * One RPC lies now and then, and an operator corrects things in any order, rightly or wrongly. In
- * the end everybody is honest. Whatever happened: `verify` has nothing to say, nobody has been
- * paid twice, and the commands that there are lead back to books that equal the chain.
+ * One RPC lies now and then, and an operator corrects things in any order, rightly or wrongly. The
+ * chain forgets after a while which payouts were made. In the end everybody is honest. Whatever
+ * happened: `verify` has nothing to say, nothing is paid twice, or paid and given back, the
+ * commands that there are lead back to books that equal the chain, and no payout is stuck.
  */
 import {
   adjust,
@@ -13,6 +14,7 @@ import {
   comparedThrough,
   compareEvents,
   type Database,
+  declareUnpaid,
   eventsToCome,
   failWithdrawal,
   getCursor,
@@ -29,6 +31,7 @@ import {
   reinstateEvent,
   rewindCursor,
   setCustomerStatus,
+  spentElsewhere,
   transfer,
   voidEvent,
   type Withdrawal,
@@ -38,7 +41,7 @@ import { RpcEventSource } from '@muxledger/stellar';
 import { afterAll, beforeAll, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc } from '../helpers/fake-rpc.js';
-import { accountAddress, Books } from '../helpers/fixtures.js';
+import { accountAddress, another, Books } from '../helpers/fixtures.js';
 import { waited } from '../helpers/two-rpcs.js';
 
 let db: Database;
@@ -56,6 +59,8 @@ const STEPS = Number(process.env['CHAOS_STEPS'] ?? 60);
 const SEED = Number(process.env['CHAOS_SEED'] ?? 1);
 /** Ledgers for which a signature is valid. */
 const TTL = 10;
+/** Ledgers for which the chain knows that a nonce was spent. */
+const REMEMBERED = 130;
 
 /** The same numbers for the same seed (mulberry32). */
 function numbers(seed: number): () => number {
@@ -72,7 +77,8 @@ function numbers(seed: number): () => number {
 class Chaos {
   readonly log: string[] = [];
   readonly truth: PoolEvent[] = [];
-  readonly signed: Withdrawal[] = [];
+  /** Whatever was signed, and the last ledger in which that can land. */
+  readonly signed: { w: Withdrawal; until: number }[] = [];
   readonly rpc: FakeRpc;
   readonly ingest: Ingestor;
   onChain = 0n;
@@ -95,7 +101,10 @@ class Chaos {
     const b = await Books.create(db);
     await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
     const customers = [await b.customer(), await b.customer(), await b.customer()];
-    return new Chaos(b, customers, numbers(seed), seen);
+    const chaos = new Chaos(b, customers, numbers(seed), seen);
+    for (const { muxedId } of customers)
+      chaos.happens(b.event({ amount: 200n, toMuxedId: muxedId }));
+    return chaos;
   }
 
   n(max: number): number {
@@ -130,6 +139,33 @@ class Chaos {
 
   spent(nonce: bigint): boolean {
     return this.truth.some((e) => e.spentNonces?.includes(nonce));
+  }
+
+  /** What the chain says about that. */
+  remembers(nonce: bigint): boolean {
+    const since = this.b.ledger - REMEMBERED;
+    return this.truth.some((e) => e.ledger >= since && e.spentNonces?.includes(nonce));
+  }
+
+  /** What must not be so at any time. */
+  async twice(): Promise<string | null> {
+    const { rows } = await db.query<{ id: string; status: string }>(
+      'SELECT id, status FROM withdrawals WHERE tenant_id = $1',
+      [this.b.tenant.id],
+    );
+    for (const { id, status } of rows) {
+      const w = await getWithdrawal(db, this.b.tenant.id, id);
+      const made = this.truth.filter(
+        (e) =>
+          e.from === this.b.tenant.account &&
+          e.to === w.destinationBase &&
+          e.amount === w.amount &&
+          e.spentNonces?.includes(w.nonce),
+      ).length;
+      if (made > 1) return `payout ${id} was made ${made} times`;
+      if (made > 0 && status === 'failed') return `payout ${id} was made, and given back`;
+    }
+    return null;
   }
 
   async poll(): Promise<boolean> {
@@ -202,23 +238,8 @@ class Chaos {
 
   async undo(eventId: string, direction: 'in' | 'out') {
     const { b } = this;
-    const row = (await this.bookings()).find(
-      (r) => r.eventId === eventId && r.direction === direction && r.status !== 'void',
-    );
-    const payout = row?.withdrawalId
-      ? await getWithdrawal(db, b.tenant.id, row.withdrawalId)
-      : null;
     return this.maybe(`undo ${direction}`, () =>
-      db.tx((tx) =>
-        voidEvent(tx, b.tenant.id, {
-          eventId,
-          direction,
-          reason: 'x',
-          actor: 'x',
-          signatureLedgers: TTL,
-          ...(payout && { payout: { spent: this.spent(payout.nonce), ledger: b.ledger } }),
-        }),
-      ),
+      db.tx((tx) => voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'x', actor: 'x' })),
     );
   }
 
@@ -236,14 +257,69 @@ class Chaos {
     );
   }
 
-  async cancel(id: string): Promise<void> {
+  /** As the worker and the command do: unless the chain says that it was made. */
+  async cancel(id: string): Promise<boolean> {
     const w = await getWithdrawal(db, this.b.tenant.id, id);
-    if (this.spent(w.nonce)) return;
-    const unmade = { unspentAt: this.b.ledger, signatureLedgers: TTL };
+    const unmade =
+      typeof (await spentElsewhere(db, w)) === 'object'
+        ? 'spent_elsewhere'
+        : { unspentAt: this.b.ledger, signatureLedgers: TTL };
+    if (typeof unmade === 'object' && this.remembers(w.nonce)) return false;
     const result = await db.tx((tx) =>
       failWithdrawal(tx, id, { code: 'cancelled', message: 'x' }, unmade),
     );
     this.count(`cancel: ${typeof result === 'object' ? 'until' : result}`);
+    return result === 'failed';
+  }
+
+  async sign(id: string): Promise<void> {
+    const { b } = this;
+    const w = await getWithdrawal(db, b.tenant.id, id);
+    const until = b.ledger + TTL;
+    const attempt = await db.tx((tx) =>
+      beginAttempt(tx, {
+        withdrawal: w,
+        tip: b.ledger,
+        signedLedger: b.ledger,
+        expirationLedger: until,
+        func: 'f',
+        auth: 'a',
+      }),
+    );
+    if (attempt) this.signed.push({ w, until });
+    if (attempt && this.spent(w.nonce) && !this.remembers(w.nonce)) {
+      throw new Error(`payout ${id} was made, and is signed again`);
+    }
+    this.count(`sign: ${attempt ? 'done' : 'refused'}`);
+    this.log.push(`sign ${attempt !== null}`);
+  }
+
+  /** Some of what was signed lands, together or not. */
+  land(): void {
+    const { b } = this;
+    const ready = new Map<bigint, Withdrawal>();
+    let left = this.onChain;
+    for (const { w, until } of this.signed) {
+      const possible = until > b.ledger && !this.remembers(w.nonce) && w.amount <= left;
+      if (!possible || ready.has(w.nonce) || this.random() < 0.4) continue;
+      ready.set(w.nonce, w);
+      left -= w.amount;
+    }
+    const together = this.random() < 0.5 ? { spentNonces: [...ready.keys()] } : null;
+    let last: PoolEvent | null = null;
+    for (const w of ready.values()) {
+      last =
+        together && last
+          ? { ...another(last), to: w.destinationBase, amount: w.amount }
+          : b.payoutEvent(w, w.nonce, together ?? {});
+      this.happens(last);
+      this.count('paid');
+    }
+    this.log.push(`land ${ready.size}${together ? ' together' : ''}`);
+  }
+
+  async resume(): Promise<void> {
+    await this.maybe('resume', () => this.b.resume({ despiteShortfall: true }));
   }
 
   async open(status: string): Promise<string[]> {
@@ -256,12 +332,62 @@ class Chaos {
 
   /** Signatures that have expired unused are over. */
   async close(): Promise<void> {
+    const { ledger } = this.b;
     for (const id of await this.open('submitted')) {
       const attempt = await liveAttempt(db, id);
       const w = await getWithdrawal(db, this.b.tenant.id, id);
-      if (!attempt || this.spent(w.nonce)) continue;
-      await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger: this.b.ledger }));
+      if (!attempt || ledger < attempt.expirationLedger || this.remembers(w.nonce)) continue;
+      if (ledger <= attempt.signedLedger + REMEMBERED) {
+        await db.tx((tx) => closeDeadAttempt(tx, w, attempt, { ledger }));
+      } else if (!this.spent(w.nonce)) {
+        // Somebody looks for it on an explorer.
+        const said = await db.tx((tx) => declareUnpaid(tx, w, { actor: 'x', reason: 'x' }));
+        this.count(`unpaid: ${typeof said === 'object' ? Object.keys(said)[0] : said}`);
+      }
     }
+  }
+
+  /** What an operator does who has seen what is wrong. Returns whether that is all. */
+  async correct(thorough = true): Promise<boolean> {
+    const skips = () => !thorough && this.random() < 0.1;
+    for (const r of await this.bookings()) {
+      if (r.status !== 'void' && !r.right && !skips()) await this.undo(r.eventId, r.direction);
+    }
+    const all = await this.bookings();
+    const booked = new Set(
+      all.filter((r) => r.status !== 'void').map((r) => `${r.eventId} ${r.direction}`),
+    );
+    for (const r of all) {
+      if (r.status !== 'void' || !r.right || booked.has(`${r.eventId} ${r.direction}`)) continue;
+      await this.reinstate(r);
+    }
+    const wrong = (await this.bookings()).some((r) => r.status !== 'void' && !r.right);
+    if (!wrong) await this.back(1_000);
+    return !wrong;
+  }
+
+  /** Things are put right, as far as somebody sees, and payouts are made. */
+  async quiet(): Promise<void> {
+    const { b } = this;
+    this.rpc.events = [...this.truth];
+    for (let round = 0; round < 3; round++) {
+      b.ledger += 15;
+      await this.poll();
+      await this.close();
+      await this.correct(false);
+    }
+    await this.poll();
+    const status = await this.reconcile();
+    this.log.push(`quiet ${status}`);
+    this.count(`quiet: ${status}`);
+    if (status === 'ok') await this.resume();
+    for (let i = 0; i < 3; i++) {
+      const [customer, amount] = [this.pick(this.customers)!, BigInt(1 + this.n(60))];
+      await this.maybe('withdraw', () => b.withdraw(customer, amount, { fee: BigInt(this.n(3)) }));
+    }
+    await this.reconcile();
+    for (const id of await this.open('pending')) if (this.random() < 0.7) await this.sign(id);
+    if (this.random() < 0.6) this.land();
   }
 
   back(to: number): Promise<boolean> {
@@ -272,7 +398,7 @@ class Chaos {
     const { b, rpc, truth } = this;
     const customer = this.pick(this.customers)!;
     const ids = [customer.muxedId, customer.muxedId, null, 5n];
-    switch (this.n(17)) {
+    switch (this.n(22)) {
       case 0:
       case 1:
         this.log.push('deposit');
@@ -334,36 +460,24 @@ class Chaos {
         return;
       case 10: {
         const id = this.pick(await this.open('pending'));
-        if (!id) return;
-        const w = await getWithdrawal(db, b.tenant.id, id);
-        const attempt = await db.tx((tx) =>
-          beginAttempt(tx, {
-            withdrawal: w,
-            tip: b.ledger,
-            signedLedger: b.ledger,
-            expirationLedger: b.ledger + TTL,
-            func: 'f',
-            auth: 'a',
-          }),
-        );
-        if (attempt) this.signed.push(w);
-        this.count(`sign: ${attempt ? 'done' : 'refused'}`);
-        this.log.push(`sign ${attempt !== null}`);
+        if (id) await this.sign(id);
         return;
       }
-      case 11: {
-        const w = this.pick(this.signed.filter((x) => !this.spent(x.nonce)));
-        if (!w || w.amount > this.onChain) return;
-        const { rows } = await db.query<{ until: string }>(
-          `SELECT max(expiration_ledger) AS until FROM withdrawal_attempts WHERE withdrawal_id = $1`,
-          [w.id],
-        );
-        if (Number(rows[0]!.until) <= b.ledger) return;
-        this.happens(b.payoutEvent(w, w.nonce));
-        this.count('paid');
-        this.log.push('land');
+      case 11:
+      case 16:
+        return this.land();
+      case 17:
+      case 18:
+        return this.quiet();
+      case 19:
+        if (this.random() < 0.7) return this.resume();
+        // Days go by.
+        for (let i = 0; i < 10; i++) {
+          b.ledger += 15;
+          await this.poll();
+        }
+        this.log.push('days');
         return;
-      }
       case 12: {
         // Mostly what is wrong. But whoever is asked can be wrong, too.
         const all = (await this.bookings()).filter((r) => r.status !== 'void');
@@ -438,29 +552,41 @@ class Chaos {
       b.ledger += 20;
       await this.poll();
       await this.close();
-      for (const r of await this.bookings()) {
-        if (r.status !== 'void' && !r.right) await this.undo(r.eventId, r.direction);
-      }
-      const all = await this.bookings();
-      const booked = new Set(
-        all.filter((r) => r.status !== 'void').map((r) => `${r.eventId} ${r.direction}`),
-      );
-      for (const r of all) {
-        if (r.status !== 'void' || !r.right || booked.has(`${r.eventId} ${r.direction}`)) continue;
-        await this.reinstate(r);
-      }
-      const wrong = (await this.bookings()).some((r) => r.status !== 'void' && !r.right);
-      if (!wrong) await this.back(1_000);
+      await this.correct();
     }
     await this.poll();
     return this.reconcile();
+  }
+
+  /** What can still be done about a payout is done. Returns what is stuck. */
+  async settleAll(): Promise<string[]> {
+    const { b } = this;
+    const stuck: string[] = [];
+    for (let i = 0; i < 14; i++) {
+      b.ledger += 15;
+      await this.poll();
+      await this.reconcile();
+    }
+    await this.close();
+    for (const id of await this.open('submitted')) {
+      const w = await getWithdrawal(db, b.tenant.id, id);
+      const a = (await liveAttempt(db, id))!;
+      const said = await db.tx((tx) => declareUnpaid(tx, w, { actor: 'x', reason: 'x' }));
+      const spent = `spent ${this.spent(w.nonce)}, remembered ${this.remembers(w.nonce)}`;
+      const until = `signed ${a.signedLedger} until ${a.expirationLedger} at ${b.ledger}`;
+      stuck.push(`${id} is submitted: ${JSON.stringify(said)}; ${spent}; ${until}`);
+    }
+    for (const id of await this.open('pending')) {
+      if (!(await this.cancel(id))) stuck.push(`${id} is pending`);
+    }
+    return stuck;
   }
 }
 
 it('whatever happens, verify is content, and there is a way back', async () => {
   const seen: Record<string, number> = {};
   const failures: string[] = [];
-  for (let run = 0; run < RUNS; run++) {
+  for (let run = Number(process.env['FROM'] ?? 0); run < RUNS; run++) {
     // `verify` reads everything, so what is there does not become more and more.
     if (run > 0 && run % 15 === 0) {
       await drop();
@@ -472,6 +598,8 @@ it('whatever happens, verify is content, and there is a way back', async () => {
     const agreed = async (when: string) => {
       const violations = await checkInvariants(db, b.tenant.id);
       if (violations.length > 0) throw new Error(`${when}: ${JSON.stringify(violations)}`);
+      const twice = await chaos.twice();
+      if (twice) throw new Error(`${when}: ${twice}`);
     };
     try {
       for (let step = 1; step <= STEPS; step++) {
@@ -487,6 +615,9 @@ it('whatever happens, verify is content, and there is a way back', async () => {
           `${verdict}; booked ${booked}, on the chain ${chaos.onChain}; at ${ledgerSeq} of ${b.ledger}`,
         );
       }
+      const stuck = await chaos.settleAll();
+      await agreed('when everything is settled');
+      if (stuck.length > 0) throw new Error(`stuck: ${stuck.join(', ')}`);
       chaos.count('there was a way back');
     } catch (error) {
       failures.push(
@@ -497,4 +628,6 @@ it('whatever happens, verify is content, and there is a way back', async () => {
   if (process.env['CHAOS_SHOW']) console.log(JSON.stringify(seen, null, 1));
   expect(failures).toEqual([]);
   expect(seen['there was a way back']).toBe(RUNS);
+  // Otherwise this says little.
+  expect(seen['paid']).toBeGreaterThan(RUNS);
 }, 3_600_000);

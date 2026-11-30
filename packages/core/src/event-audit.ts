@@ -1,4 +1,4 @@
-import { endOfLedgerCursor, type TokenEvent } from '@muxledger/stellar';
+import { startOfLedger, type TokenEvent } from '@muxledger/stellar';
 import type { Asset } from './assets.js';
 import { type Actor, audit } from './audit.js';
 import type { Database, Queryable, Tx } from './db.js';
@@ -101,8 +101,11 @@ export async function compareEvents(
     const { rows } = await tx.query<BookedRow>(
       `SELECT ${BOOKED} FROM chain_events
         WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void'
-          AND event_id > $3 AND event_id <= $4`,
-      [asset.tenantId, asset.id, endOfLedgerCursor(seen.from), endOfLedgerCursor(seen.through)],
+          AND event_id >= $3 AND event_id < $4 AND ledger_seq > $5 AND ledger_seq <= $6`,
+      [
+        ...[asset.tenantId, asset.id, startOfLedger(seen.from + 1)],
+        ...[startOfLedger(seen.through + 1), seen.from, seen.through],
+      ],
     );
     const differences = differ(rows.map(fromBooked), seen.movements);
     if (differences.length === 0) {
@@ -127,12 +130,12 @@ export async function eventsToCome(
 ): Promise<EventDifference[]> {
   const { rows } = await db.query<BookedRow>(
     `SELECT ${BOOKED} FROM chain_events
-      WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void' AND event_id > $3
+      WHERE tenant_id = $1 AND asset_id = $2 AND status <> 'void' AND event_id >= $3
         -- (What comes next may have been read in part.)
         AND ledger_seq > 1 + (SELECT c.ledger_seq FROM ingest_cursor c
                                WHERE c.tenant_id = $1 AND c.stream = 'main')
       ORDER BY event_id LIMIT 100`,
-    [asset.tenantId, asset.id, endOfLedgerCursor(afterLedger)],
+    [asset.tenantId, asset.id, startOfLedger(afterLedger + 1)],
   );
   return rows.map(fromBooked).map(difference('not_on_chain'));
 }

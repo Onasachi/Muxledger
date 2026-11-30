@@ -25,7 +25,7 @@ import {
   voidEvent,
   type Withdrawal,
 } from '@muxledger/core';
-import { encodeMuxedContract, parseAddress } from '@muxledger/stellar';
+import { encodeMuxedContract, formatEventId, parseAddress } from '@muxledger/stellar';
 import { Account, MuxedAccount } from '@stellar/stellar-sdk';
 import { afterAll, afterEach, beforeAll, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
@@ -365,4 +365,54 @@ it('an event that was undone and reinstated, twice, whatever was done with it', 
     await again(s);
   }
   expect([await balance(s, c), await balance(s, friend)]).toEqual([109n, 9_900n]);
+});
+
+it('one transaction that pays out of two pools', async () => {
+  const [one, two] = [await scene(), await scene()];
+  const spending = [];
+  for (const { b, c } of [one, two]) {
+    spending.push(await b.withdraw(c, 100n), await b.withdraw(c, 7n));
+  }
+  const ledger = Math.max(one.b.ledger, two.b.ledger) + 1;
+  const [w1, x1, w2, x2] = spending as [Withdrawal, Withdrawal, Withdrawal, Withdrawal];
+  const pay = (s: Scene, w: Withdrawal, nonces: Withdrawal[]) => ({
+    ...s.b.payoutEvent(w, w.nonce, { spentNonces: nonces.map((n) => n.nonce) }),
+    ledger,
+  });
+  const first = pay(one, w1, [w1, x1]);
+  const at = (event: number, e: PoolEvent): PoolEvent => ({
+    ...e,
+    txHash: first.txHash,
+    eventIndex: event,
+    id: formatEventId({ ledger, tx: 1, op: 0, event }),
+  });
+  const events = [
+    at(0, first),
+    at(1, pay(two, w2, [w2, x2])),
+    at(2, pay(one, x1, [w1, x1])),
+    at(3, pay(two, x2, [w2, x2])),
+  ];
+  // One RPC that knows both, as everywhere.
+  const rpc = FakeRpc.of(one.b);
+  rpc.filters = true;
+  rpc.events = [...one.rpc.events, ...two.rpc.events, ...events];
+  rpc.ledger = ledger;
+  for (const { b } of [one, two]) {
+    b.ledger = ledger;
+    rpc.balances.set(b.tenant.account, () => 9_893n);
+    await waited({ db, b }, '1 hour');
+    await ingestor(as('ingestor'), b.tenant, rpc).pollOnce();
+  }
+  for (const [s, w] of [
+    [one, w1],
+    [one, x1],
+    [two, w2],
+    [two, x2],
+  ] as const) {
+    expect((await s.b.reload(w)).status).toBe('confirmed');
+  }
+  const reconcile = reconciler(as('reconciler'), rpc);
+  for (const { b } of [one, two]) {
+    expect((await reconcile.reconcileTenant(b.tenant.id))[0]).toMatchObject({ status: 'ok' });
+  }
 });

@@ -46,8 +46,11 @@ Operate
   outflows <tenant> [--limit N]       money that left without being a payout of ours
   event void <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       undo an event that the chain does not have
-  event reinstate <tenant> <event-id> --direction in|out --reason R
+  event reinstate <tenant> <event-id> --direction in|out --reason R [--unverified yes]
                                       take that back, if the chain has the event after all
+  event settle <tenant> <event-id> --reason R [--unverified yes]
+                                      book money that left as the payout that it was
+  event owed <tenant>                 who had spent what was undone, and has not paid it back
   event accept <tenant> --asset A --through-ledger N --reason R
                                       events were booked right, in ledgers that no RPC has any more
   customer restore <tenant> --ref R --address W..
@@ -79,6 +82,8 @@ const COMMANDS: Record<string, Command> = {
   outflows: ops.outflows,
   'event void': ops.eventVoid,
   'event reinstate': ops.eventReinstate,
+  'event settle': ops.eventSettle,
+  'event owed': ops.eventOwed,
   'event accept': ops.eventAccept,
   keygen: ops.keygen,
   'operator show': ops.operatorShow,

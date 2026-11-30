@@ -4,10 +4,13 @@
  */
 import {
   beginAttempt,
+  bookAsPayout,
   type Customer,
   checkInvariants,
+  createAsset,
   customerBalances,
   Database,
+  declareUnpaid,
   failWithdrawal,
   getCursor,
   getTenant,
@@ -15,7 +18,6 @@ import {
   MAX_APART,
   noticeLineage,
   PROVEN_WITHIN,
-  reinstateEvent,
   requestWithdrawal,
   rewindCursor,
   spentElsewhere,
@@ -23,11 +25,12 @@ import {
 } from '@muxledger/core';
 import { Ingestor } from '@muxledger/ingestor';
 import { formatEventId, RpcEventSource } from '@muxledger/stellar';
+import { Account, MuxedAccount } from '@stellar/stellar-sdk';
 import pg from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
-import { FakeRpc, payouts } from '../helpers/fake-rpc.js';
-import { accountAddress, Books } from '../helpers/fixtures.js';
+import { FakeRpc, payouts, reconciler } from '../helpers/fake-rpc.js';
+import { accountAddress, another, Books, contractId } from '../helpers/fixtures.js';
 import {
   follows,
   happens,
@@ -251,18 +254,28 @@ describe('a payout that was made', () => {
     const mine = { ...s, w };
     expect(await look(mine)).toEqual([]);
     expect(await statusOf(mine)).toBe('pending');
-    expect(await spentElsewhere(db, w)).toBe('fits');
+    const { id: eventId } = rpc.events.at(-1)!;
+    expect(await spentElsewhere(db, w)).toEqual({ fits: eventId });
     expect(await b.fail(w)).toBe('unproven');
+    expect(
+      await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }, 'spent_elsewhere')),
+    ).toBe('unproven');
 
     // What was booked as something else is booked as what it is.
-    const { id: eventId, ledger } = rpc.events.at(-1)!;
-    const which = { eventId, direction: 'out', reason: 'x', actor: 'cli:ops' } as const;
-    await db.tx((tx) => voidEvent(tx, b.tenant.id, which));
-    await db.tx((tx) => reinstateEvent(tx, b.tenant.id, which));
-    await db.tx((tx) => rewindCursor(tx, b.tenant.id, ledger - 1, b.ledger));
-    expect(await b.ingest([rpc.events.at(-1)!])).toEqual(['settled']);
+    const settle = () =>
+      db.tx((tx) => bookAsPayout(tx, b.tenant.id, { eventId, reason: 'x', actor: 'cli:ops' }));
+    expect(await settle()).toBe(w.id);
     expect(await statusOf(mine)).toBe('confirmed');
     expect(await available(b, s.c)).toBe(350n);
+    await expect(settle()).rejects.toThrow('booked as settled');
+    expect(await b.ingest([rpc.events.at(-1)!])).toEqual(['duplicate']);
+    expect(await b.outbox()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'outflow.unexpected' }),
+        expect.objectContaining({ type: 'event.voided' }),
+        expect.objectContaining({ type: 'withdrawal.confirmed' }),
+      ]),
+    );
   });
 });
 
@@ -564,6 +577,99 @@ describe('a backup, or a replica, and an RPC that is wrong or behind', () => {
     await s.ingest.pollOnce();
     expect(await status(s)).toBe('confirmed');
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('does not take another payout of the same transaction for this one', async () => {
+    const s = await followed();
+    const { b, w, honest, liar } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const token = contractId();
+    const second = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: token,
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 500n,
+        openingLedger: b.ledger,
+      }),
+    );
+    // Both were signed by a database that was lost, and somebody had them land together. One RPC
+    // leaves out the one that is known here.
+    const paid = b.payoutEvent(w, w.nonce, { spentNonces: [w.nonce, 777n] });
+    const other = {
+      ...another(paid),
+      token,
+      asset: 'EURC:X',
+      to: accountAddress(),
+      amount: 5n,
+    };
+    happens(s, paid);
+    for (const rpc of [honest, liar]) rpc.events.push(other);
+    liar.events = liar.events.filter((e) => e.id !== paid.id);
+    await waited(s, '1 hour');
+    await s.ingest.pollOnce();
+    // That of the other asset is compared, and is what it is.
+    const euros = new FakeRpc(b.tenant.account, token);
+    euros.events = honest.events;
+    euros.ledger = b.ledger;
+    euros.balance = () => 495n;
+    expect(await reconciler(db, euros).reconcileAsset(second)).toMatchObject({ status: 'ok' });
+    expect(await s.reconcile.reconcileAsset(b.asset)).toMatchObject({ status: 'mismatch' });
+    expect(await spentElsewhere(db, w)).toBe('unproven');
+    await sees(s);
+    expect(await status(s)).toBe('pending');
+    expect(
+      await db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }, 'spent_elsewhere')),
+    ).toBe('unproven');
+    liar.events = [...honest.events];
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, paid.ledger - 1, honest.ledger));
+    await s.ingest.pollOnce();
+    expect(await status(s)).toBe('confirmed');
+  });
+
+  it('gives up on what was asked for again with another ID, since the first one was paid', async () => {
+    const s = await followed();
+    const { b, victim } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const exchange = accountAddress();
+    const to = (id: string) => new MuxedAccount(new Account(exchange, '0'), id).accountId();
+    const again = await b.withdraw(victim, 300n, { destination: to('8') });
+    happens(s, b.payoutEvent(again, again.nonce, { toMuxedId: 7n }));
+    await s.ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await spentElsewhere(db, again)).toEqual({ tx_hash: expect.any(String) });
+    expect(await sees({ ...s, w: again })).toBe(0);
+    expect(await b.reload(again)).toMatchObject({ status: 'failed', errorCode: 'already_paid' });
+  });
+
+  it('does not take somebody’s word that a signature was not used, if it was', async () => {
+    const s = await followed();
+    const { b, w } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    expect(await sees(s)).toBe(1);
+    // It was, in something that was not recognised.
+    const used = b.payoutEvent(await b.reload(w), w.nonce, { amount: 599n });
+    happens(s, used);
+    await s.ingest.pollOnce();
+    await follows(s, TTL + 20);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const declare = async (despite: string[] = []) =>
+      db.tx(async (tx) =>
+        declareUnpaid(tx, await b.reload(w), {
+          actor: 'cli:ops',
+          reason: 'not on the explorer',
+          despite,
+        }),
+      );
+    expect(await declare()).toEqual({ spentIn: used.id });
+    expect(await status(s)).toBe('submitted');
+    // Unless they know what that was. It cannot be made any more, either way.
+    expect(await declare([used.id])).toBe('done');
+    expect(await status(s)).toBe('pending');
+    expect(await sees(s)).toBe(0);
+    expect(await b.reload(w)).toMatchObject({ status: 'failed', errorCode: 'already_paid' });
   });
 
   it('is committed for good before a signature is shown to anybody', async () => {

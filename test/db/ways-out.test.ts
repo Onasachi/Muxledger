@@ -8,22 +8,30 @@ import {
   accountId,
   adjust,
   assignSuspense,
+  bookAsPayout,
   type Customer,
   checkInvariants,
+  comparedThrough,
   createAsset,
   type Database,
+  failWithdrawal,
   getCursor,
-  getWithdrawal,
   ledgerSink,
   listBookings,
+  listDebts,
   listSuspense,
+  listUnexpectedOutflows,
+  MAX_APART,
   owedBy,
   type PoolEvent,
   pauseWithdrawals,
   reinstateEvent,
   resumeWithdrawals,
   rewindCursor,
+  sendingStopped,
   setAssetEnabled,
+  setCustomerStatus,
+  shortfalls,
   transfer,
   voidEvent,
 } from '@muxledger/core';
@@ -35,10 +43,13 @@ import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc, payouts, reconciler } from '../helpers/fake-rpc.js';
 import { accountAddress, another, contractId } from '../helpers/fixtures.js';
 import {
+  accountsOf,
   availableOf,
   balanceOf,
   complaints,
+  follows,
   happens,
+  insertEvent,
   isHonestAgain,
   look,
   passes,
@@ -62,23 +73,10 @@ afterEach(async () => {
 });
 afterAll(() => drop());
 
-/** As `event void` does: the chain is asked about the nonce of a payout. */
-async function undo(s: Scene, eventId: string, direction: 'in' | 'out' = 'in') {
-  const { b, honest } = s;
-  const [booked] = await listBookings(db, b.tenant.id, eventId, direction);
-  const payout = booked?.withdrawalId
-    ? await getWithdrawal(db, b.tenant.id, booked.withdrawalId)
-    : null;
-  return db.tx((tx) =>
-    voidEvent(tx, b.tenant.id, {
-      eventId,
-      direction,
-      reason: 'INC-40',
-      actor: 'cli:ops',
-      ...(payout && { payout: { spent: honest.spent.has(payout.nonce), ledger: honest.ledger } }),
-    }),
+const undo = ({ b }: Scene, eventId: string, direction: 'in' | 'out' = 'in') =>
+  db.tx((tx) =>
+    voidEvent(tx, b.tenant.id, { eventId, direction, reason: 'INC-40', actor: 'cli:ops' }),
   );
-}
 /** As `event reinstate` does: of what was undone, what the chain has. */
 async function reinstate(s: Scene, real: PoolEvent, direction: 'in' | 'out' = 'in') {
   const bookings = await listBookings(db, s.b.tenant.id, real.id, direction);
@@ -128,7 +126,13 @@ describe('an event that an RPC got wrong', () => {
     isHonestAgain(s);
     await back(s, real.ledger - 1);
     expect(await refusal(ingest.pollOnce())).toContain('is not what it was when it was booked');
-    expect(await undo(s, real.id)).toEqual({ fromCustomer: 0n, suspense: 0n, unfunded: [] });
+    expect(await undo(s, real.id)).toEqual({
+      fromCustomer: 0n,
+      suspense: 0n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     await ingest.pollOnce();
     expect(await balanceOf(s, victim)).toBe(1_700n);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
@@ -177,6 +181,8 @@ describe('an event that an RPC got wrong', () => {
       fromCustomer: 0n,
       suspense: -900n,
       unfunded: [w.id],
+      reopened: null,
+      madeIn: null,
     });
     expect(await owedBy(db, w.accountId)).toBe(900n);
     await ingest.pollOnce();
@@ -217,29 +223,23 @@ describe('an event that an RPC got wrong', () => {
     isHonestAgain(s);
     await back(s, real.ledger - 1);
     expect(await refusal(ingest.pollOnce())).toContain('is not what it was when it was booked');
-    // Nobody knows whether it was signed. So the chain decides when it cannot be made any more.
-    expect(await refusal(undo(s, real.id, 'out'))).toContain(
-      `can still be made until ledger ${real.ledger + 60}`,
-    );
-    passes(s, real.ledger + 60);
-    expect(await undo(s, real.id, 'out')).toMatchObject({ suspense: 600n });
+    // The victim's is open again, as if nobody had said that.
+    expect(await undo(s, real.id, 'out')).toMatchObject({ reopened: theirs.id, suspense: 0n });
+    expect((await b.reload(theirs)).status).toBe('pending');
+    expect(await availableOf(s, victim)).toBe(400n);
     await waited(s, '1 day');
     await ingest.pollOnce();
     expect((await b.reload(mine)).status).toBe('confirmed');
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
-    // The victim gets it back.
-    await db.tx((tx) =>
-      adjust(tx, b.tenant.id, {
-        asset: 'USDC',
-        from: 'suspense',
-        to: victim.id,
-        amount: 600n,
-        reason: 'INC-40',
-        actor: 'cli:ops',
-      }),
-    );
-    expect(await availableOf(s, victim)).toBe(1_000n);
+    // And it is made, because that is what they wanted.
     expect(honest.spent.has(theirs.nonce)).toBe(false);
+    expect(await b.resume()).toBe(true);
+    expect(await look(as('withdrawals'), s, theirs.id)).toBe(1);
+    happens(s, b.payoutEvent(await b.reload(theirs), theirs.nonce));
+    await ingest.pollOnce();
+    expect((await b.reload(theirs)).status).toBe('confirmed');
+    expect(await balanceOf(s, victim)).toBe(400n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
 
   it('can have been made all the same, elsewhere', async () => {
@@ -259,14 +259,172 @@ describe('an event that an RPC got wrong', () => {
       expect.arrayContaining([`not_on_chain ${id}`, `not_in_books ${real.id}`]),
     );
     isHonestAgain(s);
-    // Nothing to wait for: it was made, and cannot be again.
-    expect(await undo(s, id, 'out')).toMatchObject({ suspense: 600n });
+    expect(await undo(s, id, 'out')).toMatchObject({ reopened: w.id, suspense: 0n });
     await back(s, ledger - 1);
     await ingest.pollOnce();
-    // The books know that it is over, so this one is not. But it is what it cost.
+    expect(await b.reload(w)).toMatchObject({ status: 'confirmed', txHash: real.txHash });
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect(await availableOf(s, victim)).toBe(400n);
     expect(await b.resume()).toBe(true);
+  });
+
+  it('can be two payouts that were made together meanwhile, and are found', async () => {
+    const s = await scene(db);
+    const { b, victim, liar, ingest } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const [one, two] = [
+      await b.withdraw(victim, 300n, { fee: 5n }),
+      await b.withdraw(victim, 200n),
+    ];
+    await verdict(s);
+    for (const w of [one, two]) expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    const [lie, other] = [b.payoutEvent(one, one.nonce), b.payoutEvent(two, two.nonce)];
+    liar.events.push(lie, other);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    // Then they land, in one transaction that spends the nonces of both, and nobody knows them.
+    const spentNonces = [one.nonce, two.nonce];
+    const first = b.payoutEvent(one, one.nonce, { spentNonces });
+    const second = { ...another(first), to: two.destinationBase, amount: two.amount };
+    const third = { ...another(second), to: accountAddress(), amount: 7n };
+    happens(s, first, second, third);
+    await ingest.pollOnce();
+    expect(
+      (await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).map((o) => o.eventId),
+    ).toEqual(expect.arrayContaining([first.id, second.id, third.id]));
+    isHonestAgain(s);
+    const settle = (eventId: string) =>
+      db.tx((tx) => bookAsPayout(tx, b.tenant.id, { eventId, reason: 'x', actor: 'cli:ops' }));
+    // Not as long as they are said to have been made elsewhere, and not what was no payout.
+    for (const { id } of [first, second, third]) {
+      await expect(settle(id)).rejects.toThrow('not a payout that is open');
+    }
+    expect(await undo(s, other.id, 'out')).toMatchObject({ reopened: two.id, madeIn: second.id });
+    await expect(settle(third.id)).rejects.toThrow('not a payout that is open');
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: one.id, madeIn: first.id });
+    for (const { id } of [first, second]) {
+      await expect(settle(id)).rejects.toThrow('booked as settled');
+    }
+    await expect(settle(third.id)).rejects.toThrow('not a payout that is open');
+    await expect(settle(lie.id)).rejects.toThrow('booked as void');
+    for (const [w, event] of [
+      [one, first],
+      [two, second],
+    ] as const) {
+      expect(await b.reload(w)).toMatchObject({
+        status: 'confirmed',
+        txHash: event.txHash,
+        settledLedger: event.ledger,
+      });
+    }
+    expect(await balanceOf(s, victim)).toBe(495n);
+    const told = (await b.outbox()).filter((e) => e.type === 'withdrawal.confirmed');
+    expect(told.map((e) => e.data['tx_hash'])).toEqual([
+      lie.txHash,
+      other.txHash,
+      second.txHash,
+      first.txHash,
+    ]);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(
+      (await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).map((o) => o.eventId),
+    ).toEqual([third.id]);
+  });
+
+  it('can be a payout that is dated ahead, and does not wait for that either', async () => {
+    const s = await scene(db);
+    const { b, victim, liar, honest, ingest } = s;
+    const start = b.ledger;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    // Two days of claiming more ledgers than there were.
+    await waited(s, '2 days');
+    const ahead = start + 200_000;
+    const lie = {
+      ...b.payoutEvent(w, w.nonce, { ledger: ahead }),
+      id: formatEventId({ ledger: ahead, tx: 1, op: 0, event: 0 }),
+    };
+    liar.events.push(lie);
+    liar.ledger = ahead;
+    await ingest.pollOnce();
+    expect((await b.reload(w)).status).toBe('confirmed');
+    isHonestAgain(s);
+    passes(s, start + 10);
+    await back(s, start);
+    await ingest.pollOnce();
+    expect(await complaints(s)).toEqual([`not_on_chain ${lie.id}`]);
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: w.id });
+    passes(s, honest.ledger + 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await b.resume()).toBe(true);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+  });
+
+  it('can be a payout, next to a deposit that was made up, and they do not make up for each other', async () => {
+    const s = await scene(db);
+    const { b, victim, thief, liar, ingest } = s;
+    const friend = await b.customer();
+    const theirs = await b.withdraw(victim, 600n);
+    await verdict(s);
+    expect(await look(as('withdrawals'), s, theirs.id)).toBe(1);
+    // It never left the RPC that it was sent through, which says that it landed.
+    const fake = b.payoutEvent(await b.reload(theirs), theirs.nonce);
+    const gift = b.event({ amount: 600n, toMuxedId: thief.muxedId });
+    liar.events.push(fake, gift);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    await move(s, thief, friend, 600n);
+    expect(await complaints(s)).toHaveLength(2);
+    isHonestAgain(s);
+    expect(await undo(s, gift.id)).toMatchObject({ fromCustomer: 0n, suspense: -600n });
+    expect(await undo(s, fake.id, 'out')).toMatchObject({ reopened: theirs.id, suspense: 0n });
+    passes(s, b.ledger + 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    await expect(b.resume()).rejects.toMatchObject({
+      code: 'books_short',
+      details: { short: [{ amount: '600' }] },
+    });
+    expect(await availableOf(s, victim)).toBe(400n);
+    expect(await balanceOf(s, victim)).toBe(1_000n);
+  });
+
+  it('is not given back while a signature that was forgotten can still make it', async () => {
+    const s = await scene(db);
+    const { b, victim, liar, honest, ingest } = s;
+    const w = await b.withdraw(victim, 600n);
+    await verdict(s);
+    // Signed just before this database was lost, and good for 600 ledgers. It was restored.
+    await db.query(
+      `UPDATE ingest_cursor SET behind_ledger = $2 WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id, b.ledger],
+    );
+    const signedElsewhere = b.ledger;
+    const fake = b.payoutEvent(w, w.nonce);
+    liar.events.push(fake);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    expect((await b.reload(w)).status).toBe('confirmed');
+    isHonestAgain(s);
+    await undo(s, fake.id, 'out');
+    passes(s, b.ledger + 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    // Open again, so it holds its money until that is certain.
+    expect(await availableOf(s, victim)).toBe(400n);
+    const unmade = { unspentAt: b.ledger, signatureLedgers: 600 };
+    const cancel = () =>
+      db.tx((tx) => failWithdrawal(tx, w.id, { code: 'x', message: 'x' }, unmade));
+    expect(await cancel()).toEqual({ until: signedElsewhere + 600 + MAX_APART });
+    // It lands after all, and is what it is.
+    happens(s, b.payoutEvent(await b.reload(w), w.nonce));
+    await ingest.pollOnce();
+    expect((await b.reload(w)).status).toBe('confirmed');
+    expect(await balanceOf(s, victim)).toBe(400n);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(honest.spent.has(w.nonce)).toBe(true);
   });
 
   it('can be undone by mistake, and something false in its place as well', async () => {
@@ -382,11 +540,10 @@ describe('an event that an RPC got wrong', () => {
     isHonestAgain(s);
     await back(s, landed.ledger - 1);
     expect(await refusal(ingest.pollOnce())).toContain('is not what it was when it was booked');
-    passes(s, landed.ledger + 100);
     await undo(s, landed.id, 'out');
-    await waited(s, '1 day');
     await ingest.pollOnce();
     expect((await b.reload(mine)).status).toBe('confirmed');
+    expect((await b.reload(theirs)).status).toBe('submitted');
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
 
@@ -420,6 +577,43 @@ describe('an event that an RPC got wrong', () => {
     saysOf(honest, two, { spentNonces: [8n, 9n] });
     await ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('can be from before the opening, where undoing it has nothing compared again', async () => {
+    const s = await scene(db);
+    const { b, victim, ingest } = s;
+    await follows(s, 40);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const next = b.event({ amount: 5n, toMuxedId: victim.muxedId });
+    const { id } = { id: formatEventId({ ledger: 900, tx: 1, op: 0, event: 0 }) };
+    const planted = { ...next, amount: 0n, ledger: 900, id };
+    await as('ingestor').tx((tx) => insertEvent(tx, b, planted, { status: 'ignored' }));
+    happens(s, next);
+    expect(await refusal(ingest.pollOnce())).toContain(`, as ${id}`);
+    const before = await comparedThrough(db, b.asset);
+    await undo(s, id);
+    expect(await comparedThrough(db, b.asset)).toBe(before);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+  });
+
+  it('is not asked about again and again, as long as something differs', async () => {
+    const s = await scene(db);
+    const { b, honest, liar, ingest } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    for (let i = 0; i < 25; i++) {
+      const out = { from: b.tenant.account, to: accountAddress(), amount: 1n };
+      happens(s, b.event({ ...out, spentNonces: [BigInt(i)] }));
+    }
+    liar.events.push(b.event({ amount: 1n }));
+    passes(s, b.ledger);
+    await waited(s, '1 hour');
+    await ingest.pollOnce();
+    const asked = () => honest.calls.filter((c) => c === 'getTransaction').length;
+    expect(await complaints(s)).toHaveLength(1);
+    expect(asked()).toBe(25);
+    expect(await complaints(s)).toHaveLength(1);
+    expect(asked()).toBe(25);
   });
 
   it('is asked about again, also by the process that asked before', async () => {
@@ -528,7 +722,13 @@ describe('a deposit that was spent before it was undone', () => {
     await move(s, thief, friend, 100n);
     expect(await verdict(s)).toMatchObject({ status: 'mismatch', difference: 0n });
     isHonestAgain(s);
-    expect(await undo(s, real.id)).toEqual({ fromCustomer: 0n, suspense: -100n, unfunded: [] });
+    expect(await undo(s, real.id)).toEqual({
+      fromCustomer: 0n,
+      suspense: -100n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     await back(s, real.ledger - 1);
     await ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
@@ -549,7 +749,13 @@ describe('a deposit that was spent before it was undone', () => {
     const all = [...honest.events];
     honest.events = honest.events.filter((e) => e.id !== real.id);
     expect(await verdict(s)).toMatchObject({ status: 'mismatch' });
-    expect(await undo(s, real.id)).toEqual({ fromCustomer: 40n, suspense: -60n, unfunded: [] });
+    expect(await undo(s, real.id)).toEqual({
+      fromCustomer: 40n,
+      suspense: -60n,
+      unfunded: [],
+      reopened: null,
+      madeIn: null,
+    });
     honest.events = all;
     await reinstate(s, real);
     await back(s, real.ledger - 1);
@@ -574,6 +780,8 @@ describe('a deposit that was spent before it was undone', () => {
       fromCustomer: 0n,
       suspense: -100n,
       unfunded: [w.id],
+      reopened: null,
+      madeIn: null,
     });
     honest.events = all;
     await reinstate(s, real);
@@ -618,15 +826,18 @@ describe('a deposit that was spent before it was undone', () => {
     await move(s, thief, friend, 150n);
     // Only one of them is false. The other one is undone as well.
     for (const { id } of [first, second]) await undo(s, id);
-    const { accountId: account } = await b.withdraw(friend, 1n).then(async (w) => {
-      expect(await owedBy(db, w.accountId)).toBe(0n);
-      const { rows } = await db.query<{ id: string }>(
-        'SELECT id FROM ledger_accounts WHERE customer_id = $1',
-        [thief.id],
-      );
-      return { accountId: rows[0]!.id };
-    });
-    expect(await owedBy(db, account)).toBe(150n);
+    const { of } = await accountsOf(s);
+    const account = of(thief);
+    expect([await owedBy(db, account), await owedBy(db, of(friend))]).toEqual([150n, 0n]);
+    expect(await listDebts(db, b.tenant.id)).toEqual([
+      {
+        customerId: thief.id,
+        externalRef: thief.externalRef,
+        asset: 'USDC',
+        contract: b.asset.contract,
+        owed: 150n,
+      },
+    ]);
     isHonestAgain(s);
     await reinstate(s, first);
     await back(s, first.ledger - 1);
@@ -674,7 +885,174 @@ describe('a deposit that was spent before it was undone', () => {
     passes(s, b.ledger + 1);
     await ingest.pollOnce();
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await b.resume()).toBe(true);
     await expect(b.withdraw(thief, 8n)).rejects.toMatchObject({ code: 'insufficient_funds' });
+    expect(await listDebts(db, b.tenant.id)).toEqual([]);
+  });
+
+  it.each(['before', 'after'])(
+    'is what a payout would have been made with, if that is undone %s it',
+    async (when) => {
+      const s = await scene(db);
+      const { b, victim, thief, liar, ingest } = s;
+      happens(s, b.event({ amount: 10n, toMuxedId: thief.muxedId }));
+      const gift = b.event({ amount: 900n, toMuxedId: thief.muxedId });
+      liar.events.push(gift);
+      passes(s, b.ledger);
+      await ingest.pollOnce();
+      const w = await b.withdraw(thief, 890n, { fee: 5n });
+      const paid = b.payoutEvent(w, w.nonce);
+      liar.events.push(paid);
+      passes(s, b.ledger);
+      await ingest.pollOnce();
+      expect((await b.reload(w)).status).toBe('confirmed');
+      isHonestAgain(s);
+      const payout = () => undo(s, paid.id, 'out');
+      if (when === 'before') {
+        expect(await payout()).toMatchObject({ reopened: w.id, unfunded: [] });
+        expect(await undo(s, gift.id)).toMatchObject({ fromCustomer: 15n, unfunded: [w.id] });
+      } else {
+        expect(await undo(s, gift.id)).toMatchObject({ fromCustomer: 15n, unfunded: [] });
+        expect(await payout()).toMatchObject({ reopened: w.id, unfunded: [w.id] });
+      }
+      await back(s, 1_000);
+      await ingest.pollOnce();
+      passes(s, b.ledger + 1);
+      await ingest.pollOnce();
+      expect(await verdict(s)).toMatchObject({ status: 'ok' });
+      expect(await b.resume({ despiteShortfall: true })).toBe(true);
+      expect(await sendingStopped(db, w.id)).toBe('its money never arrived');
+      expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+      expect(await b.fail(w)).toBe('failed');
+      expect([await balanceOf(s, thief), await balanceOf(s, victim)]).toEqual([10n, 1_000n]);
+      expect(await shortfalls(db, b.tenant.id)).toEqual([]);
+      expect(await listDebts(db, b.tenant.id)).toEqual([]);
+    },
+  );
+
+  it('is paid back by whoever is charged for it, and not a second time', async () => {
+    const s = await scene(db);
+    const { b, thief, liar, ingest } = s;
+    const lie = b.event({ amount: 900n, toMuxedId: thief.muxedId });
+    liar.events.push(lie);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    const w = await b.withdraw(thief, 900n);
+    isHonestAgain(s);
+    expect(await undo(s, lie.id)).toMatchObject({ suspense: -900n, unfunded: [w.id] });
+    // They bring it, and more.
+    happens(s, b.event({ amount: 1_000n, toMuxedId: thief.muxedId }));
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    const charge = (amount: bigint, key: string) =>
+      db.tx((tx) =>
+        adjust(tx, b.tenant.id, {
+          asset: 'USDC',
+          from: thief.id,
+          to: 'suspense',
+          amount,
+          reason: 'INC-40',
+          actor: 'cli:ops',
+          key,
+        }),
+      );
+    expect(await charge(500n, 'a')).toMatchObject({ repeated: false, repaid: 500n });
+    expect(await owedBy(db, w.accountId)).toBe(400n);
+    // Asked for again, it is not done again, whatever it was.
+    expect(await charge(500n, 'a')).toMatchObject({ repeated: true, repaid: 500n });
+    await expect(charge(501n, 'a')).rejects.toThrow('used for something else');
+    expect(await charge(450n, 'b')).toMatchObject({ repeated: false, repaid: 400n });
+    expect(await charge(450n, 'b')).toMatchObject({ repeated: true, repaid: 400n });
+    expect(await owedBy(db, w.accountId)).toBe(0n);
+    expect(await balanceOf(s, thief)).toBe(950n);
+    // So their payout is made.
+    expect(await b.resume()).toBe(true);
+    expect(await look(as('withdrawals'), s, w.id)).toBe(1);
+    expect(await charge(10n, 'c')).toMatchObject({ repeated: false, repaid: 0n });
+  });
+
+  it('is not credited twice by assigning it', async () => {
+    const s = await scene(db);
+    const { b, thief, ingest } = s;
+    const friend = await b.customer();
+    const stray = b.event({ amount: 100n });
+    const theirs = b.event({ amount: 70n, toMuxedId: thief.muxedId });
+    happens(s, stray, theirs);
+    await ingest.pollOnce();
+    const assign = (id: string) =>
+      as('api').tx((tx) =>
+        assignSuspense(tx, b.tenant.id, { id, customerId: thief.id, actor: 'api_key:1' }),
+      );
+    await assign(stray.id);
+    await move(s, thief, friend, 170n);
+    for (const event of [stray, theirs]) {
+      await undo(s, event.id);
+      await reinstate(s, event);
+    }
+    // While it is looked into, support disables the customer. Then both are in suspense.
+    const status = (to: 'active' | 'disabled') =>
+      as('api').tx((tx) => setCustomerStatus(tx, b.tenant.id, thief.id, to, 'api_key:1'));
+    await status('disabled');
+    await back(s, stray.ledger - 1);
+    await ingest.pollOnce();
+    await status('active');
+    expect(await listSuspense(db, b.tenant.id, { limit: 5, status: 'open' })).toHaveLength(2);
+    expect(await listDebts(db, b.tenant.id)).toMatchObject([{ owed: 170n }]);
+    await assign(stray.id);
+    await assign(theirs.id);
+    expect([await balanceOf(s, thief), await balanceOf(s, friend)]).toEqual([0n, 170n]);
+    expect(await listDebts(db, b.tenant.id)).toEqual([]);
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await b.resume()).toBe(true);
+    expect(await payOut(s, friend)).toBe(170n);
+  });
+
+  it('stops payouts when it is undone, also if nothing else does', async () => {
+    const s = await scene(db);
+    const { b, thief, liar, ingest } = s;
+    await db.query('UPDATE tenants SET pause_on_alert = false WHERE id = $1', [b.tenant.id]);
+    const friend = await b.customer();
+    const lie = b.event({ amount: 800n, toMuxedId: thief.muxedId });
+    const kept = b.event({ amount: 9n, toMuxedId: thief.muxedId });
+    liar.events.push(lie, kept);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    // Of what they still have, nothing is missing.
+    await undo(s, kept.id);
+    expect((await b.tenantNow()).withdrawalsPausedAt).toBeNull();
+    await move(s, thief, friend, 800n);
+    const w = await b.withdraw(friend, 800n);
+    isHonestAgain(s);
+    await undo(s, lie.id);
+    expect((await b.tenantNow()).withdrawalsPausedReason).toBe(
+      `event ${lie.id} was undone, and 800 of it had been spent`,
+    );
+    await ingest.pollOnce();
+    passes(s, b.ledger + 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    await expect(b.resume()).rejects.toMatchObject({ code: 'books_short' });
+  });
+
+  it('has its payouts fail like others, when it is reinstated and they cannot be made', async () => {
+    const s = await scene(db);
+    const { b, thief, ingest, honest, liar } = s;
+    const real = b.event({ amount: 100n, toMuxedId: thief.muxedId });
+    happens(s, real);
+    await ingest.pollOnce();
+    const w = await b.withdraw(thief, 100n);
+    await undo(s, real.id);
+    await reinstate(s, real);
+    await back(s, real.ledger - 1);
+    await ingest.pollOnce();
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    expect(await b.resume()).toBe(true);
+    liar.transferError = 'HostError: Error(Contract, #13)';
+    expect(await look(as('withdrawals'), s, w.id)).toBe(0);
+    expect((await b.reload(w)).status).toBe('failed');
+    expect(await availableOf(s, thief)).toBe(100n);
+    expect(honest.spent.size).toBe(0);
   });
 
   it('does not make its customer pay for somebody else whom it was for', async () => {
@@ -774,6 +1152,24 @@ describe('the breaker', () => {
     await expect(resume(s, shown)).rejects.toMatchObject({ code: 'withdrawals_paused' });
     const now = (await b.tenantNow()).withdrawalsPausedAt!;
     expect(await resume(s, now)).toBe(true);
+  });
+
+  it('compares whole reasons, and shows the last ones', async () => {
+    const s = await scene(db);
+    const { b } = s;
+    const pause = (reason: string) =>
+      db.tx((tx) => pauseWithdrawals(tx, b.tenant.id, reason, 'cli:ops'));
+    const reason = async () => (await b.tenantNow()).withdrawalsPausedReason!;
+    expect(await pause('drill: restore on staging')).toBe(true);
+    expect(await pause('restore')).toBe(true);
+    expect(await reason()).toBe('drill: restore on staging; restore');
+    expect(await pause('restore')).toBe(false);
+    // What looks like two reasons is one.
+    expect(await pause('drill; restore')).toBe(true);
+    expect(await pause('drill; restore')).toBe(false);
+    for (let i = 0; i < 12; i++) expect(await pause(`${'x'.repeat(100)} ${i}`)).toBe(true);
+    expect(await reason()).toHaveLength(1_000);
+    expect(await reason()).toMatch(/ 11$/);
   });
 
   it('keeps a pause of somebody else', async () => {
