@@ -641,6 +641,23 @@ describe('a disk that was put back', () => {
     stop.abort();
     await running;
     expect((await liveAttempt(db, w.id))!.submissions).toBeGreaterThan(before);
+    // As soon as it does, it is noticed.
+    const again = new AbortController();
+    const noticing = payouts(as('withdrawals'), liar, { proof: honest }).worker.run(again.signal);
+    const due = async () =>
+      (
+        await db.query<{ due: boolean }>(
+          `SELECT unnoticed_by_signer AS due FROM ingest_cursor
+            WHERE tenant_id = $1 AND stream = 'main'`,
+          [b.tenant.id],
+        )
+      ).rows[0]!.due;
+    for (let i = 0; i < 100 && (await due()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(await due()).toBe(false);
+    again.abort();
+    await noticing;
     await noticeGap(db, b.ledger);
   });
 

@@ -749,7 +749,8 @@ describe('payouts of whoever owes something', () => {
   });
 
   it('hold it in the order in which they are least likely to be made', async () => {
-    const o = await owing(100n, ['waiting', 'signed', 'waiting', 'signed', 'signed']);
+    const asked = ['waiting', 'signed', 'waiting', 'signed', 'signed', 'signed'] as const;
+    const o = await owing(100n, [...asked]);
     const { s, b, payouts } = o;
     const order = async () => {
       const { rows } = await owner.query<{ payout: string }>(
@@ -759,12 +760,21 @@ describe('payouts of whoever owes something', () => {
       return rows.map((r) => payouts.findIndex((w) => w.id === r.payout));
     };
     expect(await order()).toEqual([2]);
-    // What was signed in vain comes after what never was, and what somebody has written off after that.
+    // The last one is made, and somebody says that it was not, as does RECONCILE_RPC_URL.
+    await paid(s, payouts[5]!);
+    const made = s.honest.events.at(-1)!;
+    const balance = s.honest.balance;
+    s.honest.events.pop();
+    s.honest.spent.delete(payouts[5]!.nonce);
+    s.honest.balance = () => balance() + 100n;
+    expect(await undo(s, made)).toMatchObject({ reopened: payouts[5]!.id });
+    // What was signed in vain comes after what never was, and what somebody has said after that.
     await follows(s, 130);
     await verdict(s);
     const over: [number, Unspent][] = [
       [1, { ledger: b.ledger }],
       [3, { declaredBy: 'cli:ops', despite: [] }],
+      [5, { ledger: b.ledger }],
     ];
     for (const [i, unspent] of over) {
       const attempt = (await liveAttempt(db, payouts[i]!.id))!;
@@ -775,7 +785,7 @@ describe('payouts of whoever owes something', () => {
       `SELECT w.id FROM withdrawals w WHERE w.account_id = $1 AND w.status IN ('pending','submitted')`,
       [payouts[0]!.accountId],
     );
-    expect(rows).toHaveLength(5);
+    expect(rows).toHaveLength(6);
     const held: number[] = [];
     // One after the other is cancelled, or made, and the next one holds it.
     for (;;) {
@@ -784,11 +794,12 @@ describe('payouts of whoever owes something', () => {
       held.push(next);
       await owner.query('UPDATE withdrawals SET unfunded = 0 WHERE id = $1', [payouts[next]!.id]);
     }
-    expect(held).toEqual([2, 0, 1, 3, 4]);
+    expect(held).toEqual([2, 0, 1, 5, 3, 4]);
     await owner.query('UPDATE withdrawals SET unfunded = amount + fee WHERE account_id = $1', [
       payouts[0]!.accountId,
     ]);
     expect(await order()).toEqual([2]);
+    s.honest.balance = balance;
   });
 
   it('do not hold up others, however many there are', async () => {
