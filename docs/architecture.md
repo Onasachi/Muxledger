@@ -87,9 +87,12 @@ derived from the withdrawal row by a trigger, so it cannot leak or be released t
 A **loss** is what suspense is short of because of one event: money that left and was no payout, or what was spent of
 a deposit that never came. It is borne by name (`repayment`), and as long as any of it is not, payouts that were
 stopped go on only if somebody insists. That is one question. The other is who **owes** it: whoever spent what never
-came, until they have paid it back themselves. Payouts of theirs that were to be paid with it are not made, and what
-those hold is taken back when they are cancelled, or when the deposit turns out to have been real, also if somebody
-else has borne the loss meanwhile. They can be given that back.
+came, until they have paid it back themselves. Of their payouts that were open when that turned out, as many as it
+takes hold it and are not made: first those that are least likely to be made all the same (never signed, then signed
+in vain, then only said not to have been made, then signed), and of those the last that was asked for. That is found
+out whenever a payout is looked at, because one that was signed may be made after all, and then another one holds it.
+What they hold is taken back when they are cancelled, or when the deposit turns out to have been real, also
+if somebody else has borne the loss meanwhile. They can be given that back.
 
 ## Deposits
 
@@ -179,7 +182,9 @@ That protects from paying twice, not from refunding what was paid. So a payout t
 know to be signed fails only if the chain says that its nonce was not spent, the books were found right not
 long before that, for the same reason, and no signature that was forgotten can still be valid. A database
 that was restored or took over shows it (another cluster, timeline, database or table, or ingestion far
-behind), and then giving up takes as long as signatures live, and as RPCs can be behind.
+behind). A disk that was put back does not, so one in which nobody has read the chain for two minutes counts as one.
+Whoever signs and whoever compares have to notice how far the chain is then, and giving up takes as long after that
+as signatures live, and as RPCs can be behind.
 
 ## Reconciliation
 

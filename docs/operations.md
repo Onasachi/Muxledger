@@ -69,9 +69,10 @@ muxledger account extend C...  # contracts that are archived come back when used
 
    A customer who was credited pays it back as far as they still can; the rest is missing, and they owe it
    (`muxledger event losses Acme`). Then payouts stop, whoever else has the money now. The business is told
-   (`event.voided`). Payouts that the customer could not have afforded are named, and not made any more, until
-   they have paid that back themselves. That somebody else bears the loss is no reason to make them. Cancel
-   them (step 7).
+   (`event.voided`). Payouts that hold what the customer owes are named, and not made any more, until they have
+   paid that back themselves: of those that are open, the last that were asked for, and as many as it takes. If
+   one of those was signed, and is made after all, another one holds it (`event losses` names them at any time).
+   That somebody else bears the loss is no reason to make them. Cancel them (step 7).
 
    If there is more than anybody can go through, look some of them up on an explorer, and then
    `muxledger event void-all Acme --asset USDC --reason "INC-12"` undoes all that `RECONCILE_RPC_URL` does not
@@ -172,21 +173,21 @@ muxledger adjust Acme --asset USDC --from fees --to suspense --amount 5000000 --
 
 `GET /v1/withdrawals/:id`, then the withdrawals service's log, which names it.
 
-| Status      | Log                                              |                                                                                                                                      |
-| ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                              |
-| `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                  |
-| `pending`   | nothing                                          | Paused, or the service does not run, or its money was undone (`event void`): cancel it                                               |
-| `pending`   | `was made, and is booked as something else`      | It was made before it was known here. Book the event that is named as what it is: `event settle`.                                    |
-| `pending`   | `the destination is not what it says it is`      | Somebody wrote to the database. Cancel it, and find out who.                                                                         |
-| `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                    |
-| `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or ingestion was far behind. It fails when nothing that was forgotten can be valid any more. |
-| `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                         |
-| `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                                                |
-| `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch?                                 |
-| `submitted` | `its event was never reported to us`             | It was paid, and the RPC left that out. Another RPC, and `rewind`.                                                                   |
-| `submitted` | `money left on terms that fit this payout`       | See below                                                                                                                            |
-| `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                                                            |
+| Status      | Log                                              |                                                                                                                                            |
+| ----------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pending`   | `no payout rule for this token and operator key` | The account's rules and the operator key do not fit. `doctor` says how.                                                                    |
+| `pending`   | `the pool holds less than the books say`         | Treat as a mismatch                                                                                                                        |
+| `pending`   | nothing                                          | Paused, or the service does not run, or its money was undone (`event void`): cancel it                                                     |
+| `pending`   | `was made, and is booked as something else`      | It was made before it was known here. Book the event that is named as what it is: `event settle`.                                          |
+| `pending`   | `the destination is not what it says it is`      | Somebody wrote to the database. Cancel it, and find out who.                                                                               |
+| `pending`   | `ingestion is behind; not signing payouts`       | See below; payouts continue when it has caught up                                                                                          |
+| `pending`   | `not giving up on a payout yet`                  | The database was restored or took over, or nobody was reading for a while. It fails when nothing that was forgotten can be valid any more. |
+| `pending`   | nothing, and no mismatch                         | Waiting for proof that the books match the chain. Is the reconciler running?                                                               |
+| `submitted` | `payout not accepted`                            | Submitter trouble: fee account empty, Relayer down or at capacity. Repeats by itself.                                                      |
+| `submitted` | `waiting for the books to match the chain`       | Expired, and reconciliation has not succeeded since. Is the reconciler running? Is there a mismatch?                                       |
+| `submitted` | `its event was never reported to us`             | It was paid, and the RPC left that out. Another RPC, and `rewind`.                                                                         |
+| `submitted` | `money left on terms that fit this payout`       | See below                                                                                                                                  |
+| `submitted` | `the chain no longer remembers this nonce`       | See below                                                                                                                                  |
 
 A `pending` payout can be cancelled: `muxledger withdrawal fail Acme <id> --reason "..."`. That needs books
 that were found to match the chain within the last hundred ledgers, because only then is it certain that it
@@ -243,7 +244,8 @@ Deposits are final. If that customer agrees, `POST /v1/transfers`.
 ### Webhooks fail
 
 The dashboard shows the last error. After 24 hours an event is given up on; fix the endpoint and
-redeliver from there. Rotate a secret that leaked:
+redeliver from there. A business that has no webhook gets all that has happened when it sets one, from the
+beginning. Rotate a secret that leaked:
 
 ```sh
 muxledger webhook rotate Acme
@@ -284,17 +286,25 @@ Its secrets, and so its role in the database.
    ```sql
    ALTER ROLE muxledger_api PASSWORD '...';
    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'muxledger_api';
+   SELECT gid FROM pg_prepared_xacts WHERE owner = 'muxledger_api';  -- ROLLBACK PREPARED '<gid>'
    ```
+
+   (`max_prepared_transactions` is 0 unless somebody has changed that, and `doctor` says if it is not.)
 3. `muxledger verify`, and against the digests that you have kept.
 4. If it was the ingestor: `rewind` to before that, so that everything is read and compared again. What was
-   planted is named by `reconcile`; undo it, as above. If it was the reconciler: the same.
+   planted is named by `reconcile`; undo it, as above. If it was the reconciler: the same. If it was the
+   withdrawals service: `rewind` by a few ledgers, which says where the chain is: payouts may wait for somewhere
+   else, before they fail (`reading.noticed` and `database.replaced` in the audit log say who has said so).
 5. If it was the API: go through the payouts, transfers, assignments and customers that were asked for since
    (`GET /v1/withdrawals`, `GET /v1/suspense?status=assigned`), and cancel what nobody wanted while it is still
-   pending. The business uses new `Idempotency-Key`s from then on: an old one may have been answered already, by
-   somebody else. It also looks again at what webhooks have told it since, and at what it has not heard of: a
-   deposit that was reported twice, differently, is the one that `GET /v1/customers/:id/entries` shows.
-6. If it was the API or the webhooks service: webhooks since then may have been said to be delivered, or given up
-   on. Deliver them again: `POST /v1/webhooks/deliveries/:id/redeliver`.
+   pending. If there is more than anybody can go through, all that were asked for since:
+   `muxledger withdrawal fail-all Acme --since 2026-01-31T12:00:00Z --reason INC-16`. The business uses new
+   `Idempotency-Key`s from then on: an old one may have been answered already, by somebody else. It also looks
+   again at what webhooks have told it since, and at what it has not heard of: a deposit that was reported twice,
+   differently, is the one that `GET /v1/customers/:id/entries` shows.
+6. If it was the webhooks service: webhooks since then may have been said to be delivered, or given up on. Deliver
+   them again: `POST /v1/webhooks/deliveries/:id/redeliver`. (What it has taken in hand, or put off, it has for a
+   quarter of an hour, or two hours.)
 7. `muxledger withdrawals resume Acme`.
 
 ### The database was restored
@@ -318,15 +328,16 @@ chain has not.
 
 1. Start nothing but Postgres. `muxledger withdrawals pause Acme --reason restore`. Revoke the API keys again that
    were revoked since the backup, and disable what was disabled.
-2. Start everything but the API and the withdrawals service. Create the businesses that are missing with the
-   **nonce key** that `tenant create` has printed. It is what makes a payout that is asked for again the same
-   payout. Then list the assets that are missing **as of a ledger before they were listed**, so that what was paid
-   of them since is read. (Without that, `asset add` refuses an asset that the pool has paid out within the window
-   of `RECONCILE_RPC_URL`. And it refuses one that was paid before the business was created, unless that was with
-   its nonce key.)
+2. Start everything but the API and the withdrawals service. Create the businesses that are missing with the ID
+   and the **nonce key** that `tenant create` has printed. The nonce key is what makes a payout that is asked for
+   again the same payout; by the ID, webhooks that are sent again have the names they had. Then list the assets
+   that are missing **as of a ledger before they were listed**, so that what was paid of them since is read.
+   (Without that, `asset add` refuses an asset that the pool has paid out within the window of
+   `RECONCILE_RPC_URL`. And it refuses one that was paid before the business was created, unless that was with its
+   nonce key.)
 
    ```sh
-   muxledger tenant create --name Acme --account C... --operator-key ... --nonce-key <hex>
+   muxledger tenant create --name Acme --account C... --operator-key ... --id <id> --nonce-key <hex>
    muxledger asset add Acme USDC:G... --as-of <ledger>
    ```
 
@@ -335,10 +346,11 @@ chain has not.
 
    Then start the rest, and wait until `doctor` says that ingestion has caught up.
 3. Restore the customers that are missing, **before anybody creates them again**, with the addresses
-   that the business has shown them. What arrived for them is credited:
+   that the business has shown them, and the `customer_id` that it has, if it keeps that (otherwise they get
+   another one). What arrived for them is credited:
 
    ```sh
-   muxledger customer restore Acme --ref user_8841 --address WABC...
+   muxledger customer restore Acme --ref user_8841 --address WABC... --id <customer-id>
    ```
 4. Charge the payouts it has never heard of. Each is in `muxledger outflows Acme`. The business knows
    whose it was: from the `withdrawal.confirmed` webhook with that `tx_hash`, or by repeating its
@@ -374,9 +386,12 @@ until the longest signature that may have been forgotten has expired. Steps 4 an
 nothing replaces: what was paid but is not on the books, and what had failed but is in the queue. Synchronous
 replication makes all of this unnecessary. It is worth it.
 
-`doctor` says if your Postgres does not tell that it was restored or promoted. Then, and after you have put
-back a disk as it was less than two minutes before, keep the withdrawals service off for
-`WITHDRAWAL_AUTH_TTL_LEDGERS` (about five minutes).
+A disk that was put back as it was (the snapshot of a volume, say) is the same cluster on the same timeline. It
+gives itself away in that nobody has read the chain for a while: after more than two minutes, payouts do not fail
+before whoever signs and whoever compares have noticed how far the chain is, and everything that may have been
+signed before that has expired. So keep the withdrawals service off for `WITHDRAWAL_AUTH_TTL_LEDGERS` (about five
+minutes) if it was less than two minutes, or if a machine was put back with its memory and its clock, and if
+`doctor` says that your Postgres does not tell that it was restored or promoted.
 
 ## Corrections
 

@@ -115,10 +115,10 @@ muxledger webhook set Acme --url https://acme.example/hooks/muxledger
 muxledger doctor
 ```
 
-The API key and the webhook secret are shown once. Keep the nonce key that `tenant create` prints at least until
-there is a backup with this business in it: a database that has lost the business recognises its payouts by that. If
-the account already holds some of an asset when it is added, that amount is booked to suspense as an opening
-balance; attribute it with `muxledger adjust`.
+The API key and the webhook secret are shown once. Keep the ID and the nonce key that `tenant create` prints at
+least until there is a backup with this business in it: a database that has lost the business recognises its payouts
+by the nonce key, and names what it reports by the ID. If the account already holds some of an asset when it is
+added, that amount is booked to suspense as an opening balance; attribute it with `muxledger adjust`.
 
 **Who submits**
 

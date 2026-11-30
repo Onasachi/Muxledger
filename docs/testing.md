@@ -45,7 +45,8 @@ whatever can be planted can be undone. Texts, numbers, times, names and settings
 among it.
 
 **Failovers** (`failover.test.ts`). A database that has forgotten a signature: a payout that was made, or
-still can be, must not be refunded. And one that is older than what the chain remembers, with an RPC that
+still can be, must not be refunded, also if it was a disk that was put back, which does not show, and an RPC
+says only by and by how far the chain is. And one that is older than what the chain remembers, with an RPC that
 leaves out what was paid since: it must not be paid again either.
 
 **Corrections** (`corrections.test.ts`): what operators undo, and what that leaves behind. **Ways out**
@@ -60,7 +61,7 @@ the end. **Losses** (`losses.test.ts`): who bears what was lost, that nobody doe
 out because of it. **Commands**
 (`commands.test.ts`): the same commands as they are run, with one RPC that lies, one that does not, and an
 archive. **Crowd** (`crowd.test.ts`): everybody at once. Nobody may be in anybody's way for good. **Restores**
-(`restores.test.ts`): backups are put back at random while the chain goes on and forgets.
+(`restores.test.ts`): backups and disks are put back at random while the chain goes on and forgets.
 
 **Legitimate** (`legitimate.test.ts`): what happens on a chain, with the rights that each service has.
 Nothing may be refused.
