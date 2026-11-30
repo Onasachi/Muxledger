@@ -377,6 +377,12 @@ describe('the ingestor', () => {
     // Nothing that is asked for from now on is paid, and the reconciler says why, at once.
     const w = await b.withdraw(thief, 600n);
     expect(w.requestedLedger).toBe(never);
+    // Nor can anybody say that it does not have to wait, as long as that is in the books.
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, now - 1, s.honest.ledger));
+    expect((await b.reload(w)).requestedLedger).toBe(never);
+    await expect(
+      db.query('UPDATE withdrawals SET requested_ledger = $2 WHERE id = $1', [w.id, never - 1]),
+    ).rejects.toThrow('terms cannot change');
     await follows(s, 10);
     expect(await complaints(s)).toEqual([`not_on_chain ${lie.id}`, `not_on_chain ${gift.id}`]);
     expect(await look(as('withdrawals'), s, w.id)).toBe(0);

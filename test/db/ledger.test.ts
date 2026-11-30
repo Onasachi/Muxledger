@@ -1358,6 +1358,32 @@ describe('withdrawals', () => {
     await forge('UPDATE books_proofs SET ledger_seq = 1 WHERE tenant_id = $1', [b.tenant.id]);
   });
 
+  it('wait for whatever moved last, also if it is ahead of where ingestion is', async () => {
+    const b = await Books.create(db);
+    const c = await b.customer();
+    await b.deposit(c, 100n);
+    const paid = await b.withdraw(c, 5n);
+    const requested = async () => (await b.withdraw(c, 1n)).requestedLedger;
+    // In the middle of a ledger, the cursor is at the end of the one before.
+    const events: PoolEvent[] = [
+      b.event({ amount: 1n, toMuxedId: c.muxedId }),
+      b.event({ amount: 1n }),
+      b.payoutEvent(paid, paid.nonce),
+      b.event({ from: b.tenant.account, to: accountAddress(), amount: 1n, spentNonces: [] }),
+    ];
+    for (const event of events) {
+      await b.book(event);
+      await b.resume({ despiteShortfall: true });
+      expect(await requested()).toBe(event.ledger);
+    }
+    // What moves nothing, and other assets, do not count.
+    await b.book(b.event({ amount: 0n }));
+    expect(await requested()).toBe(events.at(-1)!.ledger);
+    b.ledger += 5;
+    await b.ingest([], b.ledger);
+    expect(await requested()).toBe(b.ledger);
+  });
+
   it('wait for a proof that does not depend on the number of customers', async () => {
     const b = await Books.create(db);
     const c = await b.customer();
