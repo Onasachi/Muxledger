@@ -1,6 +1,6 @@
 # On one server
 
-Everything on one virtual server with HTTPS in front, as it was tried: any provider that gives root access to
+Everything on one virtual server with HTTPS in front, as it was done on Testnet, with one core and 2 GB: any provider that gives root access to
 a virtual machine of its own (KVM) will do. [Self-hosting](self-hosting.md) says what the parts are for. For
 Mainnet, the keys belong into a KMS or Vault, and Postgres on more than one machine.
 
@@ -57,18 +57,31 @@ mux up -d
 mux run --rm cli doctor && mux run --rm cli verify
 ```
 
+`SUBMITTER`, `SUBMITTER_SECRET_KEYS` and the operator's key come last, when the old one has stopped for good. If that
+key had another name there: `mux run --rm cli tenant update <business> --operator-key local:OPERATOR_SECRET_KEY`.
+
 `MUXLEDGER_ENCRYPTION_KEY` has to be the old one, or webhook secrets have to be set again. MuxLedger notices that
 the database is another one, and for some minutes no payout fails that a forgotten signature could still make.
 
 ## Backups
 
-Every night, and somewhere else than on that server:
+Every night, for instance as `/usr/local/sbin/muxledger-backup`, from `/etc/cron.d`:
 
 ```sh
-docker exec muxledger-postgres-1 pg_dump -U muxledger -Fc muxledger > muxledger-$(date +%F).dump
+#!/bin/sh
+set -eu
+umask 077
+d=/var/backups/muxledger
+mkdir -p "$d"
+f="$d/muxledger-$(date +%F).dump"
+docker exec muxledger-postgres-1 pg_dump -U muxledger -Fc muxledger > "$f.part"
+docker exec -i muxledger-postgres-1 pg_restore --list < "$f.part" > /dev/null
+mv "$f.part" "$f"
+find "$d" -name 'muxledger-*.dump' -mtime +14 -delete
 ```
 
-with `deploy/.env` and the output of `tenant create`, apart from it. Try to restore one.
+Copy them to somewhere else than that server, and `deploy/.env` and the output of `tenant create` to somewhere else
+again. Try to restore one.
 
 ## A new version
 
