@@ -6,7 +6,9 @@
 # Who cannot name a target (Render) names it here: app, dashboard, render, or render-dashboard.
 ARG MUXLEDGER_IMAGE=app
 
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
+# Whatever is made here is JavaScript, so it is made on the processor at hand, for whichever it is to run on:
+#   docker build --platform linux/amd64 ...
+FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
 RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /repo
 

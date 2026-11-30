@@ -75,3 +75,16 @@ with `deploy/.env` and the output of `tenant create`, apart from it. Try to rest
 ```sh
 git pull && mux build migrate && mux build dashboard && mux up -d
 ```
+
+## A small server
+
+With 2 GB, or one core, build elsewhere, also on another kind of processor, and bring the images along:
+
+```sh
+docker build --platform linux/amd64 -f deploy/Dockerfile --target app -t muxledger .
+docker build --platform linux/amd64 -f deploy/Dockerfile --target dashboard -t muxledger-dashboard .
+docker save muxledger muxledger-dashboard | gzip | ssh <server> 'gunzip | docker load'
+```
+
+and there `git pull && mux up -d --no-build`. `SERVICE_MEMORY=256m` is enough for each service, with 2 GB of swap for
+when all of them start at once.
