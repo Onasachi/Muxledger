@@ -1,5 +1,6 @@
 # What the internet sees of MuxLedger on one server: the API, and the pay page. Certificates are asked
-# for and renewed by themselves. The dashboard is not here: see docs/vps.md.
+# for and renewed by themselves. The dashboard is not here, and neither is anything else that is in
+# deploy/sites: see docs/vps.md.
 {$DOMAIN} {
 	header Strict-Transport-Security "max-age=31536000"
 	header -Server
@@ -18,3 +19,5 @@
 		respond "Not found" 404
 	}
 }
+
+import /etc/caddy/sites/*.caddy

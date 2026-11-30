@@ -41,8 +41,31 @@ nothing else. The dashboard is reached through SSH, and is not for anybody else:
 ssh -L 3000:127.0.0.1:3000 root@<server>      # then http://localhost:3000, with an API key
 ```
 
-(Browsers take `localhost` for secure, so the session cookie works there.) Or it runs
-[on Vercel](vercel.md), and asks the API over HTTPS.
+(Browsers take `localhost` for secure, so the session cookie works there.)
+
+Or from any browser, as a site of its own, with a password in front of the sign-in page, so that strangers do not get
+as far as that. In `deploy/sites/dashboard.caddy`, which is not part of the repository:
+
+```
+dashboard.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	header -Server
+	basic_auth {
+		admin <hash>
+	}
+	reverse_proxy dashboard:3000 {
+		header_up -Authorization
+	}
+}
+```
+
+```sh
+openssl rand -hex 24                          # the password: long and random, so it need not be slow to check
+docker run --rm -it caddy:2-alpine caddy hash-password --algorithm bcrypt --bcrypt-cost 8     # its hash
+mux up -d --no-build --force-recreate proxy
+```
+
+Or it runs [on Vercel](vercel.md), and asks the API over HTTPS.
 
 ## Bringing a database along
 
