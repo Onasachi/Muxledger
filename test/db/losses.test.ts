@@ -11,6 +11,7 @@ import {
   checkInvariants,
   closeDeadAttempt,
   correctOpening,
+  createAsset,
   type Database,
   listLosses,
   liveAttempt,
@@ -27,7 +28,7 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 import { FakeRpc, ingestor, reconciler } from '../helpers/fake-rpc.js';
-import { accountAddress, Books } from '../helpers/fixtures.js';
+import { accountAddress, Books, contractId } from '../helpers/fixtures.js';
 import {
   accountsOf,
   availableOf,
@@ -367,6 +368,69 @@ describe('what was lost', () => {
     expect(await losses()).toEqual([70n]);
     expect(await charge(s, friend.id, 'suspense', 70n, one.id)).toMatchObject({ repaid: 70n });
     expect(await losses()).toEqual([]);
+  });
+
+  it('is of one asset, and settled in that', async () => {
+    const s = await scene();
+    const { b, victim, honest, liar } = s;
+    const token = contractId();
+    const euros = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: b.tenant.id,
+        contract: token,
+        code: 'EURC',
+        issuer: accountAddress(),
+        decimals: 7,
+        openingBalance: 500n,
+        openingLedger: b.ledger,
+      }),
+    );
+    for (const rpc of [honest, liar]) rpc.filters = true;
+    const theft = { from: b.tenant.account, to: accountAddress(), amount: 30n, spentNonces: [] };
+    const [first, second] = [{ ...b.event(theft), token }, b.event(theft)];
+    for (const rpc of [honest, liar]) rpc.events.push(first);
+    happens(s, second);
+    await s.ingest.pollOnce();
+    expect((await listLosses(db, b.tenant.id)).map((l) => [l.asset, l.short])).toEqual([
+      ['EURC', 30n],
+      ['USDC', 30n],
+    ]);
+    expect(await charge(s, victim.id, 'suspense', 100n)).toMatchObject({
+      settled: [{ eventId: second.id, amount: 30n }],
+    });
+    await expect(charge(s, victim.id, 'suspense', 1n, first.id)).rejects.toThrow(
+      'nothing is missing',
+    );
+    expect(await shortfalls(db, b.tenant.id)).toMatchObject([{ asset: 'EURC', short: 30n }]);
+    void euros;
+  });
+
+  it('is settled once by a key, and by that for what was said', async () => {
+    const s = await scene();
+    const { b, victim } = s;
+    const theft = { from: b.tenant.account, to: accountAddress(), amount: 30n, spentNonces: [] };
+    const [first, second] = [b.event(theft), b.event(theft)];
+    happens(s, first, second);
+    await s.ingest.pollOnce();
+    const bear = (about?: string) =>
+      db.tx((tx) =>
+        adjust(tx, b.tenant.id, {
+          asset: 'USDC',
+          from: victim.id,
+          to: 'suspense',
+          amount: 30n,
+          reason: 'x',
+          actor: 'x',
+          key: 'INC-51',
+          ...(about && { for: about }),
+        }),
+      );
+    const settled = [{ eventId: first.id, amount: 30n }];
+    expect(await bear(first.id)).toMatchObject({ repeated: false, settled });
+    expect(await bear(first.id)).toMatchObject({ repeated: true, settled });
+    await expect(bear(second.id)).rejects.toThrow('used for something else');
+    await expect(bear()).rejects.toThrow('used for something else');
+    expect(await balanceOf(s, victim)).toBe(970n);
   });
 
   it('is a fee that was given away, and that was none', async () => {

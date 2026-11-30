@@ -763,6 +763,12 @@ describe('the ingestor', () => {
       `UPDATE ingest_cursor SET advanced_at = '9000-01-01' WHERE tenant_id = $1`,
       [b.tenant.id],
     );
+    const { rows: clock } = await db.query<{ ahead: boolean }>(
+      `SELECT advanced_at > now() AS ahead FROM ingest_cursor
+        WHERE tenant_id = $1 AND stream = 'main'`,
+      [b.tenant.id],
+    );
+    expect(clock).toEqual([{ ahead: false }]);
     await follows(s, 1);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     void victim;
@@ -821,9 +827,26 @@ describe('the ingestor', () => {
         `${name} ${ledger}`,
       ).rejects.toThrow('reading cannot go to');
     }
+    // What is not listed is not read further than what is.
+    const unlisted = (ledger: number) =>
+      as('ingestor').query(
+        `UPDATE ingest_cursor SET cursor = $2, ledger_seq = $3
+          WHERE tenant_id = $1 AND stream = 'unlisted'`,
+        [b.tenant.id, cursor(ledger), ledger],
+      );
+    await db.query(`UPDATE ingest_cursor SET advanced_at = now() WHERE tenant_id = $1`, [
+      b.tenant.id,
+    ]);
+    await unlisted(at + 50);
+    for (const ledger of [at + 200, 2_000_000_000]) {
+      await expect(unlisted(ledger), String(ledger)).rejects.toThrow('reading cannot go to');
+    }
     await follows(s, 1);
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     expect((await getCursor(db, b.tenant.id, 'main')).ledgerSeq).toBe(b.ledger);
+    // And it comes back with the rest.
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, b.ledger - 1, b.ledger));
+    expect((await getCursor(db, b.tenant.id, 'unlisted')).ledgerSeq).toBe(b.ledger);
   });
 
   it('cannot name an event by another number that means the same', async () => {
@@ -1066,6 +1089,33 @@ describe('the ingestor', () => {
     expect(await verdict(s)).toMatchObject({ status: 'ok' });
     // Nobody was told of what moved nothing.
     expect((await b.outbox()).filter((o) => o.type === 'event.voided')).toEqual([]);
+  });
+
+  it('cannot book so much that nobody can compare it', async () => {
+    const s = await scene(db);
+    const { b, victim, honest, ingest } = s;
+    const nothing = b.event({ amount: 0n });
+    await as('ingestor').tx(async (tx) => {
+      for (let n = 1; n <= 1_050; n++) {
+        const planted = inLedger({ ...nothing, txHash: `planted ${n}` }, nothing.ledger, n);
+        await insertEvent(tx, b, planted, { status: 'ignored' });
+      }
+    });
+    // What happened comes after all that, and is booked as it was.
+    happens(s, b.event({ amount: 5n, toMuxedId: victim.muxedId }));
+    await ingest.pollOnce();
+    const found = (await verdict(s))!;
+    expect(found).toMatchObject({ status: 'mismatch', difference: 0n });
+    const { events, events_that_differ: many } = (found as { detail: Record<string, unknown> })
+      .detail as { events: { what: string }[]; events_that_differ: number };
+    expect(new Set(events.map((e) => e.what))).toEqual(new Set(['not_on_chain']));
+    expect(many).toBe(1_002);
+    expect(honest.events).toHaveLength(2);
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE chain_events DISABLE TRIGGER USER');
+      await tx.query(`DELETE FROM chain_events WHERE tx_hash LIKE 'planted %'`);
+      await tx.query('ALTER TABLE chain_events ENABLE TRIGGER USER');
+    });
   });
 
   it('cannot take numbers ahead of those who come later', async () => {
@@ -1405,39 +1455,44 @@ describe('the API', () => {
     }
   });
 
-  it('cannot stop ingestion with a payout to nowhere', async () => {
-    const s = await scene(db);
-    const { b, victim, ingest } = s;
-    const cold = accountAddress();
-    const { of } = await accountsOf(s);
-    // It knows what somebody is about to sign.
-    const { rows } = await as('api').query<{ id: string }>(
-      `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
+  it.each(['transfer', 'burn'] as const)(
+    'cannot stop ingestion with a %s to nowhere',
+    async (type) => {
+      const s = await scene(db);
+      const { b, victim, ingest } = s;
+      // (Paying the issuer burns.)
+      const cold = type === 'burn' ? b.asset.issuer! : accountAddress();
+      const { of } = await accountsOf(s);
+      // It knows what somebody is about to sign.
+      const { rows } = await as('api').query<{ id: string }>(
+        `INSERT INTO withdrawals (id, tenant_id, customer_id, asset_id, account_id, destination,
          destination_base, amount, fee, idem_key, nonce, status)
        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'x', $5, 300, 0, 'k', 4711, 'pending')
        RETURNING id`,
-      [b.tenant.id, victim.id, b.asset.id, of(victim), cold],
-    );
-    const id = rows[0]!.id;
-    const sweep = b.event({
-      from: b.tenant.account,
-      to: cold,
-      amount: 300n,
-      spentNonces: [4711n],
-    });
-    happens(s, sweep);
-    await ingest.pollOnce();
-    expect(await verdict(s)).toMatchObject({ status: 'ok' });
-    expect((await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).length).toBe(1);
-    // It pays nobody, and can be given up.
-    expect(await spentElsewhere(db, await b.reload({ id } as Withdrawal))).toEqual({
-      tx_hash: sweep.txHash,
-    });
-    expect(
-      await db.tx((tx) => failWithdrawal(tx, id, { code: 'x', message: 'x' }, 'spent_elsewhere')),
-    ).toBe('failed');
-    expect(await availableOf(s, victim)).toBe(1_000n);
-  });
+        [b.tenant.id, victim.id, b.asset.id, of(victim), cold],
+      );
+      const id = rows[0]!.id;
+      const sweep = b.event({
+        type,
+        from: b.tenant.account,
+        to: type === 'burn' ? null : cold,
+        amount: 300n,
+        spentNonces: [4711n],
+      });
+      happens(s, sweep);
+      await ingest.pollOnce();
+      expect(await verdict(s)).toMatchObject({ status: 'ok' });
+      expect((await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).length).toBe(1);
+      // It pays nobody, and can be given up.
+      expect(await spentElsewhere(db, await b.reload({ id } as Withdrawal))).toEqual({
+        tx_hash: sweep.txHash,
+      });
+      expect(
+        await db.tx((tx) => failWithdrawal(tx, id, { code: 'x', message: 'x' }, 'spent_elsewhere')),
+      ).toBe('failed');
+      expect(await availableOf(s, victim)).toBe(1_000n);
+    },
+  );
 
   it('cannot use up what others need', async () => {
     const s = await scene(db);

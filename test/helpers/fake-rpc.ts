@@ -44,8 +44,8 @@ export class FakeRpc {
   ledger = 1_000;
   /** Of the oldest event that it has. */
   oldest = 1;
-  /** Age of the latest ledger. */
-  ageMs = 1_000;
+  /** Age of the latest ledger, if it says when that closed. */
+  ageMs: number | null = 1_000;
   passphrase = PASSPHRASE;
   /** What happened, if one believes this RPC. */
   events: PoolEvent[] = [];
@@ -95,7 +95,8 @@ export class FakeRpc {
 
   #answer(method: string, params: never): object {
     const ok = (result: object) => ({ result: { latestLedger: this.ledger, ...result } });
-    const closed = String(Math.floor((Date.now() - this.ageMs) / 1_000));
+    const closed =
+      this.ageMs === null ? undefined : String(Math.floor((Date.now() - this.ageMs) / 1_000));
     switch (method) {
       case 'getHealth':
         return ok({
@@ -129,7 +130,7 @@ export class FakeRpc {
       filters: TopicFilter[];
       pagination: { cursor?: string; limit: number };
     },
-    closed: string,
+    closed: string | undefined,
   ): object {
     const { limit } = params.pagination;
     const cursor = params.pagination.cursor ?? endOfLedgerCursor(params.startLedger! - 1);

@@ -439,6 +439,39 @@ describe('a payout that was made, and booked as something else', () => {
   });
 });
 
+describe('withdrawal fail --despite', () => {
+  it('gives up on a payout that something looks like, if somebody says that it is not', async () => {
+    const { s, run } = await operated();
+    const { b, victim, honest } = s;
+    const cold = accountAddress();
+    // Asked for at the moment at which an admin moves as much to the same place.
+    const { w, sweep } = await db.tx(async (tx) => {
+      const again = await requestWithdrawal(tx, b.tenant.id, {
+        customerId: victim.id,
+        asset: b.asset.id,
+        amount: 300n,
+        destination: cold,
+        idempotencyKey: 'order-2',
+      });
+      const event = b.payoutEvent(again, again.nonce);
+      await seen(s, event);
+      return { w: again, sweep: event };
+    });
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
+    honest.spent.clear();
+    const fail = (...more: string[]) => run(ops.withdrawalFail, w.id, '--reason', 'x', ...more);
+    expect(await fail()).toContain(`add --despite ${sweep.id}`);
+    expect(await fail('--despite', 'x')).toContain(`add --despite ${sweep.id}`);
+    expect(await fail('--despite', sweep.id)).toBe('cancelled');
+    expect(await availableOf(s, victim)).toBe(1_000n);
+    const { rows } = await db.query<{ detail: object }>(
+      `SELECT detail FROM audit_log WHERE tenant_id = $1 AND action = 'withdrawal.cancelled'`,
+      [b.tenant.id],
+    );
+    expect(rows).toEqual([{ detail: { reason: 'x', despite: [sweep.id] } }]);
+  });
+});
+
 describe('what an outflow spent', () => {
   /** An admin moves 300 to a cold wallet, where a customer has asked to be paid 300. */
   async function swept(options: { archive?: boolean }) {

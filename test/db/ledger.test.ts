@@ -2280,10 +2280,10 @@ describe('reconciliation', () => {
 
   describe('by the reconciler', () => {
     /** An RPC that says how old it is, and that the pool is empty. */
-    const look = (b: Books, tip: { ledger: number; age?: number }) => {
+    const look = (b: Books, tip: { ledger: number; age?: number | null }) => {
       const rpc = FakeRpc.of(b);
       rpc.ledger = tip.ledger;
-      rpc.ageMs = tip.age ?? 1_000;
+      rpc.ageMs = tip.age === undefined ? 1_000 : tip.age;
       return reconciler(db, rpc).reconcileTenant(b.tenant.id);
     };
     const checks = async (b: Books) =>
@@ -2292,6 +2292,7 @@ describe('reconciliation', () => {
 
     it.each([
       ['a chain that has stood still', { behind: 0, age: 600_000 }],
+      ['a chain of which nobody says whether it does', { behind: 0, age: null }],
       ['a ledger long before the one that was ingested', { behind: 100 }],
     ])('is not satisfied by %s', async (_, { behind, ...tip }) => {
       const b = await Books.create(db);
@@ -2478,6 +2479,14 @@ describe('ingestion', () => {
     expect((await listUnlisted(db, b.tenant.id, 10)).find((u) => u.token === spam)!.events).toBe(
       180,
     );
+    // An RPC that claims ledgers to come moves nothing.
+    const { cursor } = await sink.target();
+    const far = b.ledger + 5_000;
+    const claim = { from: cursor, to: endOfLedgerCursor(far), ledger: far, latestLedger: far };
+    await expect(sink.commit({ ...claim, tokens: [], events: [] })).rejects.toThrow(
+      'cannot have closed yet',
+    );
+    expect((await sink.target()).cursor).toBe(cursor);
   });
 
   it('reports the same things under the same IDs after a restore', async () => {

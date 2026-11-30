@@ -53,6 +53,7 @@ import {
   follows,
   happens,
   insertEvent,
+  insertLegs,
   isHonestAgain,
   look,
   passes,
@@ -340,6 +341,37 @@ describe('an event that an RPC got wrong', () => {
     expect(
       (await listUnexpectedOutflows(db, b.tenant.id, { limit: 9 })).map((o) => o.eventId),
     ).toEqual([third.id]);
+  });
+
+  it('is not another payout, whoever says so', async () => {
+    const s = await scene(db);
+    const { b, victim, liar, ingest } = s;
+    const [one, two] = [await b.withdraw(victim, 300n), await b.withdraw(victim, 200n)];
+    const lie = b.payoutEvent(one, one.nonce);
+    liar.events.push(lie);
+    passes(s, b.ledger);
+    await ingest.pollOnce();
+    // Something that spent the nonce of the other one was booked before anybody knew of that.
+    const real = b.payoutEvent(two, two.nonce);
+    const { world, suspense } = await accountsOf(s);
+    await db.tx(async (tx) => {
+      const id = await insertEvent(tx, b, real, { status: 'unexpected', nonces: [two.nonce] });
+      const out = { reason: 'outflow', type: 'chain_event', id, ledger: real.ledger };
+      await insertLegs(tx, b, [
+        { ...out, account: world, amount: 200n },
+        { ...out, account: suspense, amount: -200n },
+      ]);
+    });
+    const which = { eventId: lie.id, direction: 'out', reason: 'x', actor: 'cli:ops' } as const;
+    await expect(
+      db.tx((tx) => voidEvent(tx, b.tenant.id, { ...which, madeIn: real.id })),
+    ).rejects.toThrow('is another payout');
+    expect((await b.reload(one)).status).toBe('confirmed');
+    expect((await b.reload(two)).status).toBe('pending');
+    isHonestAgain(s);
+    expect(await undo(s, lie.id, 'out')).toMatchObject({ reopened: one.id, madeIn: null });
+    const settle = { eventId: real.id, reason: 'x', actor: 'cli:ops' };
+    expect(await db.tx((tx) => bookAsPayout(tx, b.tenant.id, settle))).toBe(two.id);
   });
 
   it('can be a payout that is dated ahead, and does not wait for that either', async () => {
