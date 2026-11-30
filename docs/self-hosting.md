@@ -9,7 +9,8 @@
   them.
 - Something that pays network fees: a funded account, or an OpenZeppelin Relayer.
 
-Try everything on Testnet first. Nothing below differs on Mainnet except the values.
+Try everything on Testnet first. Nothing below differs on Mainnet except the values. From an empty server to a
+running one with HTTPS, in short: [On one server](vps.md).
 
 ## 1. Configure
 

@@ -1,0 +1,20 @@
+# What the internet sees of MuxLedger on one server: the API, and the pay page. Certificates are asked
+# for and renewed by themselves. The dashboard is not here: see docs/vps.md.
+{$DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	header -Server
+
+	handle /v1/* {
+		reverse_proxy api:8080
+	}
+	handle /healthz {
+		reverse_proxy api:8080
+	}
+	@pay path /pay /pay/* /_next/*
+	handle @pay {
+		reverse_proxy pay:3000
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

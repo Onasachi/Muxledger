@@ -62,6 +62,7 @@ await mux.withdrawals.create(
 | [Architecture](docs/architecture.md) | How it works, and why payouts cannot happen twice                      |
 | [API](docs/api.md)                   | Endpoints, errors, webhooks                                            |
 | [Self-hosting](docs/self-hosting.md) | From nothing to a running business                                     |
+| [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
 | [Operations](docs/operations.md)     | Alerts and runbooks                                                    |
 | [Security](docs/security.md)         | Who can do what, limits, checklist for Mainnet                         |
 | [Testing](docs/testing.md)           | What is tested and how to run it                                       |

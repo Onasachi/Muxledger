@@ -1,0 +1,77 @@
+# On one server
+
+Everything on one virtual server with HTTPS in front, as it was tried: any provider that gives root access to
+a virtual machine of its own (KVM) will do. [Self-hosting](self-hosting.md) says what the parts are for. For
+Mainnet, the keys belong into a KMS or Vault, and Postgres on more than one machine.
+
+## The server
+
+Two cores, 4 GB of memory (it runs in less than 1 GB; building the images takes more), 40 GB of disk, Ubuntu
+24.04, a public IPv4 address. Log in with an SSH key, as root:
+
+```sh
+apt-get update && apt-get -y upgrade && apt-get -y install git ufw unattended-upgrades
+curl -fsSL https://get.docker.com | sh        # unless Docker is there
+ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable
+```
+
+A name has to lead to the server, for the certificate: an `A` record of a domain of yours. To try things out
+without one, `<address with dashes>.sslip.io` does (`203-0-113-7.sslip.io` for 203.0.113.7).
+
+## MuxLedger
+
+```sh
+git clone https://bitbucket.org/crackedstudios/muxledger.git /opt/muxledger && cd /opt/muxledger
+sh deploy/setup.sh                            # writes deploy/.env with fresh secrets, mode 600
+```
+
+In `deploy/.env`: the network and its RPCs (`RECONCILE_RPC_URL` at another provider), `SUBMITTER=direct` and
+`SUBMITTER_SECRET_KEYS`, `TRUST_PROXY=1`, `PUBLIC_PAY=true`, and `DOMAIN=<the name>`. Then:
+
+```sh
+alias mux='docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.proxy.yml --profile pay'
+mux build migrate && mux build dashboard && mux up -d
+mux run --rm cli doctor
+```
+
+The internet sees `https://<the name>/v1/...` and the pay page, `https://<the name>/pay/<W address>`, and
+nothing else. The dashboard is reached through SSH, and is not for anybody else:
+
+```sh
+ssh -L 3000:127.0.0.1:3000 root@<server>      # then http://localhost:3000, with an API key
+```
+
+(Browsers take `localhost` for secure, so the session cookie works there.)
+
+## Bringing a database along
+
+Only one of them may make payouts. Stop the old one first, and then, with the new one up once so that its
+roles are there:
+
+```sh
+mux stop api ingestor withdrawals webhooks reconciler dashboard pay proxy
+ssh <old machine> 'pg_dump -U muxledger -d muxledger --no-owner --no-privileges --clean --if-exists' \
+  | docker exec -i muxledger-postgres-1 psql -q -v ON_ERROR_STOP=1 -U muxledger -d muxledger
+mux run --rm migrate migrate                  # grants the roles what they need
+mux up -d
+mux run --rm cli doctor && mux run --rm cli verify
+```
+
+`MUXLEDGER_ENCRYPTION_KEY` has to be the old one, or webhook secrets have to be set again. MuxLedger notices that
+the database is another one, and for some minutes no payout fails that a forgotten signature could still make.
+
+## Backups
+
+Every night, and somewhere else than on that server:
+
+```sh
+docker exec muxledger-postgres-1 pg_dump -U muxledger -Fc muxledger > muxledger-$(date +%F).dump
+```
+
+with `deploy/.env` and the output of `tenant create`, apart from it. Try to restore one.
+
+## A new version
+
+```sh
+git pull && mux build migrate && mux build dashboard && mux up -d
+```
