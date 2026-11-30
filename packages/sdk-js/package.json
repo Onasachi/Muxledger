@@ -2,7 +2,7 @@
   "name": "@muxledger/sdk",
   "version": "0.1.0",
   "description": "Typed client for MuxLedger: deposit addresses, balances, transfers, payouts and webhooks.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,6 +16,7 @@
   },
   "files": [
     "dist",
+    "LICENSE",
     "README.md"
   ],
   "sideEffects": false

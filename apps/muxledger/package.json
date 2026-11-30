@@ -2,7 +2,7 @@
   "name": "@muxledger/app",
   "version": "0.1.0",
   "description": "MuxLedger services and command line.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

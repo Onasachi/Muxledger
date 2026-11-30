@@ -2,7 +2,7 @@
   "name": "@muxledger/withdrawals",
   "version": "0.1.0",
   "description": "Builds, authorizes and submits payouts, and follows each one to a provable end.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

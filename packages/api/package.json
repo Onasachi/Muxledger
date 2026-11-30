@@ -2,7 +2,7 @@
   "name": "@muxledger/api",
   "version": "0.1.0",
   "description": "MuxLedger REST API.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

@@ -92,5 +92,4 @@ docs/
 
 ## Licence
 
-`packages/stellar` and `packages/ingestor` are Apache-2.0. No licence has been chosen for the rest
-yet, so all rights are reserved.
+[MIT](LICENSE), but for `packages/stellar` and `packages/ingestor`, which are Apache-2.0.
