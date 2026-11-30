@@ -82,9 +82,9 @@ USER node
 ENTRYPOINT ["sh", "start.sh"]
 CMD ["serve"]
 
-# Render says where the API is in its private network as host:port.
+# Render says where the API is in its private network, as host:port.
 FROM dashboard AS render-dashboard
-CMD ["sh", "-c", "export MUXLEDGER_API_URL=\"http://$MUXLEDGER_API_HOSTPORT\"; exec node apps/dashboard/server.js"]
+CMD ["sh", "-c", "export MUXLEDGER_API_URL=\"${MUXLEDGER_API_URL:-http://$MUXLEDGER_API_HOSTPORT}\"; exec node apps/dashboard/server.js"]
 
 # The one that was named.
 FROM ${MUXLEDGER_IMAGE}

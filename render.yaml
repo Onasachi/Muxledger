@@ -3,7 +3,7 @@
 # MuxLedger on Render, for Testnet. How to use it, and what it costs: docs/render.md
 # For Mainnet, see docs/self-hosting.md instead.
 databases:
-  - name: muxledger-db
+  - name: muxledger-testnet-db
     plan: 0.1c-256mb
     # What is left out here is 15, and paid for. It can grow later, but not shrink.
     diskSizeGB: 1
@@ -18,7 +18,7 @@ services:
   # All of MuxLedger in one process. Not on a free plan: that one sleeps when nobody visits, and
   # what sleeps neither credits deposits nor makes payouts.
   - type: web
-    name: muxledger
+    name: muxledger-testnet
     runtime: docker
     plan: 0.5c-512mb
     region: frankfurt
@@ -32,9 +32,11 @@ services:
         value: render
       - key: OWNER_DATABASE_URL
         fromDatabase:
-          name: muxledger-db
+          name: muxledger-testnet-db
           property: connectionString
       - key: APP_DB_PASSWORD
+        generateValue: true
+      - key: MUXLEDGER_ENCRYPTION_KEY
         generateValue: true
       - key: DATABASE_POOL_SIZE
         value: "15"
@@ -49,19 +51,11 @@ services:
         value: "1"
       - key: PUBLIC_PAY
         value: "true"
-      - key: SUBMITTER
-        value: direct
-      # Secrets, which Render asks for. (The encryption key is the one that the database was filled with.)
-      - key: MUXLEDGER_ENCRYPTION_KEY
-        sync: false
-      - key: SUBMITTER_SECRET_KEYS
-        sync: false
-      - key: TESTNET_OPERATOR_SEED
-        sync: false
-
+      # Payouts are queued until SUBMITTER, SUBMITTER_SECRET_KEYS and the operator's key are added
+      # by hand, in the service's Environment. They are not here, so nothing here changes them.
   # The dashboard, for who has an API key. It may sleep.
   - type: web
-    name: muxledger-dashboard
+    name: muxledger-testnet-dashboard
     runtime: docker
     plan: free
     region: frankfurt
@@ -76,7 +70,7 @@ services:
         value: admin
       - key: MUXLEDGER_API_HOSTPORT
         fromService:
-          name: muxledger
+          name: muxledger-testnet
           type: web
           property: hostport
       - key: DASHBOARD_SECRET
@@ -84,7 +78,7 @@ services:
 
   # The pay page, for strangers: a process of its own, without the session secret. It may sleep.
   - type: web
-    name: muxledger-pay
+    name: muxledger-testnet-pay
     runtime: docker
     plan: free
     region: frankfurt
@@ -99,7 +93,7 @@ services:
         value: pay
       - key: MUXLEDGER_API_HOSTPORT
         fromService:
-          name: muxledger
+          name: muxledger-testnet
           type: web
           property: hostport
       - key: STELLAR_RPC_URL

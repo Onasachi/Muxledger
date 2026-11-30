@@ -8,11 +8,9 @@ set -eu
 cd "$(dirname "$0")"
 [ $# -gt 0 ] || set -- serve
 case "$1" in
+  serve) DATABASE_URL="$(node database.mjs set-up)" ;;
   migrate) DATABASE_URL="$OWNER_DATABASE_URL" ;;
-  *)
-    if [ "$1" = serve ]; then node database.mjs set-up; fi
-    DATABASE_URL="$(node database.mjs url)"
-    ;;
+  *) DATABASE_URL="$(node database.mjs)" ;;
 esac
 export DATABASE_URL
 exec env -u OWNER_DATABASE_URL -u APP_DB_PASSWORD \
