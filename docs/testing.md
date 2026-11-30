@@ -105,6 +105,9 @@ by one, a wrong account, a trigger that looks away), and the tests run against e
 these went unnoticed. There are tests for them now, but for one: that a promoted replica counts as another
 database was tried by hand, with a real one. Looking into them turned up bugs that were not among them.
 
+What has changed since was broken in the same way. Of the last round, 114 places: 7 went unnoticed at first. Six
+of those have tests now, and the seventh makes no difference to anything that can happen.
+
 Earlier versions of this page claimed more than was true: the first model test paid out about three
 times in sixty random histories, so most of what it was said to prove, it had hardly tried.
 
