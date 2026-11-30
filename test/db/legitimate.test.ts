@@ -1,6 +1,8 @@
 /** Things that happen. Every service has the rights that it has, and nothing may be refused. */
 import {
+  accountId,
   adjust,
+  assetTotals,
   assignSuspense,
   type Customer,
   checkInvariants,
@@ -32,11 +34,12 @@ import { accountAddress, another, Books, contractId } from '../helpers/fixtures.
 import { waited } from '../helpers/two-rpcs.js';
 
 let db: Database;
+let owner: Database;
 let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 
 beforeAll(async () => {
-  ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
+  ({ db, owner, as, drop } = await createDatabase(inject('databaseUrl')));
 });
 afterEach(async () => {
   expect(await checkInvariants(db)).toEqual([]);
@@ -235,6 +238,43 @@ it('fees that are kept, given away, and kept again', async () => {
     );
   }
   expect(await balance(s, c)).toBe(10_000n - 30n + 8n);
+});
+
+it('fees that are below zero, from when that was possible, and come up again', async () => {
+  const s = await scene();
+  const { b, c } = s;
+  const scope = { tenantId: b.tenant.id, assetId: b.asset.id };
+  const fees = await db.tx((tx) => accountId(tx, { ...scope, kind: 'fees' }));
+  const { accountId: account } = await pay(s, accountAddress(), 1n);
+  const gift = (amount: bigint) =>
+    owner.tx(async (tx) => {
+      const { rows } = await tx.query<{ id: string }>('SELECT gen_random_uuid() AS id');
+      const id = rows[0]!.id;
+      for (const [to, signed] of [
+        [fees, -amount],
+        [account, amount],
+      ] as const) {
+        await tx.query(
+          `INSERT INTO ledger_entries (tenant_id, txn_id, account_id, amount, balance_after, reason,
+                                       ref_type, ref_id)
+           VALUES ($1, $2, $3, $4, 0, 'adjust', 'adjustment', $2::uuid::text)`,
+          [b.tenant.id, id, to, signed.toString()],
+        );
+      }
+      await tx.query(
+        `INSERT INTO audit_log (tenant_id, actor, action, target) VALUES ($1, 'x', 'ledger.adjusted', $2)`,
+        [b.tenant.id, id],
+      );
+    });
+  await expect(gift(20n)).rejects.toThrow('there are not that many fees');
+  await owner.query('ALTER TABLE ledger_accounts DISABLE TRIGGER ledger_account_guard');
+  await gift(20n);
+  await owner.query('ALTER TABLE ledger_accounts ENABLE TRIGGER ledger_account_guard');
+  const w = await pay(s, accountAddress(), 10n, 5n);
+  await happen(s, b.payoutEvent(w, w.nonce));
+  expect((await assetTotals(db, b.tenant.id, b.asset.id)).fees).toBe(-15n);
+  await expect(gift(1n)).rejects.toThrow('there are not that many fees');
+  expect(await balance(s, c)).toBe(10_000n + 20n - 15n);
 });
 
 it('a payout from one business to a customer of another', async () => {

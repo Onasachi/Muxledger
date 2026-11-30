@@ -32,6 +32,7 @@ import {
   passes,
   type Queries,
   type Scene,
+  saysOf,
   scene,
   verdict,
 } from '../helpers/two-rpcs.js';
@@ -647,6 +648,38 @@ describe('the ingestor', () => {
     await expect(collect('app', of(thief), 51n)).rejects.toThrow('nothing happened that');
     await collect('app', of(thief), 50n);
     expect(await balanceOf(s, thief)).toBe(700n);
+  });
+
+  it('cannot collect from whoever a deposit was not for', async () => {
+    const s = await scene(db);
+    const { b, victim, thief, liar } = s;
+    const real = b.event({ amount: 500n, toMuxedId: victim.muxedId });
+    happens(s, real);
+    saysOf(liar, real, { toMuxedId: thief.muxedId });
+    await s.ingest.pollOnce();
+    const all = { from: thief.id, to: victim.id, asset: b.asset.id, amount: 500n };
+    await db.tx((tx) => transfer(tx, b.tenant.id, all));
+    expect(await undo(s, real.id)).toEqual({ fromCustomer: 0n, suspense: -500n, unfunded: [] });
+    isHonestAgain(s);
+    happens(s, b.event({ amount: 900n, toMuxedId: thief.muxedId }));
+    await db.tx((tx) => rewindCursor(tx, b.tenant.id, real.ledger - 1, s.honest.ledger));
+    await s.ingest.pollOnce();
+    expect(await balanceOf(s, victim)).toBe(2_000n);
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT id FROM chain_events WHERE tenant_id = $1 AND event_id = $2 AND status = 'void'`,
+      [b.tenant.id, real.id],
+    );
+    const { suspense, of } = await accountsOf(s);
+    const back = { reason: 'repayment', type: 'chain_event', id: rows[0]!.id };
+    const legs = [
+      { ...back, account: of(thief), amount: -500n },
+      { ...back, account: suspense, amount: 500n },
+    ];
+    await expect(as('ingestor').tx((tx) => insertLegs(tx, b, legs))).rejects.toThrow(
+      'nothing happened that',
+    );
+    await db.tx((tx) => insertLegs(tx, b, legs));
+    expect(await verdict(s)).toMatchObject({ status: 'ok' });
   });
 });
 
