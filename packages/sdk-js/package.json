@@ -1,23 +1,51 @@
 {
   "name": "@muxledger/sdk",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "description": "Typed client for MuxLedger: deposit addresses, balances, transfers, payouts and webhooks.",
+  "keywords": [
+    "muxledger",
+    "stellar",
+    "soroban",
+    "virtual accounts",
+    "muxed",
+    "deposits",
+    "payouts",
+    "ledger"
+  ],
   "license": "MIT",
-  "private": true,
+  "author": "crackedstudios",
+  "homepage": "https://bitbucket.org/crackedstudios/muxledger/src/main/packages/sdk-js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://bitbucket.org/crackedstudios/muxledger.git",
+    "directory": "packages/sdk-js"
+  },
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
-    "LICENSE",
-    "README.md"
+    "src",
+    "!src/**/*.test.ts",
+    "CHANGELOG.md"
   ],
-  "sideEffects": false
+  "sideEffects": false,
+  "scripts": {
+    "prepack": "rm -rf dist tsconfig.tsbuildinfo && tsc -b"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "beta",
+    "registry": "https://registry.npmjs.org/"
+  }
 }

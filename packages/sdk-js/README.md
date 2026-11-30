@@ -1,12 +1,26 @@
 # @muxledger/sdk
 
-Client for the MuxLedger API. No dependencies; runs on Node 22+, Deno, Bun and edge runtimes. Keep it
-on your server: the API key can move money.
+Client for the API of [MuxLedger](https://bitbucket.org/crackedstudios/muxledger): virtual accounts for Stellar
+smart accounts.
+
+> **Beta, for Testnet.** MuxLedger has not been audited, and this may still change. Do not use it with money that
+> matters.
+
+```sh
+npm install @muxledger/sdk@beta
+```
+
+Node 22 or later, Deno, or Bun. It has no dependencies, and needs nothing but web standards (`fetch`, WebCrypto), so
+edge runtimes should do as well. Keep it on your server, and use `https://` outside of a private network: the API key
+can move money.
 
 ```ts
 import { MuxLedger } from '@muxledger/sdk';
 
-const mux = new MuxLedger({ baseUrl: 'https://api.muxledger.internal', apiKey });
+const mux = new MuxLedger({
+  baseUrl: 'https://muxledger.example.com',
+  apiKey: process.env.MUXLEDGER_API_KEY!,
+});
 
 const customer = await mux.customers.create(
   { external_ref: 'user_8841' },
@@ -36,7 +50,8 @@ key, so a call never takes effect twice. Pass `idempotencyKey` from your own dat
 holds across a crash of your process.
 
 **Errors.** `MuxLedgerError` has `status`, `code` and `details`: the API refused. After a
-`MuxLedgerConnectionError` the outcome is unknown; repeat the call with the same key.
+`MuxLedgerConnectionError` the outcome is unknown; repeat the call with the same key. Redirects are not followed:
+the key would go wherever they lead.
 
 **Pages.** `for await (const e of mux.all((p) => mux.customers.entries(id, p), {}))`.
 

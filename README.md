@@ -65,6 +65,7 @@ await mux.withdrawals.create(
 | [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
 | [On Render](docs/render.md)          | Testnet, without a server of one's own                                 |
 | [On Vercel](docs/vercel.md)          | The dashboard, if it is to be somewhere else                           |
+| [Publishing](docs/publishing.md)     | The SDK, on npm                                                        |
 | [Operations](docs/operations.md)     | Alerts and runbooks                                                    |
 | [Security](docs/security.md)         | Who can do what, limits, checklist for Mainnet                         |
 | [Testing](docs/testing.md)           | What is tested and how to run it                                       |

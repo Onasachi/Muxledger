@@ -70,11 +70,18 @@ export class MuxLedger {
   readonly #fetch: typeof fetch;
 
   constructor(options: MuxLedgerOptions) {
+    // An environment variable that is not set ends up here as undefined, whatever the types say.
+    if (!/^https?:\/\/./.test(options.baseUrl ?? '')) {
+      throw new TypeError('baseUrl must be set, and begin with https:// (or http://)');
+    }
+    if (!options.apiKey) throw new TypeError('apiKey must be set');
     this.#base = options.baseUrl.replace(/\/+$/, '');
     this.#apiKey = options.apiKey;
     this.#timeoutMs = options.timeoutMs ?? 15_000;
     this.#maxRetries = options.maxRetries ?? 3;
-    this.#fetch = options.fetch ?? fetch;
+    // Some runtimes refuse to have theirs called as a method of something else.
+    const call = options.fetch ?? fetch;
+    this.#fetch = (input, init) => call(input, init);
   }
 
   readonly customers = {
@@ -279,9 +286,20 @@ export class MuxLedger {
           },
           ...(body !== undefined && { body }),
           signal: AbortSignal.timeout(this.#timeoutMs),
-          redirect: 'error',
+          // Following one would take the key to wherever it leads. (Not every runtime has `error`.)
+          redirect: 'manual',
         });
         if (response.ok) return (await response.json()) as T;
+        if (response.type === 'opaqueredirect' || Math.floor(response.status / 100) === 3) {
+          const to = response.headers.get('location');
+          throw new MuxLedgerError(
+            response.status,
+            'unexpected_redirect',
+            `${this.#base} redirects${to ? ` to ${to}` : ''}: is that the right baseUrl?`,
+            undefined,
+            null,
+          );
+        }
         failure = await toError(response);
         if (response.status !== 429 && response.status < 500) throw failure;
         retryAfterMs = Number(response.headers.get('retry-after') ?? 0) * 1_000;

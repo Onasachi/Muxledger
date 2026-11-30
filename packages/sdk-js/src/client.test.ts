@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MuxLedger, MuxLedgerConnectionError, MuxLedgerError } from './client.js';
 import { verifyWebhook, WebhookVerificationError } from './webhooks.js';
 
@@ -26,6 +26,43 @@ function client(...answers: Answer[]) {
 }
 
 describe('MuxLedger', () => {
+  it('says what is missing', () => {
+    const missing = undefined as unknown as string;
+    expect(() => new MuxLedger({ baseUrl: missing, apiKey: 'mxl_key' })).toThrow(/baseUrl/);
+    expect(() => new MuxLedger({ baseUrl: 'mux.test', apiKey: 'mxl_key' })).toThrow(/baseUrl/);
+    expect(() => new MuxLedger({ baseUrl: 'https://mux.test', apiKey: missing })).toThrow(/apiKey/);
+    expect(() => new MuxLedger({ baseUrl: 'https://mux.test', apiKey: '' })).toThrow(/apiKey/);
+  });
+
+  it('calls fetch as a function, its own and the one it is given', async () => {
+    const strict = async function (this: unknown) {
+      if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+      return Response.json({ data: [] });
+    };
+    const options = { baseUrl: 'https://mux.test', apiKey: 'mxl_key', maxRetries: 0 };
+    expect(await new MuxLedger({ ...options, fetch: strict }).assets.list()).toEqual([]);
+    vi.stubGlobal('fetch', strict);
+    try {
+      expect(await new MuxLedger(options).assets.list()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not follow redirects, and asks no runtime for what it may not have', async () => {
+    const { mux, requests } = client({
+      status: 308,
+      headers: { location: 'https://elsewhere.test/v1/assets' },
+    });
+    await expect(mux.assets.list()).rejects.toMatchObject({
+      status: 308,
+      code: 'unexpected_redirect',
+      message: expect.stringContaining('https://elsewhere.test'),
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.init.redirect).toBe('manual');
+  });
+
   it('sends the key, an idempotency key and bigints as strings', async () => {
     const { mux, requests, header } = client({ status: 202, body: { withdrawal_id: 'w' } });
     await mux.withdrawals.create({
