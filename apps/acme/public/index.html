@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex" />
+    <title>Acme Pay · a MuxLedger demo</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <img src="/icon.svg" alt="" width="36" height="36" />
+      <div>
+        <h1>Acme Pay</h1>
+        <p>An example of an app that runs on MuxLedger</p>
+      </div>
+      <p class="badge">Stellar Testnet · not real money</p>
+    </header>
+
+    <main>
+      <section id="app" class="card" aria-live="polite" aria-label="The app of Acme's customers">
+        <noscript>This demo needs JavaScript.</noscript>
+      </section>
+
+      <section class="behind" aria-label="What Acme's server does">
+        <header>
+          <h2>Behind the scenes</h2>
+          <p class="behind-note">
+            Every line is a real call between <b class="who">Acme's server</b> and <b class="who">MuxLedger</b>, made for you. Your
+            browser only ever talks to Acme. Open one to see what was said.
+          </p>
+          <label class="switch">
+            <input id="reads" type="checkbox" /> Show reading as well
+          </label>
+        </header>
+        <ol id="lines"></ol>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Acme is not a real company. Names and test money can be deleted at any time. Do not use a password
+        that you use elsewhere.
+      </p>
+      <p>
+        <a href="https://bitbucket.org/crackedstudios/muxledger" rel="noreferrer">How it works, and the source</a>
+      </p>
+    </footer>
+
+    <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  </body>
+</html>

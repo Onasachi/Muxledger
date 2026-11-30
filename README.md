@@ -516,6 +516,9 @@ DASHBOARD_SECRET=$(openssl rand -hex 32) DASHBOARD_INSECURE_COOKIE=true \
 
 On Testnet, with real wallets: [On one server](docs/vps.md).
 
+**An example of a business** is in [`apps/acme`](apps/acme/README.md): sign up, deposit, send, withdraw, and a panel
+that shows what its server asks of MuxLedger. All of flows B and C, in about 400 lines.
+
 ## More documentation
 
 |                                      |                                                                        |
@@ -549,6 +552,7 @@ packages/
 apps/
   muxledger/          the services and the command line
   dashboard/          admin UI and hosted pay page
+  acme/               an example of a business that uses all this
 deploy/               Docker Compose, migrations
 test/                 database, integration, chaos and soak tests
 docs/

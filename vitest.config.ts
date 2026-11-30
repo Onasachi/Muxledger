@@ -23,6 +23,7 @@ export default defineConfig({
           include: [
             'packages/*/src/**/*.test.ts',
             'apps/muxledger/src/**/*.test.ts',
+            'apps/acme/src/**/*.test.ts',
             'apps/dashboard/lib/**/*.test.ts',
           ],
           exclude: ['**/*.db.test.ts', '**/node_modules/**', '**/dist/**'],

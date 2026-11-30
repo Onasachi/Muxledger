@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc -b && pnpm --filter @muxledger/dashboard build",
     "build:ts": "tsc -b",
-    "clean": "rm -rf packages/*/dist apps/muxledger/dist packages/*/*.tsbuildinfo apps/muxledger/*.tsbuildinfo",
+    "clean": "rm -rf packages/*/dist apps/{muxledger,acme}/dist packages/*/*.tsbuildinfo apps/{muxledger,acme}/*.tsbuildinfo",
     "typecheck": "tsc -b && tsc -p test/tsconfig.json --noEmit",
     "lint": "biome check .",
     "format": "biome check --write .",

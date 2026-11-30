@@ -1,0 +1,15 @@
+{
+  "name": "@muxledger/acme",
+  "version": "0.1.0",
+  "description": "Acme Pay: an example of a business that uses MuxLedger, for Testnet.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@muxledger/sdk": "workspace:*"
+  }
+}

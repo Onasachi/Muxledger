@@ -25,6 +25,7 @@ COPY packages/webhooks/package.json packages/webhooks/
 COPY packages/withdrawals/package.json packages/withdrawals/
 COPY apps/muxledger/package.json apps/muxledger/
 COPY apps/dashboard/package.json apps/dashboard/
+COPY apps/acme/package.json apps/acme/
 COPY test/package.json test/
 
 # Exactly what the lockfile says. Install scripts of dependencies do not run.
@@ -36,7 +37,7 @@ RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
 FROM manifests AS production
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/app..."
-RUN rm -rf apps/dashboard test
+RUN rm -rf apps/dashboard apps/acme test
 
 # ---------------------------------------------------------------- build
 FROM dependencies AS build
@@ -44,7 +45,7 @@ COPY tsconfig.json tsconfig.base.json ./
 COPY packages packages
 COPY apps apps
 RUN pnpm build:ts
-RUN mkdir /out && tar -c packages/*/dist apps/muxledger/dist | tar -x -C /out
+RUN mkdir /out /empty && tar -c packages/*/dist apps/muxledger/dist | tar -x -C /out
 
 FROM build AS build-dashboard
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -73,6 +74,20 @@ COPY --from=build-dashboard /repo/apps/dashboard/.next/static ./apps/dashboard/.
 USER node
 EXPOSE 3000
 CMD ["node", "apps/dashboard/server.js"]
+
+# ---------------------------------------------------------------- an example of a business: apps/acme/README.md
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS acme
+ENV NODE_ENV=production
+WORKDIR /app
+COPY apps/acme/package.json ./
+COPY apps/acme/public ./public
+COPY --from=build /repo/apps/acme/dist ./dist
+COPY packages/sdk-js/package.json ./node_modules/@muxledger/sdk/
+COPY --from=build /repo/packages/sdk-js/dist ./node_modules/@muxledger/sdk/dist
+COPY --from=build --chown=node:node /empty /data
+USER node
+EXPOSE 4000
+CMD ["node", "dist/main.js"]
 
 # ---------------------------------------------------------------- everything in one process: docs/render.md
 FROM app AS render
