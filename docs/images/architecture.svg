@@ -51,7 +51,6 @@
   <!-- muxledger -->
   <rect x="1124" y="176" width="420" height="508" rx="26" fill="#17160c" stroke="#a88a3c" stroke-width="2"/>
   <text x="1150" y="217" font-size="23" font-weight="700" letter-spacing="3" fill="#f5c451">MUXLEDGER</text>
-  <text x="1518" y="217" font-size="25" fill="#c9bf94" text-anchor="end">on your server</text>
   <g fill="#2b2710">
     <rect x="1148" y="234" width="372" height="92" rx="18"/>
     <rect x="1148" y="347" width="372" height="92" rx="18"/>
