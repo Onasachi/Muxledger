@@ -170,7 +170,7 @@ the hold, needs proof that the old one is dead:
   which should be another provider's than the one that serves events.
 
 So an RPC that loses or hides events cannot cause a second payment. It freezes the payout. The chain
-remembers a spent nonce for about a day. If MuxLedger was down for longer, nobody can be asked any
+remembers a spent nonce for about a day (on Mainnet; on Testnet for an hour. It is a setting of the network, which is read). If MuxLedger was down for longer, nobody can be asked any
 more, and the payout waits for a human (`withdrawal unpaid`).
 
 And should all of that fail, because a database lost its last seconds or somebody started an old

@@ -301,14 +301,14 @@ function depositDialog() {
       h(
         'p',
         { class: 'hint' },
-        `Send ${me.balances.map((b) => b.asset).join(' or ')} on Testnet to this address, from Freighter for instance. `,
+        `Send ${me.balances.map((b) => b.asset).join(' or ')} on Testnet to this address, from Varial (Freighter) for instance. `,
         'It is yours alone, so no memo is needed. It arrives within seconds.',
       ),
       me.payUrl &&
         h(
           'a',
           { class: 'button', href: me.payUrl, target: '_blank', rel: 'noopener noreferrer' },
-          'My wallet does not know such addresses',
+          'Pay with the wallet in this browser',
         ),
     ),
   );

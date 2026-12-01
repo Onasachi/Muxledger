@@ -3,12 +3,12 @@
 Protocol 30 went live on Mainnet on 23 November 2026. Support is young: ask your customers'
 wallets, and expect this list to be out of date.
 
-| Wallet                                  | Sends to `W...`                     | Checked 29 November 2026                                                                                           |
-| --------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Freighter (browser)                     | Yes, from 5.53.0 (16 November 2026) | [Pull request 3047](https://github.com/stellar/freighter/pull/3047) is merged and contained in that release        |
-| Freighter (mobile)                      | Yes, from 1.29.30 (7 November 2026) | [Pull request 1036](https://github.com/stellar/freighter-mobile/pull/1036) is merged and contained in that release |
-| LOBSTR, xBull, Albedo, hardware wallets | Not known                           | Nothing published was found                                                                                        |
-| Exchanges                               | Not known; assume not               | Nothing published was found                                                                                        |
+| Wallet                                         | Sends to `W...`                     | Checked 29 November 2026                                                                                                                     |
+| ---------------------------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Varial, until October 2026 Freighter (browser) | Yes, from 5.52.0 (7 November 2026)  | [Pull request 3047](https://github.com/stellar/freighter/pull/3047), in the notes of that release. The deposits on Testnet were made with it |
+| Varial, until October 2026 Freighter (mobile)  | Yes, from 1.29.30 (7 November 2026) | [Pull request 1036](https://github.com/stellar/freighter-mobile/pull/1036), in the notes of that release. Not tried on a phone               |
+| LOBSTR, xBull, Albedo, hardware wallets        | Not known                           | Nothing published was found                                                                                                                  |
+| Exchanges                                      | Not known; assume not               | Nothing published was found                                                                                                                  |
 
 "Yes" means the code is in the release. It was not tried by hand in each wallet.
 
@@ -19,8 +19,10 @@ destination.
 
 **The hosted pay page.** Set `PUBLIC_PAY=true` and send payers to
 `https://<dashboard>/pay/<W address>`. The page builds the transfer, their wallet signs it as it
-would any contract call, and the network does the rest. It needs a wallet that can sign
-Soroban transactions, not one that knows `W...`. It currently connects to Freighter; the
+would any contract call, and the network does the rest. It needs a wallet that can
+read a transaction with a `W...` address in it: one that was built on an SDK from before Protocol 30 shows an
+error instead. So it helps where the send screen does not take `W...`, and it fills in asset and amount; it does not
+help a wallet that is out of date. It currently connects to Varial (Freighter); the
 payment is a plain transaction, so adding another wallet is a matter of its connector.
 
 **The plain `C...` address.** A wallet that can pay contracts but not `W...` can pay the pooled

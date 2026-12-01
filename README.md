@@ -156,8 +156,8 @@ gives the same customer, so it can be repeated after a crash.
 
 ### B3. Show how to deposit
 
-Show `address_w` as text and as a QR code, say which assets you take, and offer the pay page to those whose wallet does
-not know `W...` addresses:
+Show `address_w` as text and as a QR code, and say which assets you take. All addresses of one business begin alike, so
+show the last characters in bold. The pay page fills in asset and amount, and asks the wallet to sign:
 
 ```ts
 export const payLink = (addressW: string) =>
@@ -310,12 +310,13 @@ They get a deposit address. They need no wallet for that, and nothing is paid fo
 
 ### C2. Deposit
 
-| They have                                      | What they do                                                                                                            |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Freighter, in a recent version                 | Send to their `W...` address. No memo.                                                                                  |
-| An older Freighter, which does not know `W...` | Open the pay page, choose the amount, confirm in the wallet. (Freighter is the only wallet that it connects to so far.) |
-| Another wallet                                 | Not known yet: try it with a small amount. If it refuses `W...`, send to Freighter first                                |
-| Money at an exchange                           | Withdraw to a wallet of their own first, then one of the above. Exchanges usually cannot pay `W...`                     |
+| They have                                                       | What they do                                                                                          |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Varial (it was called Freighter until October 2026), up to date | Send to their `W...` address. No memo.                                                                |
+| The same, but the app filled in the amount                      | Open the pay page, and confirm in the wallet. (Varial is the only wallet that it connects to so far.) |
+| An old version of it                                            | Update it. An old one cannot read such a payment, from the pay page either                            |
+| Another wallet                                                  | Not known yet: try it with a small amount. If it refuses `W...`, send to Varial first                 |
+| Money at an exchange                                            | Withdraw to a wallet of their own first, then one of the above. Exchanges usually cannot pay `W...`   |
 
 About two seconds after the network has accepted the payment, it is in their balance, and can be spent. There is
 nothing to wait for: a closed Stellar ledger is final.

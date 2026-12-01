@@ -161,6 +161,9 @@ NETWORK_PASSPHRASE="Test SDF Network ; September 2015" pnpm soak
 Uses throwaway accounts that Friendbot funds. Public endpoints limit their callers, so expect it to
 take a while, or use your own RPC. `DEPOSITS=300 CUSTOMERS=50 SENDERS=10 PAYOUTS=20` is kind to them.
 
+On 30 November 2026, `pnpm soak` on a local network: 10,000 deposits, 1,000 customers, 100 payouts. No customer had a
+wrong balance, and no mismatch was found. The tests poll every 200 ms, not every second.
+
 On 30 November 2026, on Testnet: deployed with the command line, read back through another provider's RPC,
 `doctor` content, a deposit to a customer's `W...` address, a payout, and books that were found to match the
 chain through that other provider. Then a soak of 300 deposits and 20 payouts: no customer with a wrong

@@ -34,8 +34,8 @@ a custom policy, because `spending_limit` (Read):
 - has no per-transfer cap;
 - has no destination allow-list;
 - keeps one history entry per transfer and stops paying at 815 entries per window;
-- counts its window in ledgers, and ledgers became shorter with CAP-88, so a limit "per
-  17,280 ledgers" silently becomes a larger limit per day.
+- counts its window in ledgers. They close every five seconds or so today, and CAP-88 removed the floor of one
+  second, so a limit "per 17,280 ledgers" becomes a larger limit per day whenever the network speeds up.
 
 `contracts/payout-policy` replaces it: 24 time buckets, constant cost, a wall-clock window,
 a per-transfer cap and an optional allow-list. One thing is easy to miss when writing a
@@ -81,9 +81,10 @@ and tested.
 
 ### 5. Wallets that can send to `W...`
 
-See [wallets.md](wallets.md). In short: too early to rely on. The hosted pay page works with
-any wallet that can sign a Soroban transaction, whether or not its own send screen accepts
-`W...`.
+See [wallets.md](wallets.md). In short: too early to rely on. The hosted pay page works with a
+wallet that can read a transaction with a `W...` address in it, whether or not its own send screen accepts
+one. (An earlier version of this page said any wallet that can sign a Soroban transaction. Those built on an SDK
+from before Protocol 30 cannot read it.)
 
 ## Departures from the plan
 
@@ -125,7 +126,8 @@ reason above. A second signature needs all of: the first has expired; every ledg
 which it was valid has been ingested; the books equalled the on-chain balance at or
 after that ledger; no unexplained outflow fits; and its nonce has not been spent. The chain can be
 asked that: the host keeps a ledger entry per spent nonce, until the signature has expired and for at
-least `minTemporaryTTL` ledgers, about a day (Run, and read in `soroban-env-host` 30). So an RPC that
+least `minTemporaryTTL` ledgers, which is a setting of the network that is read: 17,280 on Mainnet, about a day, and 720
+on Testnet, an hour (Run, and read in `soroban-env-host` 30; the settings on 1 December 2026). So an RPC that
 silently drops an event cannot cause a double payment. It freezes the payout instead.
 
 **One nonce per payout, not per signature.** Not in the plan. A second signature that should not
