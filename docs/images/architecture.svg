@@ -110,6 +110,5 @@
   <text x="84" y="811" font-size="33" font-weight="700" fill="#f4f8f5">Your app</text>
   <text x="256" y="810" font-size="29" fill="#c9ddd3">REST API, TypeScript SDK, signed webhooks, dashboard</text>
 
-  <text x="56" y="880" font-size="26" fill="#8fa89d">Running on Testnet. Not audited yet.</text>
   <text x="1544" y="880" font-size="26" fill="#66d9b8" text-anchor="end" font-family="Menlo, monospace">bitbucket.org/crackedstudios/muxledger</text>
 </svg>
