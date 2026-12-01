@@ -7,6 +7,7 @@
     <marker id="soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#8fa89d"/></marker>
   </defs>
   <rect width="1600" height="900" fill="#0b1311"/>
+  <g transform="translate(0 10)">
 
   <text x="56" y="88" font-size="58" font-weight="750" fill="#f4f8f5" letter-spacing="-0.6">One smart account. A <tspan fill="#66d9b8">W</tspan> address for every user.</text>
   <text x="56" y="138" font-size="29" fill="#a4b9af">How MuxLedger works on Stellar Protocol 30</text>
@@ -109,6 +110,5 @@
   <rect x="56" y="764" width="1488" height="72" rx="20" fill="#13201b" stroke="#2c4038" stroke-width="2"/>
   <text x="84" y="811" font-size="33" font-weight="700" fill="#f4f8f5">Your app</text>
   <text x="256" y="810" font-size="29" fill="#c9ddd3">REST API, TypeScript SDK, signed webhooks, dashboard</text>
-
-  <text x="1544" y="880" font-size="26" fill="#66d9b8" text-anchor="end" font-family="Menlo, monospace">bitbucket.org/crackedstudios/muxledger</text>
+  </g>
 </svg>
