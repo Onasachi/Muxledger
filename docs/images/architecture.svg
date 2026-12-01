@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc" font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif">
+  <title id="title">How MuxLedger works on Stellar Protocol 30</title>
+  <desc id="desc">Money in: a user's deposit to a W address goes to the pool, one smart account, and the token's event carries the user's ID. MuxLedger reads the event, books it, and sends a webhook to the app. Money out: the app requests a payout, MuxLedger compares its books with the chain, signs, and the pool pays.</desc>
+  <defs>
+    <marker id="in" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#66d9b8"/></marker>
+    <marker id="out" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#f5c451"/></marker>
+    <marker id="soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#8fa89d"/></marker>
+  </defs>
+  <rect width="1600" height="900" fill="#0b1311"/>
+
+  <text x="56" y="88" font-size="58" font-weight="750" fill="#f4f8f5" letter-spacing="-0.6">One smart account. A <tspan fill="#66d9b8">W</tspan> address for every user.</text>
+  <text x="56" y="138" font-size="29" fill="#a4b9af">How MuxLedger works on Stellar Protocol 30</text>
+  <g font-size="28" font-weight="600" fill="#f4f8f5">
+    <circle cx="1204" cy="128" r="11" fill="#66d9b8"/><text x="1226" y="138">money in</text>
+    <circle cx="1380" cy="128" r="11" fill="#f5c451"/><text x="1402" y="138">money out</text>
+  </g>
+
+  <!-- users -->
+  <rect x="56" y="176" width="300" height="508" rx="26" fill="#13201b" stroke="#2c4038" stroke-width="2"/>
+  <text x="84" y="234" font-size="33" font-weight="700" fill="#f4f8f5">Your users</text>
+  <g font-size="31" fill="#f4f8f5">
+    <circle cx="113" cy="302" r="29" fill="#24453a"/><text x="113" y="313" text-anchor="middle" font-weight="700">A</text>
+    <text x="162" y="295">Ada</text><text x="162" y="331" font-size="27" fill="#66d9b8" font-family="Menlo, monospace">W…7Q2M</text>
+    <circle cx="113" cy="398" r="29" fill="#24453a"/><text x="113" y="409" text-anchor="middle" font-weight="700">B</text>
+    <text x="162" y="391">Bola</text><text x="162" y="427" font-size="27" fill="#66d9b8" font-family="Menlo, monospace">W…K4DY</text>
+    <circle cx="113" cy="494" r="29" fill="#24453a"/><text x="113" y="505" text-anchor="middle" font-weight="700">C</text>
+    <text x="162" y="487">Chidi</text><text x="162" y="523" font-size="27" fill="#66d9b8" font-family="Menlo, monospace">W…P6TA</text>
+  </g>
+  <rect x="80" y="572" width="252" height="88" rx="18" fill="#0b1311" stroke="#2c4038" stroke-width="2"/>
+  <text x="206" y="626" font-size="28" font-weight="700" text-anchor="middle" fill="#f4f8f5"><tspan fill="#66d9b8">W…</tspan> = pool + ID</text>
+
+  <!-- stellar -->
+  <rect x="540" y="176" width="440" height="508" rx="26" fill="#0f1a16" stroke="#3a554a" stroke-width="2" stroke-dasharray="9 8"/>
+  <text x="584" y="217" font-size="23" font-weight="700" letter-spacing="3" fill="#8fa89d">STELLAR</text>
+  <rect x="584" y="234" width="372" height="238" rx="20" fill="#163a30" stroke="#66d9b8" stroke-width="3"/>
+  <text x="610" y="285" font-size="37" font-weight="750" fill="#f4f8f5">The pool</text>
+  <text x="610" y="323" font-size="28" fill="#c9ddd3">one smart account</text>
+  <g font-size="28" fill="#f4f8f5">
+    <text x="610" y="371"><tspan fill="#66d9b8">Owners:</tspan> m of n</text>
+    <text x="610" y="410"><tspan fill="#66d9b8">Server:</tspan> payouts, capped</text>
+    <text x="610" y="449"><tspan fill="#66d9b8">Guardian:</tspan> can freeze it</text>
+  </g>
+  <rect x="584" y="514" width="372" height="146" rx="20" fill="#182722" stroke="#3a554a" stroke-width="2"/>
+  <text x="610" y="560" font-size="31" font-weight="700" fill="#f4f8f5">Token event</text>
+  <g font-family="Menlo, monospace" font-size="27" fill="#c9ddd3">
+    <text x="610" y="602">amount: 25 USDC</text>
+    <text x="610" y="640">to_muxed_id: <tspan fill="#66d9b8">1482…</tspan></text>
+  </g>
+
+  <!-- muxledger -->
+  <rect x="1124" y="176" width="420" height="508" rx="26" fill="#17160c" stroke="#a88a3c" stroke-width="2"/>
+  <text x="1150" y="217" font-size="23" font-weight="700" letter-spacing="3" fill="#f5c451">MUXLEDGER</text>
+  <text x="1518" y="217" font-size="25" fill="#c9bf94" text-anchor="end">on your server</text>
+  <g fill="#2b2710">
+    <rect x="1148" y="234" width="372" height="92" rx="18"/>
+    <rect x="1148" y="347" width="372" height="92" rx="18"/>
+    <rect x="1148" y="460" width="372" height="92" rx="18"/>
+    <rect x="1148" y="573" width="372" height="92" rx="18"/>
+  </g>
+  <g font-size="31" font-weight="700" fill="#f4f8f5">
+    <text x="1172" y="274">Pay out</text>
+    <text x="1172" y="387">Check books = chain</text>
+    <text x="1172" y="500">Ledger</text>
+    <text x="1172" y="613">Read</text>
+  </g>
+  <g font-size="28" fill="#e2dcc0">
+    <text x="1172" y="310">one nonce per payout</text>
+    <text x="1172" y="423">if not, payouts stop</text>
+    <text x="1172" y="536"><tspan fill="#66d9b8">1482…</tspan> is Ada: +25 USDC</text>
+    <text x="1172" y="649">each event booked once</text>
+  </g>
+  <g fill="#f4f8f5" opacity=".75">
+    <path d="M1322 570h24l-12-15z"/><path d="M1322 457h24l-12-15z"/><path d="M1322 344h24l-12-15z"/>
+  </g>
+
+  <!-- arrows -->
+  <g stroke-width="5" fill="none">
+    <path d="M1148 302H962" stroke="#f5c451" marker-end="url(#out)"/>
+    <path d="M584 302H363" stroke="#f5c451" marker-end="url(#out)"/>
+    <path d="M356 493H516" stroke="#66d9b8"/>
+    <path d="M578 420H530Q516 420 516 434V574Q516 588 530 588H578" stroke="#66d9b8" marker-start="url(#in)" marker-end="url(#in)"/>
+    <path d="M956 619H1142" stroke="#66d9b8" marker-end="url(#in)"/>
+    <path d="M1176 686V757" stroke="#66d9b8" marker-end="url(#in)"/>
+    <path d="M1242 764V692" stroke="#f5c451" marker-end="url(#out)"/>
+    <path d="M206 692V757" stroke="#8fa89d" marker-end="url(#soft)" marker-start="url(#soft)"/>
+  </g>
+  <g font-size="30" font-weight="700" fill="#f4f8f5" text-anchor="middle">
+    <text x="448" y="284">payout</text>
+    <text x="432" y="475">deposit</text>
+    <text x="1052" y="284">signed</text>
+    <text x="1052" y="601">event</text>
+  </g>
+  <g font-size="26" fill="#a4b9af" text-anchor="middle">
+    <text x="448" y="339" font-size="24">to G, M, C, W</text>
+    <text x="432" y="531">no memo</text>
+  </g>
+  <g font-size="29" font-weight="700" fill="#f4f8f5">
+    <text x="1154" y="735" text-anchor="end">webhook</text>
+    <text x="1317" y="735">payout request</text>
+  </g>
+  <text x="232" y="733" font-size="28" fill="#a4b9af">balance, send, withdraw</text>
+  <g font-size="25" font-weight="750" text-anchor="middle">
+    <g fill="#66d9b8"><circle cx="432" cy="426" r="22"/><circle cx="1052" cy="552" r="22"/><circle cx="990" cy="725" r="22"/></g>
+    <g fill="#f5c451"><circle cx="1282" cy="725" r="22"/><circle cx="1052" cy="235" r="22"/><circle cx="448" cy="235" r="22"/></g>
+    <g fill="#0b1311"><text x="432" y="435">1</text><text x="1052" y="561">2</text><text x="990" y="734">3</text><text x="1282" y="734">4</text><text x="1052" y="244">5</text><text x="448" y="244">6</text></g>
+  </g>
+
+  <!-- app -->
+  <rect x="56" y="764" width="1488" height="72" rx="20" fill="#13201b" stroke="#2c4038" stroke-width="2"/>
+  <text x="84" y="811" font-size="33" font-weight="700" fill="#f4f8f5">Your app</text>
+  <text x="256" y="810" font-size="29" fill="#c9ddd3">REST API, TypeScript SDK, signed webhooks, dashboard</text>
+
+  <text x="56" y="880" font-size="26" fill="#8fa89d">Running on Testnet. Not audited yet.</text>
+  <text x="1544" y="880" font-size="26" fill="#66d9b8" text-anchor="end" font-family="Menlo, monospace">bitbucket.org/crackedstudios/muxledger</text>
+</svg>
