@@ -39,15 +39,57 @@ function open(sealed: string): string | null {
   }
 }
 
-export async function startSession(apiKey: string): Promise<void> {
-  const expires = Date.now() + HOURS * 3_600_000;
-  (await cookies()).set(cookieName(), seal(JSON.stringify({ apiKey, expires })), {
+/**
+ * Who is signed in. With an API key, that key. A developer who signed in with a wallet has their
+ * session at onboarding, and an API key once they open one of their businesses.
+ */
+interface Session {
+  apiKey?: string;
+  developer?: { session: string; address: string };
+  expires: number;
+}
+
+async function read(): Promise<Session | null> {
+  const cookie = (await cookies()).get(cookieName())?.value;
+  const text = cookie && open(cookie);
+  if (!text) return null;
+  const session = JSON.parse(text) as Session;
+  return session.expires > Date.now() ? session : null;
+}
+
+async function write(session: Omit<Session, 'expires'>, expires?: number): Promise<void> {
+  const until = expires ?? Date.now() + HOURS * 3_600_000;
+  (await cookies()).set(cookieName(), seal(JSON.stringify({ ...session, expires: until })), {
     httpOnly: true,
     sameSite: 'strict',
     secure: !insecure(),
     path: '/',
-    maxAge: HOURS * 3_600,
+    maxAge: Math.max(0, Math.floor((until - Date.now()) / 1_000)),
   });
+}
+
+/** Signed in with an API key. */
+export async function startSession(apiKey: string): Promise<void> {
+  await write({ apiKey });
+}
+
+/** Signed in with a wallet, until onboarding's session ends or the dashboard's does. */
+export async function startDeveloperSession(developer: {
+  session: string;
+  address: string;
+  expiresAt: Date;
+}): Promise<void> {
+  await write(
+    { developer: { session: developer.session, address: developer.address } },
+    Math.min(developer.expiresAt.getTime(), Date.now() + HOURS * 3_600_000),
+  );
+}
+
+/** A developer opens one of their businesses: its pages, with a key that runs out. */
+export async function openBusiness(apiKey: string): Promise<void> {
+  const session = await read();
+  if (!session?.developer) throw new Error('nobody signed in with a wallet');
+  await write({ developer: session.developer, apiKey }, session.expires);
 }
 
 export async function endSession(): Promise<void> {
@@ -56,9 +98,10 @@ export async function endSession(): Promise<void> {
 
 /** The signed-in API key, if any. Expiry is enforced here, not by the browser. */
 export async function sessionKey(): Promise<string | null> {
-  const cookie = (await cookies()).get(cookieName())?.value;
-  const text = cookie && open(cookie);
-  if (!text) return null;
-  const { apiKey, expires } = JSON.parse(text) as { apiKey: string; expires: number };
-  return expires > Date.now() ? apiKey : null;
+  return (await read())?.apiKey ?? null;
+}
+
+/** The developer who signed in with a wallet, if any. */
+export async function developerSession(): Promise<{ session: string; address: string } | null> {
+  return (await read())?.developer ?? null;
 }

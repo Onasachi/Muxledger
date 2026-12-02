@@ -62,13 +62,16 @@ holds for every webhook of the deployment.
    Without `OPERATOR_SEAL_KEY`, payouts of these businesses stop: keep it where you keep your backups, and
    apart from them.
 
-3. The service, as `muxledger_onboarding`, alone in its process:
+3. The service, as `muxledger_onboarding`, alone in its process. With Docker, set the variables above in
+   `deploy/.env` (with `ONBOARDING_URL=http://onboarding:8090` for the dashboard) and:
 
    ```sh
-   muxledger serve --only onboarding
+   docker compose -f deploy/docker-compose.yml --profile onboarding up -d
    ```
 
-   The dashboard reaches it with `ONBOARDING_URL` and `ONBOARDING_TOKEN`, and then offers sign-in with a wallet.
+   Without it: `muxledger serve --only onboarding`. The dashboard reaches it with `ONBOARDING_URL` and
+   `ONBOARDING_TOKEN`, and then offers sign-in with a wallet. Developers have to reach the dashboard itself: if it is
+   behind a password of your proxy, they cannot sign in.
 
 4. Invitations. A code is shown once; only its hash is kept:
 

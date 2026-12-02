@@ -1,0 +1,33 @@
+import Link from 'next/link';
+import { redirect } from 'next/navigation';
+import { signOut } from '@/app/login/actions';
+import { Lockup } from '@/components/logo';
+import { Mono } from '@/components/ui';
+import { developerSession } from '@/lib/session';
+
+export const dynamic = 'force-dynamic';
+
+/** The pages of a developer who signed in with a wallet: their businesses. */
+export default async function DeveloperLayout({ children }: { children: React.ReactNode }) {
+  const developer = await developerSession();
+  if (!developer) redirect('/login');
+  return (
+    <div className="mx-auto max-w-5xl p-4 md:p-8">
+      <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
+        <Link href="/businesses" aria-label="Your businesses">
+          <Lockup size="md" />
+        </Link>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+          <span className="text-soft">Your wallet</span>
+          <Mono text={developer.address} />
+          <form action={signOut}>
+            <button type="submit" className="link cursor-pointer">
+              Sign out
+            </button>
+          </form>
+        </div>
+      </header>
+      <main>{children}</main>
+    </div>
+  );
+}

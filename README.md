@@ -103,6 +103,10 @@ MuxLedger does it differently:
 Once, by whoever runs the server together with the owners. Every step in detail: [Self-hosting](docs/self-hosting.md).
 (`muxledger` is the command line, which runs on the server: `docker compose ... run --rm cli`.)
 
+Or, where the server offers it, a developer signs in to the dashboard with a Stellar wallet and makes a business
+without anybody's help, with an account that their wallet owns: [Your own business](docs/guides/your-own-business.md).
+On Testnet, for now.
+
 1. **A server.** Docker on one machine is enough to begin with: [On one server](docs/vps.md).
 2. **The operator key** is made in a KMS or Vault. (On Testnet it may be in an environment variable.)
 3. **The pool** is put on the chain, with the owners' keys, the guardians, and the limits:
@@ -539,26 +543,27 @@ that shows what its server asks of MuxLedger. All of flows B and C, in about 400
 The pages in [`docs/`](docs/README.md) are also a website, with a quickstart and guides for developers:
 `pnpm --filter @muxledger/docs start`.
 
-|                                      |                                                                        |
-| ------------------------------------ | ---------------------------------------------------------------------- |
-| [Quickstart](docs/quickstart.md)     | A deposit, a transfer and a payout on Testnet, in ten minutes          |
-| [Guides](docs/guides/README.md)      | Customers, deposits, transfers, payouts, webhooks, errors, going live  |
-| [Architecture](docs/architecture.md) | How it works, and why payouts cannot happen twice                      |
-| [API](docs/api.md)                   | Endpoints, errors, webhooks                                            |
-| [SDK](docs/sdk.md)                   | The TypeScript client: every method and type                           |
-| [Agent skills](docs/agent-skills.md) | The MuxLedger skill for Claude Code, Codex, Cursor and other agents    |
-| [Self-hosting](docs/self-hosting.md) | From nothing to a running business                                     |
-| [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
-| [On Render](docs/render.md)          | Testnet, without a server of one's own                                 |
-| [On Vercel](docs/vercel.md)          | The dashboard, if it is to be somewhere else                           |
-| [Contributing](docs/contributing.md) | Working on the SDK, the rest, and these docs                           |
-| [Publishing](docs/publishing.md)     | The SDK, on npm                                                        |
-| [Operations](docs/operations.md)     | Alerts and runbooks                                                    |
-| [Security](docs/security.md)         | Who can do what, limits, checklist for Mainnet                         |
-| [Testing](docs/testing.md)           | What is tested and how to run it                                       |
-| [Wallets](docs/wallets.md)           | Who can pay a `W...` address                                           |
-| [Verified](docs/verified.md)         | What was verified about Protocol 30 and its tools, and what it changed |
-| [Contracts](contracts/README.md)     | The smart account and its policies                                     |
+|                                             |                                                                        |
+| ------------------------------------------- | ---------------------------------------------------------------------- |
+| [Quickstart](docs/quickstart.md)            | A deposit, a transfer and a payout on Testnet, in ten minutes          |
+| [Guides](docs/guides/README.md)             | Customers, deposits, transfers, payouts, webhooks, errors, going live  |
+| [Architecture](docs/architecture.md)        | How it works, and why payouts cannot happen twice                      |
+| [API](docs/api.md)                          | Endpoints, errors, webhooks                                            |
+| [SDK](docs/sdk.md)                          | The TypeScript client: every method and type                           |
+| [Agent skills](docs/agent-skills.md)        | The MuxLedger skill for Claude Code, Codex, Cursor and other agents    |
+| [Self-hosting](docs/self-hosting.md)        | From nothing to a running business                                     |
+| [Sign-in with a wallet](docs/onboarding.md) | Developers make businesses of their own, on a server that you run      |
+| [On one server](docs/vps.md)                | The same on one virtual server, with HTTPS                             |
+| [On Render](docs/render.md)                 | Testnet, without a server of one's own                                 |
+| [On Vercel](docs/vercel.md)                 | The dashboard, if it is to be somewhere else                           |
+| [Contributing](docs/contributing.md)        | Working on the SDK, the rest, and these docs                           |
+| [Publishing](docs/publishing.md)            | The SDK, on npm                                                        |
+| [Operations](docs/operations.md)            | Alerts and runbooks                                                    |
+| [Security](docs/security.md)                | Who can do what, limits, checklist for Mainnet                         |
+| [Testing](docs/testing.md)                  | What is tested and how to run it                                       |
+| [Wallets](docs/wallets.md)                  | Who can pay a `W...` address                                           |
+| [Verified](docs/verified.md)                | What was verified about Protocol 30 and its tools, and what it changed |
+| [Contracts](contracts/README.md)            | The smart account and its policies                                     |
 
 ```
 contracts/            pooled smart account and policies (Rust, OpenZeppelin)

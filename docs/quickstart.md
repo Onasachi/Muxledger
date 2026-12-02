@@ -14,6 +14,9 @@ From nothing to a deposit, a transfer and a payout on Testnet, with the TypeScri
   muxledger key create <business> --name quickstart --scopes read,write,withdraw    # shown once
   ```
 
+  Where the server offers sign-in with a wallet, you make the business and the key yourself, in its dashboard:
+  [Your own business](guides/your-own-business.md).
+
 - **A Testnet wallet that can send to a `W...` address**: Varial (called Freighter until October 2026), 5.52.0 or later,
   switched to Testnet and funded with Friendbot. [Wallets](wallets.md) lists what else is known to work.
 

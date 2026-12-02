@@ -19,6 +19,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       link: { type: 'doc', id: 'guides/README' },
       items: [
+        'guides/your-own-business',
         'guides/customers',
         'guides/deposits',
         'guides/transfers',

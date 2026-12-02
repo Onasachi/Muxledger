@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { signOut } from '@/app/login/actions';
 import { Lockup } from '@/components/logo';
 import { Nav } from '@/components/nav';
@@ -5,11 +6,13 @@ import { TenantProvider } from '@/components/tenant';
 import { Banner, Mono } from '@/components/ui';
 import { status } from '@/lib/api';
 import { networkName } from '@/lib/format';
+import { developerSession } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const { tenant, network_passphrase, withdrawals, open, ingestion } = await status();
+  const developer = await developerSession();
   const behind = ingestion.lag ?? 0;
   return (
     <div className="mx-auto max-w-7xl md:grid md:grid-cols-[13rem_minmax(0,1fr)]">
@@ -36,6 +39,11 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         <div className="mt-6 hidden text-sm text-soft md:block">
           <p className="label mb-1">Pooled account</p>
           <Mono text={tenant.account} />
+          {developer && (
+            <Link href="/businesses" className="link mt-6 block">
+              Your businesses
+            </Link>
+          )}
           <form action={signOut} className="mt-6">
             <button type="submit" className="link cursor-pointer">
               Sign out

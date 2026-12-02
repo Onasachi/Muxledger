@@ -5,6 +5,7 @@ How to build MuxLedger into an app: what your server calls, when, and what to do
 
 | Guide                                       | For                                                                  |
 | ------------------------------------------- | -------------------------------------------------------------------- |
+| [Your own business](your-own-business.md)   | Signing in with a wallet, and making a business, keys and a webhook  |
 | [Customers and balances](customers.md)      | Signing customers up, finding them, showing balance and history      |
 | [Deposits](deposits.md)                     | Showing the address, what wallets can pay it, money without an owner |
 | [Transfers](transfers.md)                   | Customers paying each other, and fees you collect                    |

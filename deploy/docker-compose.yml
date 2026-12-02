@@ -57,6 +57,8 @@ x-payout-env: &payout-env
   AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
   AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
   OPERATOR_SECRET_KEY: ${OPERATOR_SECRET_KEY:-}
+  # Opens the payout keys that onboarding made for the businesses of developers (sealed:<id>).
+  OPERATOR_SEAL_KEY: ${OPERATOR_SEAL_KEY:-}
 
 # Whoever asks whether the books are right, or whether a payout happened.
 x-proof-env: &proof-env
@@ -106,6 +108,8 @@ services:
       WITHDRAWALS_DB_PASSWORD: ${WITHDRAWALS_DB_PASSWORD:?set WITHDRAWALS_DB_PASSWORD}
       RECONCILER_DB_PASSWORD: ${RECONCILER_DB_PASSWORD:?set RECONCILER_DB_PASSWORD}
       WEBHOOKS_DB_PASSWORD: ${WEBHOOKS_DB_PASSWORD:?set WEBHOOKS_DB_PASSWORD}
+      # Only for onboarding: without it, the role is not made.
+      ONBOARDING_DB_PASSWORD: ${ONBOARDING_DB_PASSWORD:-}
     volumes:
       - postgres:/var/lib/postgresql/data
       - ./postgres-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
@@ -221,6 +225,9 @@ services:
       MUXLEDGER_API_URL: http://api:8080
       DASHBOARD_SECRET: ${DASHBOARD_SECRET:?set DASHBOARD_SECRET}
       DASHBOARD_INSECURE_COOKIE: ${DASHBOARD_INSECURE_COOKIE:-false}
+      # Sign-in with a wallet, when onboarding runs: http://onboarding:8090
+      ONBOARDING_URL: ${ONBOARDING_URL:-}
+      ONBOARDING_TOKEN: ${ONBOARDING_TOKEN:-}
     ports: ["${DASHBOARD_BIND:-127.0.0.1:3000}:3000"]
     networks: [front]
 
@@ -237,6 +244,30 @@ services:
       STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
     ports: ["${PAY_BIND:-127.0.0.1:3001}:3000"]
     networks: [front, out]
+
+  # Developers who sign in to the dashboard with a wallet, and make businesses of their own.
+  # Only the dashboard talks to it, so it has no port outside (docs/onboarding.md):
+  #   docker compose --profile onboarding up -d
+  onboarding:
+    <<: *service
+    profiles: [onboarding]
+    command: ["serve", "--only", "onboarding"]
+    environment:
+      <<: [*env, *webhook-env]
+      DATABASE_URL: postgres://muxledger_onboarding:${ONBOARDING_DB_PASSWORD:-}@postgres:5432/muxledger
+      ONBOARDING_TOKEN: ${ONBOARDING_TOKEN:-}
+      ONBOARDING_SESSION_SECRET: ${ONBOARDING_SESSION_SECRET:-}
+      OPERATOR_SEAL_KEY: ${OPERATOR_SEAL_KEY:-}
+      DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
+      ONBOARDING_ASSETS: ${ONBOARDING_ASSETS:-}
+      ONBOARDING_MAX_BUSINESSES: ${ONBOARDING_MAX_BUSINESSES:-3}
+    networks: [data, front, out]
+    depends_on: *after-migration
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
 
   # docker compose run --rm cli <command>
   cli:

@@ -2,7 +2,7 @@ import 'server-only';
 import { type Customer, MuxLedger, MuxLedgerError } from '@muxledger/sdk';
 import { redirect, unstable_rethrow } from 'next/navigation';
 import { cache } from 'react';
-import { sessionKey } from './session';
+import { developerSession, sessionKey } from './session';
 
 export function apiUrl(): string {
   const url = process.env['MUXLEDGER_API_URL'];
@@ -17,7 +17,8 @@ export function client(apiKey: string): MuxLedger {
 /** The API as the signed-in user. Redirects to the sign-in page if there is none. */
 export const api = cache(async (): Promise<MuxLedger> => {
   const key = await sessionKey();
-  if (!key) redirect('/login');
+  // Whoever signed in with a wallet picks one of their businesses first.
+  if (!key) redirect((await developerSession()) ? '/businesses' : '/login');
   return client(key);
 });
 
@@ -43,6 +44,11 @@ export async function decimals(): Promise<(contract: string) => number> {
 export interface ActionState {
   ok?: string;
   error?: string;
+}
+
+/** What a form shows once, and never again: a new API key, a new webhook secret. */
+export interface SecretState extends ActionState {
+  secret?: string;
 }
 
 export interface AssignState extends ActionState {

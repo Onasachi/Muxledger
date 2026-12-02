@@ -114,7 +114,14 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
         reply.status(status).send({ error: { code, message }, request_id: request.id });
       if (error instanceof LedgerError)
         return send(ERROR_STATUS[error.code], error.code, error.message);
-      if (error instanceof ForbiddenTargetError) return send(400, 'invalid_request', error.message);
+      if (error instanceof ForbiddenTargetError) {
+        return send(
+          400,
+          'invalid_request',
+          `Not an address for webhooks (${error.message}). They go to https addresses that the ` +
+            'whole internet can reach',
+        );
+      }
       const status = (error as FastifyError).statusCode ?? 500;
       if (status < 500) return send(status, 'invalid_request', error.message);
       request.log.error({ err: error }, 'request failed');
