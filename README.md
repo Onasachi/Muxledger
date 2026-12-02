@@ -526,15 +526,21 @@ that shows what its server asks of MuxLedger. All of flows B and C, in about 400
 
 ## More documentation
 
+The pages in [`docs/`](docs/README.md) are also a website, with a quickstart and guides for developers:
+`pnpm --filter @muxledger/docs start`.
+
 |                                      |                                                                        |
 | ------------------------------------ | ---------------------------------------------------------------------- |
+| [Quickstart](docs/quickstart.md)     | A deposit, a transfer and a payout on Testnet, in ten minutes          |
+| [Guides](docs/guides/README.md)      | Customers, deposits, transfers, payouts, webhooks, errors, going live  |
 | [Architecture](docs/architecture.md) | How it works, and why payouts cannot happen twice                      |
 | [API](docs/api.md)                   | Endpoints, errors, webhooks                                            |
-| [SDK](packages/sdk-js/README.md)     | The TypeScript client                                                  |
+| [SDK](docs/sdk.md)                   | The TypeScript client: every method and type                           |
 | [Self-hosting](docs/self-hosting.md) | From nothing to a running business                                     |
 | [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
 | [On Render](docs/render.md)          | Testnet, without a server of one's own                                 |
 | [On Vercel](docs/vercel.md)          | The dashboard, if it is to be somewhere else                           |
+| [Contributing](docs/contributing.md) | Working on the SDK, the rest, and these docs                           |
 | [Publishing](docs/publishing.md)     | The SDK, on npm                                                        |
 | [Operations](docs/operations.md)     | Alerts and runbooks                                                    |
 | [Security](docs/security.md)         | Who can do what, limits, checklist for Mainnet                         |

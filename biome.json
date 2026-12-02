@@ -9,7 +9,9 @@
       "!contracts/target",
       "!**/test_snapshots",
       "!**/next-env.d.ts",
-      "!.muxledger"
+      "!.muxledger",
+      "!apps/docs/build",
+      "!apps/docs/.docusaurus"
     ]
   },
   "formatter": {
@@ -49,7 +51,8 @@
   },
   "css": {
     "parser": {
-      "tailwindDirectives": true
+      "tailwindDirectives": true,
+      "cssModules": true
     }
   }
 }

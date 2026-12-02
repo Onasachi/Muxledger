@@ -1,0 +1,149 @@
+/*
+ * MuxLedger: mint for money in, gold for money out, on ink. Geist for text and code.
+ */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+:root {
+  --mux-mint: #2ef2b8;
+  --mux-aqua: #36dfe6;
+  --mux-gold: #ffc440;
+  --mux-violet: #8b6cff;
+  --mux-ink: #05070f;
+
+  --ifm-color-primary: #087a5c;
+  --ifm-color-primary-dark: #076e53;
+  --ifm-color-primary-darker: #07684e;
+  --ifm-color-primary-darkest: #055640;
+  --ifm-color-primary-light: #098665;
+  --ifm-color-primary-lighter: #0a8c6a;
+  --ifm-color-primary-lightest: #0b9e78;
+
+  --ifm-font-family-base: "Geist Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ifm-font-family-monospace: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+  --ifm-heading-font-weight: 700;
+  --ifm-code-font-size: 92%;
+  --ifm-global-radius: 10px;
+  --ifm-navbar-height: 64px;
+  --ifm-color-content: #1b2130;
+  --ifm-color-content-secondary: #4a5468;
+  --ifm-background-color: #ffffff;
+  --ifm-table-stripe-background: rgba(8, 122, 92, 0.035);
+  --docusaurus-highlighted-code-line-bg: rgba(8, 122, 92, 0.12);
+  --docusaurus-announcement-bar-height: auto;
+}
+
+[data-theme="dark"] {
+  --ifm-color-primary: #2ef2b8;
+  --ifm-color-primary-dark: #10eaaa;
+  --ifm-color-primary-darker: #0fdda0;
+  --ifm-color-primary-darkest: #0cb684;
+  --ifm-color-primary-light: #4df4c4;
+  --ifm-color-primary-lighter: #5cf5c9;
+  --ifm-color-primary-lightest: #8af8d8;
+
+  --ifm-background-color: #05070f;
+  --ifm-background-surface-color: #0a0e1c;
+  --ifm-navbar-background-color: rgba(5, 7, 15, 0.82);
+  --ifm-footer-background-color: #03050b;
+  --ifm-color-content: #e8eef7;
+  --ifm-color-content-secondary: #a9b6c8;
+  --ifm-toc-border-color: rgba(255, 255, 255, 0.09);
+  --ifm-color-emphasis-200: rgba(255, 255, 255, 0.1);
+  --ifm-color-emphasis-300: rgba(255, 255, 255, 0.16);
+  --ifm-hr-background-color: rgba(255, 255, 255, 0.1);
+  --ifm-table-stripe-background: rgba(255, 255, 255, 0.025);
+  --ifm-code-background: rgba(255, 255, 255, 0.07);
+  --docusaurus-highlighted-code-line-bg: rgba(46, 242, 184, 0.12);
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.02em;
+}
+
+.markdown img {
+  border-radius: 12px;
+}
+
+.navbar {
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border-bottom: 1px solid var(--ifm-toc-border-color);
+  box-shadow: none;
+}
+
+.navbar__logo img {
+  border-radius: 9px;
+}
+
+.navbar__title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+[data-theme="dark"] .navbar__logo img {
+  filter: drop-shadow(0 0 10px rgba(46, 242, 184, 0.45));
+}
+
+/* Docusaurus colours the bar inline, from the config, which names these. */
+:root {
+  --mux-bar-background: #fff4d6;
+  --mux-bar-text: #3b2a00;
+}
+
+[data-theme="dark"] {
+  --mux-bar-background: #1f1a0b;
+  --mux-bar-text: #f3e6c4;
+}
+
+.theme-announcement-bar {
+  font-size: 0.92rem;
+  border-bottom: 1px solid rgba(201, 143, 0, 0.3);
+}
+
+.theme-announcement-bar button {
+  color: var(--mux-bar-text);
+}
+
+/* Tables are a large part of these pages: make them easy to scan. */
+.markdown table {
+  display: table;
+  width: 100%;
+  font-size: 0.94rem;
+}
+
+.markdown table th {
+  text-align: left;
+}
+
+.markdown code {
+  border: 0;
+}
+
+.markdown blockquote {
+  border-left-color: #c98f00;
+  background: rgba(255, 196, 64, 0.1);
+  color: var(--ifm-color-content);
+  border-radius: 0 var(--ifm-global-radius) var(--ifm-global-radius) 0;
+  padding: 0.8rem 1rem;
+}
+
+[data-theme="dark"] .markdown blockquote {
+  border-left-color: var(--mux-gold);
+  background: rgba(255, 196, 64, 0.06);
+}
+
+.menu__link--active:not(.menu__link--sublist) {
+  font-weight: 600;
+}
+
+[data-theme="dark"] .menu__link--active:not(.menu__link--sublist) {
+  background: rgba(46, 242, 184, 0.1);
+}
+
+.footer--dark {
+  --ifm-footer-background-color: #03050b;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}

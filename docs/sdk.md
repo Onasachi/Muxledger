@@ -1,0 +1,131 @@
+# TypeScript SDK
+
+[`@muxledger/sdk`](https://www.npmjs.com/package/@muxledger/sdk) is the typed client for the [REST API](api.md). It has
+no dependencies and needs nothing but web standards (`fetch`, WebCrypto): Node 22 or later, Deno, Bun, and edge
+runtimes. Keep it on your server: the API key can move money.
+
+```sh
+npm install @muxledger/sdk@beta
+```
+
+The source is in [`packages/sdk-js`](../packages/sdk-js/README.md); changes are listed in its
+[changelog](../packages/sdk-js/CHANGELOG.md).
+
+## The client
+
+```ts
+import { MuxLedger } from '@muxledger/sdk';
+
+const mux = new MuxLedger({
+  baseUrl: 'https://muxledger.example.com',
+  apiKey: process.env.MUXLEDGER_API_KEY!,
+});
+```
+
+| Option       | Default        | Meaning                                                                |
+| ------------ | -------------- | ---------------------------------------------------------------------- |
+| `baseUrl`    | (required)     | The API, beginning with `https://` (or `http://` on a private network) |
+| `apiKey`     | (required)     | `mxl_...`                                                              |
+| `timeoutMs`  | `15000`        | Per try                                                                |
+| `maxRetries` | `3`            | Extra tries after a network failure, a timeout, 429 or 5xx             |
+| `fetch`      | global `fetch` | Your own, for tests or proxies                                         |
+
+Every method that changes something takes `{ idempotencyKey }` as its last argument; see
+[Errors and retries](guides/errors-and-retries.md). Amounts go in as `bigint` or strings of digits, and come out as
+strings. Lists take `{ limit, cursor }` (1 to 200, default 50) and return `{ data, next_cursor }`.
+
+## Customers
+
+| Method                                                                | Returns          |                                                                                           |
+| --------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
+| `customers.create({ external_ref }, options?)`                        | `Customer`       | A customer and their `W...` address                                                       |
+| `customers.get(id)`                                                   | `Customer`       |                                                                                           |
+| `customers.list({ external_ref?, match?, search?, limit?, cursor? })` | `Page<Customer>` | `match`: exactly a reference, address, muxed ID or ID; `search`: also part of a reference |
+| `customers.update(id, { status }, options?)`                          | `Customer`       | `'active'` or `'disabled'`                                                                |
+| `customers.balances(id)`                                              | `Balance[]`      | One per accepted asset                                                                    |
+| `customers.entries(id, { asset?, limit?, cursor? })`                  | `Page<Entry>`    | History, newest first                                                                     |
+
+## Transfers
+
+| Method                                                                                   | Returns    |
+| ---------------------------------------------------------------------------------------- | ---------- |
+| `transfers.create({ from_customer_id, to_customer_id, asset, amount, memo? }, options?)` | `Transfer` |
+| `transfers.get(id)`                                                                      | `Transfer` |
+
+`from_customer_id` can be `'fees'`, to move fees you collected.
+
+## Payouts
+
+| Method                                                                            | Returns            |                                                                 |
+| --------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------- |
+| `withdrawals.create({ customer_id, asset, amount, destination, fee? }, options?)` | `Withdrawal`       | Answers at once, `pending`                                      |
+| `withdrawals.get(id)`                                                             | `Withdrawal`       |                                                                 |
+| `withdrawals.list({ status?, customer_id?, limit?, cursor? })`                    | `Page<Withdrawal>` |                                                                 |
+| `withdrawals.waitFor(id, { timeoutMs?, pollMs? })`                                | `Withdrawal`       | Until `confirmed` or `failed`; 10 minutes, every 2 s by default |
+| `withdrawals.pause({ reason }, options?)`                                         | `PauseState`       | Stops all payouts                                               |
+| `withdrawals.resume({ since }, options?)`                                         | `PauseState`       | `since` as `status()` says it                                   |
+
+## Suspense, assets, checks
+
+| Method                                              | Returns                  |                                                    |
+| --------------------------------------------------- | ------------------------ | -------------------------------------------------- |
+| `suspense.list({ status?, limit?, cursor? })`       | `Page<SuspenseItem>`     | `'open'` (default) or `'assigned'`                 |
+| `suspense.assign(id, { customer_id }, options?)`    | `SuspenseItem`           | Once per deposit                                   |
+| `assets.list()`                                     | `AssetInfo[]`            | Accepted assets, and what the books hold           |
+| `assets.unlisted()`                                 | `UnlistedToken[]`        | Other tokens somebody sent to the pool             |
+| `assets.ignored({ limit?, tx_hash?, token? })`      | `IgnoredEvent[]`         | The latest payments in them                        |
+| `reconciliation.latest()`                           | `Reconciliation`         | Do books and chain agree, per asset                |
+| `reconciliation.history({ limit?, only? })`         | `ReconciliationResult[]` | `only: 'mismatch'`                                 |
+| `reconciliation.run(options?)`                      | `{ requested }`          | Ask for a comparison now                           |
+| `webhooks.deliveries({ status?, limit?, cursor? })` | `Page<Delivery>`         | `'pending'`, `'delivered'` or `'failed'`           |
+| `webhooks.redeliver(eventId, options?)`             | `{ queued }`             | Send it again                                      |
+| `status()`                                          | `Status`                 | Business, network, ingestion lag, pause, open work |
+
+### Every page of a list
+
+```ts
+const failed = mux.all((p) => mux.withdrawals.list(p), { status: 'failed' });
+for await (const withdrawal of failed) {
+  // ...
+}
+```
+
+## Webhooks
+
+```ts
+import { verifyWebhook, WebhookVerificationError, type WebhookEvent } from '@muxledger/sdk';
+
+const event: WebhookEvent = await verifyWebhook({
+  body: rawBody, // exactly as received
+  signature: request.headers.get('x-muxledger-signature'),
+  secret: process.env.MUXLEDGER_WEBHOOK_SECRET!, // whsec_...
+  toleranceSeconds: 300, // the default
+});
+```
+
+It throws `WebhookVerificationError` unless the signature is right and the timestamp is within the tolerance.
+`WebhookEvent` is a union by `type`, so `event.data` is typed in each `case`. See [Webhooks](guides/webhooks.md).
+
+## Errors
+
+| Class                      | When                                                                          |
+| -------------------------- | ----------------------------------------------------------------------------- |
+| `MuxLedgerError`           | The API refused. `status`, `code` (stable), `message`, `details`, `requestId` |
+| `MuxLedgerConnectionError` | No answer after the retries. The outcome is unknown: repeat with the same key |
+| `WebhookVerificationError` | A webhook that is not authentic, or too old                                   |
+
+## Types
+
+All types are exported. The ones you will meet most:
+
+| Type           | Fields                                                                                                                                                                        |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Customer`     | `customer_id`, `external_ref`, `address_w`, `muxed_id`, `status`, `created_at`                                                                                                |
+| `Balance`      | `asset`, `asset_contract`, `issuer`, `decimals`, `balance`, `held`, `available`                                                                                               |
+| `Entry`        | `entry_id`, `txn_id`, `asset`, `amount` (signed), `balance_after`, `reason`, `ref_type`, `ref_id`, `ledger`, `created_at`                                                     |
+| `Transfer`     | `transfer_id`, `from_customer_id`, `to_customer_id`, `asset`, `amount`, `memo`, `created_at`                                                                                  |
+| `Withdrawal`   | `withdrawal_id`, `customer_id`, `external_ref`, `asset`, `asset_contract`, `amount`, `fee`, `destination`, `status`, `tx_hash`, `ledger`, `error`, `created_at`, `updated_at` |
+| `SuspenseItem` | `suspense_id`, `asset`, `amount`, `reason`, `from`, `muxed_id`, `tx_hash`, `ledger`, `closed_at`, `customer_id`, `resolved_at`                                                |
+| `Status`       | `tenant`, `network_passphrase`, `withdrawals`, `ingestion`, `open`                                                                                                            |
+
+`muxed_id` and every amount are strings: they can be larger than a JavaScript number holds exactly.
