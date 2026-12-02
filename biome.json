@@ -11,7 +11,8 @@
       "!**/next-env.d.ts",
       "!.muxledger",
       "!apps/docs/build",
-      "!apps/docs/.docusaurus"
+      "!apps/docs/.docusaurus",
+      "!skills"
     ]
   },
   "formatter": {

@@ -53,7 +53,8 @@ pnpm --filter @muxledger/docs start     # http://localhost:3000, reloads as you 
 pnpm --filter @muxledger/docs build     # fails on a broken link
 ```
 
-A new page goes into `apps/docs/sidebars.ts`; its first heading is its title. Keep the pages plain Markdown (no front
+A new page goes into `apps/docs/sidebars.ts`; its first heading is its title. Some pages are also copied into the
+[agent skill](agent-skills.md): after changing one, run `pnpm --filter @muxledger/docs skill`, or the docs do not build. Keep the pages plain Markdown (no front
 matter, no MDX), so that they read the same on Bitbucket, and link to other pages by their file name.
 
 ## Send a change

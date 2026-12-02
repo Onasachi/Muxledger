@@ -34,6 +34,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: [
         { type: 'doc', id: 'sdk', label: 'TypeScript SDK' },
+        'agent-skills',
         { type: 'doc', id: 'api', label: 'REST API and webhooks' },
         { type: 'doc', id: 'wallets', label: 'Wallets' },
       ],

@@ -92,6 +92,10 @@ export default function Home(): ReactNode {
           </div>
           <div className={styles.install}>
             <code>npm install @muxledger/sdk@beta</code>
+            <p className={styles.agent}>
+              Building with an AI agent?{' '}
+              <Link to="/docs/agent-skills">Give it the MuxLedger skill</Link>.
+            </p>
           </div>
         </div>
       </header>

@@ -1,0 +1,14 @@
+{
+  "name": "muxledger",
+  "description": "Agent skills for building with MuxLedger: deposit addresses for every customer on one Stellar smart account.",
+  "owner": { "name": "crackedstudios" },
+  "plugins": [
+    {
+      "name": "muxledger",
+      "source": "./",
+      "description": "Teaches Claude to build and review integrations with @muxledger/sdk and the MuxLedger API: customers, deposits, transfers, payouts, webhooks.",
+      "license": "MIT",
+      "homepage": "https://bitbucket.org/crackedstudios/muxledger/src/main/docs/agent-skills.md"
+    }
+  ]
+}

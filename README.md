@@ -132,6 +132,12 @@ From any language, over [REST](docs/api.md). The examples use the [TypeScript cl
 npm install @muxledger/sdk@beta
 ```
 
+With an AI coding agent, give it the [MuxLedger skill](docs/agent-skills.md); in Claude Code:
+
+```text
+/plugin install muxledger --marketplace https://bitbucket.org/crackedstudios/muxledger.git
+```
+
 ### B1. Connect
 
 ```ts
@@ -536,6 +542,7 @@ The pages in [`docs/`](docs/README.md) are also a website, with a quickstart and
 | [Architecture](docs/architecture.md) | How it works, and why payouts cannot happen twice                      |
 | [API](docs/api.md)                   | Endpoints, errors, webhooks                                            |
 | [SDK](docs/sdk.md)                   | The TypeScript client: every method and type                           |
+| [Agent skills](docs/agent-skills.md) | The MuxLedger skill for Claude Code, Codex, Cursor and other agents    |
 | [Self-hosting](docs/self-hosting.md) | From nothing to a running business                                     |
 | [On one server](docs/vps.md)         | The same on one virtual server, with HTTPS                             |
 | [On Render](docs/render.md)          | Testnet, without a server of one's own                                 |

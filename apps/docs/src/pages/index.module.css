@@ -91,6 +91,12 @@
   margin-top: 1.8rem;
 }
 
+.agent {
+  margin: 1rem 0 0;
+  font-size: 0.98rem;
+  color: var(--ifm-color-content-secondary);
+}
+
 .install code {
   font-size: 1rem;
   padding: 0.55rem 1rem;

@@ -1,0 +1,9 @@
+{
+  "name": "muxledger",
+  "description": "Teaches Claude to build and review integrations with @muxledger/sdk and the MuxLedger API: customers, deposits, transfers, payouts, webhooks.",
+  "author": { "name": "crackedstudios" },
+  "homepage": "https://bitbucket.org/crackedstudios/muxledger/src/main/docs/agent-skills.md",
+  "repository": "https://bitbucket.org/crackedstudios/muxledger",
+  "license": "MIT",
+  "keywords": ["stellar", "payments", "ledger", "sdk", "muxledger"]
+}
