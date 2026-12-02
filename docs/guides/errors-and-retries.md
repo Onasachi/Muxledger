@@ -54,20 +54,20 @@ try {
 
 Codes are stable; messages are for people and can change.
 
-| Code                                  | Means                                                               | Do                                        |
-| ------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------- |
-| `unauthorized`, `forbidden`           | Wrong key, or a key without the scope (`read`, `write`, `withdraw`) | Fix the configuration                     |
-| `invalid_request`, `invalid_amount`   | Something in the request is not as described                        | Fix the request. Amounts: digits only     |
-| `invalid_destination`                 | Not a Stellar address that can receive a payout                     | Ask the user again                        |
-| `idempotency_key_required`            | A change without a key                                              | Add one                                   |
-| `insufficient_funds`                  | Not enough **available**                                            | Show `details.available`                  |
-| `customer_disabled`, `asset_disabled` | Switched off                                                        | Tell the user, or staff                   |
-| `asset_ambiguous`                     | Two listed assets share that code                                   | Name it `CODE:ISSUER` or by contract      |
-| `withdrawals_paused`                  | Payouts are stopped                                                 | Retry later, and tell the user it is late |
-| `use_internal_transfer`               | Paying out to an address of the same pool                           | Make a [transfer](transfers.md)           |
-| `customer_exists`                     | That `external_ref` is taken                                        | Look the customer up instead              |
-| `idempotency_key_reused`              | The key was used for a different request                            | Your keys are not unique enough           |
-| `rate_limited`                        | Too many requests                                                   | The SDK waits and retries                 |
+| Code                                  | Means                                                               | Do                                            |
+| ------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------- |
+| `unauthorized`, `forbidden`           | Wrong key, or a key without the scope (`read`, `write`, `withdraw`) | Fix the configuration                         |
+| `invalid_request`, `invalid_amount`   | Something in the request is not as described                        | Fix the request. Amounts: digits only         |
+| `invalid_destination`                 | Not a Stellar address that can receive a payout                     | Ask the customer again                        |
+| `idempotency_key_required`            | A change without a key                                              | Add one                                       |
+| `insufficient_funds`                  | Not enough **available**                                            | Show `details.available`                      |
+| `customer_disabled`, `asset_disabled` | Switched off                                                        | Tell the customer, or staff                   |
+| `asset_ambiguous`                     | Two listed assets share that code                                   | Name it `CODE:ISSUER` or by contract          |
+| `withdrawals_paused`                  | Payouts are stopped                                                 | Retry later, and tell the customer it is late |
+| `use_internal_transfer`               | Paying out to an address of the same pool                           | Make a [transfer](transfers.md)               |
+| `customer_exists`                     | That `external_ref` is taken                                        | Look the customer up instead                  |
+| `idempotency_key_reused`              | The key was used for a different request                            | Your keys are not unique enough               |
+| `rate_limited`                        | Too many requests                                                   | The SDK waits and retries                     |
 
 Every code, and the failure codes of payouts, are in the [API reference](../api.md#conventions).
 

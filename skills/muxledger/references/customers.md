@@ -2,9 +2,9 @@
 
 # Customers and balances
 
-A customer is one user of your app, as MuxLedger knows them: an ID, your reference for them, and a `W...` address.
+A customer is someone who uses your app, as MuxLedger knows them: an ID, your reference for them, and a `W...` address.
 
-## Create one when a user signs up
+## Create one when someone signs up
 
 ```ts
 export async function onSignUp(user: { id: string }) {
@@ -27,7 +27,7 @@ export async function onSignUp(user: { id: string }) {
 }
 ```
 
-- **`external_ref`** is your ID for the user, unique within the business. Use an opaque ID: no names, no e-mail
+- **`external_ref`** is your ID for them, unique within the business. Use an opaque ID: no names, no e-mail
   addresses. A second customer with the same reference is refused with `customer_exists`.
 - **`address_w`** never changes and works for every asset the business accepts. Creating a customer costs nothing,
   on the chain or anywhere else.

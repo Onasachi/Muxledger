@@ -1,7 +1,7 @@
 # Transfers
 
 A transfer moves money from one customer to another inside the books: instantly, for free, and without a transaction on
-the chain. It is how users pay each other, how a shop is paid, how a game pays out a prize, or how a salary is booked.
+the chain. It is how customers pay each other, how a shop is paid, how a game pays out a prize, or how a salary is booked.
 
 ```ts
 export async function pay(from: string, to: string, amount: bigint, order: string) {

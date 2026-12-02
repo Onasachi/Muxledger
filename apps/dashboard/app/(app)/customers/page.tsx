@@ -74,7 +74,7 @@ export default async function Customers({
           className="flex max-w-xl flex-wrap items-end gap-2"
         >
           <label className="grid grow gap-1.5 text-sm font-medium" htmlFor="external_ref">
-            Your own user ID
+            Your reference for them
             <input
               id="external_ref"
               name="external_ref"

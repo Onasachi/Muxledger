@@ -61,7 +61,7 @@ It needs a wallet that can read a transaction with a `W...` address in it, and f
 }
 ```
 
-Tell the user, and show the balance from `mux.customers.balances`. The money can be spent at once.
+Tell the customer, and show the balance from `mux.customers.balances`. The money can be spent at once.
 
 ## Money without an owner
 

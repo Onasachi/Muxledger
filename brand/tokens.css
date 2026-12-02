@@ -1,0 +1,61 @@
+/* MuxLedger design tokens. See BRAND.md for usage rules. */
+:root {
+  /* Color */
+  --ml-ink: #0D1411;
+  --ml-pine: #0F3D2E;
+  --ml-mux-green: #17B26A;
+  --ml-amber: #F2A93B;
+  --ml-paper: #F4F6F1;
+  --ml-white: #FFFFFF;
+  --ml-green-700: #0B7A47;
+  --ml-slate: #4C5A53;
+  --ml-mist: #9AA8A0;
+  --ml-mist-light: #C4D1C9;
+  --ml-rule: #D5DCD2;
+
+  /* Semantic, light theme */
+  --ml-bg: var(--ml-paper);
+  --ml-surface: var(--ml-white);
+  --ml-text: var(--ml-ink);
+  --ml-text-muted: var(--ml-slate);
+  --ml-border: var(--ml-rule);
+  --ml-link: var(--ml-green-700);
+  --ml-action-bg: var(--ml-mux-green);
+  --ml-action-text: var(--ml-ink);
+  --ml-credit: var(--ml-green-700);
+  --ml-pending: var(--ml-amber);
+
+  /* Type */
+  --ml-font-display: 'Space Grotesk', system-ui, sans-serif;
+  --ml-font-text: Inter, system-ui, sans-serif;
+  --ml-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  --ml-display: 600 72px/76px var(--ml-font-display);
+  --ml-h1: 600 40px/44px var(--ml-font-display);
+  --ml-h2: 500 24px/30px var(--ml-font-display);
+  --ml-body: 400 16px/26px var(--ml-font-text);
+  --ml-small: 500 14px/20px var(--ml-font-text);
+  --ml-data: 400 14px/22px var(--ml-font-mono);
+  --ml-label: 400 12px/16px var(--ml-font-mono);
+
+  --ml-tracking-display: -0.03em;
+  --ml-tracking-h1: -0.02em;
+  --ml-tracking-h2: -0.01em;
+  --ml-tracking-label: 0.08em;
+
+  /* Shape */
+  --ml-radius: 0;
+  --ml-radius-control: 4px;
+  --ml-border-width: 1px;
+}
+
+/* Dark theme: Ink ground */
+[data-theme='dark'] {
+  --ml-bg: var(--ml-ink);
+  --ml-surface: var(--ml-pine);
+  --ml-text: var(--ml-paper);
+  --ml-text-muted: var(--ml-mist);
+  --ml-border: rgba(244, 246, 241, 0.22);
+  --ml-link: var(--ml-mux-green);
+  --ml-credit: var(--ml-mux-green);
+}

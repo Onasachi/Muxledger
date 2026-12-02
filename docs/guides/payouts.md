@@ -25,7 +25,7 @@ export async function withdraw(
 }
 ```
 
-> **This is the step to protect.** Whoever can make your server call this can pay out a customer's money. Check the user
+> **This is the step to protect.** Whoever can make your server call this can pay out a customer's money. Check the customer
 > here, and give the `withdraw` scope to this one server only.
 
 The answer comes at once, with status `pending`: the amount (and the fee) is held, so it can no longer be spent.
@@ -65,7 +65,7 @@ payouts are paused or the books do not match the chain. **Do not pay the custome
 
 `error.code` says why. The most common:
 
-| Code                        | What to tell the user                                                       |
+| Code                        | What to tell the customer                                                   |
 | --------------------------- | --------------------------------------------------------------------------- |
 | `destination_not_found`     | That account does not exist on this network                                 |
 | `destination_no_trustline`  | That account does not hold this asset yet: add it in the wallet, then retry |
@@ -82,7 +82,7 @@ they can fix the address and ask again, with a **new** idempotency key.
 exchange use the `M...` address it gives, or the exchange will not know whose money it is. An address of the same pool
 is refused with `use_internal_transfer`: use a [transfer](transfers.md).
 
-Payouts are final. Let users confirm the address, or keep a list of the ones they used before.
+Payouts are final. Let customers confirm the address, or keep a list of the ones they used before.
 
 ## Fees
 

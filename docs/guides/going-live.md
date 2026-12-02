@@ -18,10 +18,10 @@ your app.
 
 - The API key, the webhook secret and the API's address live on your server, never in an app or a web page.
 - Only the one server that makes payouts has the `withdraw` scope. Support tools get `read`, perhaps `write`.
-- The step before a payout checks that it is really the user: a password, a second factor, your own limits.
+- The step before a payout checks that it is really the customer: a password, a second factor, your own limits.
 - Staff know how to stop all payouts ([Payouts](payouts.md#limits-and-pausing)), and somebody can reach a guardian.
 
-## With your users
+## With your customers
 
 - They see their `W...` address with the last characters in bold, and which assets you take.
 - They are told that exchanges usually cannot pay a `W...` address, and that a payout to an exchange needs its `M...`

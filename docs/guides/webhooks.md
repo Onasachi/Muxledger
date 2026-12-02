@@ -101,10 +101,10 @@ If you missed some, do not rebuild balances from webhooks: ask the API (`mux.cus
 
 | Type                      | When                                                                         | Do                                  |
 | ------------------------- | ---------------------------------------------------------------------------- | ----------------------------------- |
-| `deposit.credited`        | A customer received money, on arrival or from suspense                       | Tell the user                       |
+| `deposit.credited`        | A customer received money, on arrival or from suspense                       | Tell the customer                   |
 | `deposit.suspense`        | Money arrived that belongs to nobody yet                                     | Tell staff                          |
-| `withdrawal.confirmed`    | A payout was seen on the chain                                               | Tell the user                       |
-| `withdrawal.failed`       | A payout will not happen; the money is back in the balance                   | Tell the user, and why              |
+| `withdrawal.confirmed`    | A payout was seen on the chain                                               | Tell the customer                   |
+| `withdrawal.failed`       | A payout will not happen; the money is back in the balance                   | Tell the customer, and why          |
 | `reconciliation.mismatch` | Books and chain disagree. Payouts have stopped                               | Tell staff at once                  |
 | `outflow.unexpected`      | Money left the pool that MuxLedger did not send                              | Tell staff at once                  |
 | `event.voided`            | A deposit or payout reported before never happened, and an operator undid it | Tell staff; correct what you showed |

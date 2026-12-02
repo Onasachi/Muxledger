@@ -1,6 +1,6 @@
 ---
 name: muxledger
-description: Build and review code that uses MuxLedger through @muxledger/sdk or its REST API. MuxLedger gives every customer of an app their own Stellar deposit address (a W... muxed contract address, Protocol 30) on one smart account, keeps the books, and pays out within on-chain limits. Use when adding deposits, balances, transfers between users, payouts (withdrawals) or MuxLedger webhooks to a backend, when reviewing such code, or when someone asks how MuxLedger or W addresses work.
+description: Build and review code that uses MuxLedger through @muxledger/sdk or its REST API. MuxLedger gives every customer of an app their own Stellar deposit address (a W... muxed contract address, Protocol 30) on one smart account, keeps the books, and pays out within on-chain limits. Use when adding deposits, balances, transfers between customers, payouts (withdrawals) or MuxLedger webhooks to a backend, when reviewing such code, or when someone asks how MuxLedger or W addresses work.
 license: MIT
 compatibility: Running code needs a MuxLedger API (its URL and an API key). The SDK runs on Node 22 or later, Deno, Bun and edge runtimes.
 metadata:
@@ -12,8 +12,8 @@ metadata:
 
 MuxLedger is the back end that holds Stellar assets (USDC, XLM, ...) for the customers of an app:
 
-- The business has one smart account, the **pool** (`C...`). Every customer gets a **`W...` address**: the pool plus
-  the customer's number. Whatever is sent there lands in the pool, and the token event carries the number. No memo.
+- The business has one smart account, the **pooled account** (`C...`). Every customer gets a **`W...` address**: the pool plus
+  the customer's number. Whatever is sent there lands in the pooled account, and the token event carries the number. No memo.
 - MuxLedger reads each event once, credits the customer, and sends the webhook `deposit.credited`.
 - Customers pay each other inside the books (**transfers**): instantly, for free, off-chain.
 - **Payouts** (withdrawals) go to any `G`, `M`, `C` or `W` address, signed only after books and chain agree, within
@@ -36,17 +36,17 @@ Follow these in all code you write, and check for them in code you review.
 3. **Verify every webhook on the raw body** with `verifyWebhook`. Never parse JSON first. Deduplicate on `event.id`
    (delivery is at least once), answer 2xx within 10 seconds, and do not rely on order.
 4. **Do not keep balances in the app's database.** Read `mux.customers.balances(id)` when showing them.
-5. **Never pay a user another way while their payout is `pending` or `submitted`.** It answers `pending` at once; it
+5. **Never pay a customer another way while their payout is `pending` or `submitted`.** It answers `pending` at once; it
    ends as `confirmed` or `failed` (then the money is back in the balance).
 6. **`MuxLedgerConnectionError` means the outcome is unknown:** repeat the same call later with the same key.
    `MuxLedgerError` means the API refused and nothing happened: branch on `error.code`, never on the message.
 7. **Secrets stay on the server.** API key and webhook secret come from environment variables, never from client code,
-   logs or the repository. Only the server that makes payouts gets the `withdraw` scope, and it checks the user (password,
+   logs or the repository. Only the server that makes payouts gets the `withdraw` scope, and it checks the customer (password,
    second factor) before calling `withdrawals.create`.
 8. **A payout to a `W...` address of the same pool is refused** (`use_internal_transfer`): look the customer up and
    make a transfer.
 9. **`muxed_id` and every amount are strings.** Never `Number(...)` them.
-10. **Payouts carry no memo.** For an exchange, the user must give the exchange's `M...` address.
+10. **Payouts carry no memo.** For an exchange, the customer must give the exchange's `M...` address.
 
 ## Setup
 
@@ -68,7 +68,7 @@ redirects.
 
 ## Common tasks
 
-**A user signs up:** create a customer and store their ID and address.
+**A customer signs up:** create a customer and store their ID and address.
 
 ```ts
 const customer = await mux.customers.create(
@@ -94,7 +94,7 @@ const { data: entries, next_cursor } = await mux.customers.entries(customerId, {
 
 `available` is what can be spent; `held` is reserved for payouts under way. Format with `BigInt` and `decimals`.
 
-**One user pays another:**
+**One customer pays another:**
 
 ```ts
 await mux.transfers.create(
@@ -103,7 +103,7 @@ await mux.transfers.create(
 );
 ```
 
-**A user withdraws:**
+**A customer withdraws:**
 
 ```ts
 await verifyUser(user); // the app's own checks, before anything else
@@ -152,7 +152,7 @@ export async function POST(request: Request) {
 In Express use `express.raw({ type: 'application/json' })` on that route, and `req.body.toString('utf8')` as the body.
 
 **A deposit without an owner** (sent to the `C...` address, an unknown ID, a disabled customer) waits in suspense.
-After the user has proven it was theirs:
+After the customer has proven it was theirs:
 
 ```ts
 await mux.suspense.assign(
@@ -171,10 +171,10 @@ Check, in this order:
 
 - Money as `bigint` or strings end to end, including database columns (numeric or text, never float).
 - An idempotency key from the app's data on every `create`, `update`, `assign`, `pause` and `resume`.
-- The withdraw route authenticates and authorizes the user, and the `withdraw`-scoped key is on that server only.
+- The withdraw route authenticates and authorizes the customer, and the `withdraw`-scoped key is on that server only.
 - Webhook handler: raw body, `verifyWebhook`, dedup on `event.id`, fast 2xx, slow work queued.
 - No local balance arithmetic as the source of truth; no second payout path while one is under way.
-- `failed` payouts show `error.code` / `error.message` to the user and read the balance again.
+- `failed` payouts show `error.code` / `error.message` to the customer and read the balance again.
 - Somebody is alerted on `deposit.suspense`, `reconciliation.mismatch`, `outflow.unexpected`, `event.voided`.
 - Errors: `MuxLedgerError` handled by `code`; `MuxLedgerConnectionError` retried later with the same key.
 

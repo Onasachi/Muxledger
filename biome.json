@@ -12,7 +12,8 @@
       "!.muxledger",
       "!apps/docs/build",
       "!apps/docs/.docusaurus",
-      "!skills"
+      "!skills",
+      "!brand"
     ]
   },
   "formatter": {

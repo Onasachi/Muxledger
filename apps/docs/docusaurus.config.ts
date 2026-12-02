@@ -1,9 +1,33 @@
 import path from 'node:path';
 import type * as Preset from '@docusaurus/preset-classic';
 import type { Config } from '@docusaurus/types';
-import { themes as prismThemes } from 'prism-react-renderer';
+import type { PrismTheme } from 'prism-react-renderer';
 
 const REPOSITORY = 'https://bitbucket.org/crackedstudios/muxledger';
+
+/** Code on Pine, in the brand's greens and greys (every colour at least 4.9:1 on Pine). */
+const pine: PrismTheme = {
+  plain: { color: '#F4F6F1', backgroundColor: '#0F3D2E' },
+  styles: [
+    {
+      types: ['comment', 'prolog', 'doctype', 'cdata'],
+      style: { color: '#9AA8A0', fontStyle: 'italic' },
+    },
+    { types: ['punctuation', 'operator'], style: { color: '#C4D1C9' } },
+    {
+      types: ['keyword', 'builtin', 'tag', 'selector', 'atrule', 'important'],
+      style: { color: '#8FE3B8' },
+    },
+    {
+      types: ['string', 'char', 'attr-value', 'regex', 'inserted', 'url'],
+      style: { color: '#B7F0D2' },
+    },
+    { types: ['number', 'boolean', 'constant', 'symbol'], style: { color: '#C4D1C9' } },
+    { types: ['function', 'class-name'], style: { color: '#F4F6F1', fontWeight: '500' } },
+    { types: ['property', 'attr-name', 'variable', 'parameter'], style: { color: '#F4F6F1' } },
+    { types: ['deleted'], style: { color: '#FF8D84' } },
+  ],
+};
 const NPM = 'https://www.npmjs.com/package/@muxledger/sdk';
 const ROOT = path.resolve(__dirname, '../..');
 const DOCS = path.join(ROOT, 'docs');
@@ -42,8 +66,11 @@ function repositoryLinks() {
 
 const config: Config = {
   title: 'MuxLedger',
-  tagline: 'One smart account. A W address for every user.',
+  tagline: 'One account. Every customer accounted for.',
   favicon: 'img/favicon.svg',
+  headTags: [
+    { tagName: 'link', attributes: { rel: 'apple-touch-icon', href: '/img/app-icon.png' } },
+  ],
   // Where the site will be served. Until that is decided, a placeholder.
   url:
     process.env.DOCS_URL ??
@@ -108,7 +135,7 @@ const config: Config = {
       },
     ],
     colorMode: {
-      defaultMode: 'dark',
+      defaultMode: 'light',
       respectPrefersColorScheme: true,
     },
     announcementBar: {
@@ -128,7 +155,10 @@ const config: Config = {
       title: 'MuxLedger',
       logo: {
         alt: 'MuxLedger',
-        src: 'img/logo.svg',
+        src: 'img/mark.svg',
+        srcDark: 'img/mark-reversed.svg',
+        width: 28,
+        height: 28,
       },
       items: [
         { type: 'docSidebar', sidebarId: 'docs', position: 'left', label: 'Docs' },
@@ -184,8 +214,8 @@ const config: Config = {
       copyright: 'MuxLedger is MIT-licensed. Beta, on Testnet, not audited.',
     },
     prism: {
-      theme: prismThemes.github,
-      darkTheme: prismThemes.vsDark,
+      theme: pine,
+      darkTheme: pine,
       additionalLanguages: ['bash', 'json', 'http', 'rust', 'sql', 'diff', 'toml'],
     },
   } satisfies Preset.ThemeConfig,

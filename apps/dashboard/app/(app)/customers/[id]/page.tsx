@@ -119,7 +119,7 @@ export default async function CustomerPage({
               head: 'Amount',
               align: 'right',
               cell: (e) => (
-                <Amount units={e.amount} decimals={decimalsOf(e.asset)} asset={e.asset} />
+                <Amount units={e.amount} decimals={decimalsOf(e.asset)} asset={e.asset} signed />
               ),
             },
             {

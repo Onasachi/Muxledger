@@ -30,7 +30,7 @@ export function Nav({ counts }: { counts: Record<string, number> }) {
           >
             {label}
             {count > 0 && (
-              <span className="rounded bg-warn-bg px-1.5 text-xs font-medium text-warn tabular-nums">
+              <span className="bg-warn-bg px-1.5 font-mono text-xs text-warn tabular-nums">
                 {count}
               </span>
             )}

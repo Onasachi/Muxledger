@@ -10,13 +10,13 @@ books and the chain agree.
 
 ## Why it exists
 
-An app that holds money for its users on Stellar has had three ways to tell their deposits apart:
+An app that holds money for its customers on Stellar has had three ways to tell their deposits apart:
 
-| Way                    | The trouble                                                                    |
-| ---------------------- | ------------------------------------------------------------------------------ |
-| An account per user    | Reserves and trustlines for every one of them, and sweeping the money together |
-| One account and a memo | People forget the memo, and a contract call cannot carry one                   |
-| `M...` muxed addresses | They exist for classic accounts (`G...`), not for smart accounts               |
+| Way                     | The trouble                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| An account per customer | Reserves and trustlines for every one of them, and sweeping the money together |
+| One account and a memo  | People forget the memo, and a contract call cannot carry one                   |
+| `M...` muxed addresses  | They exist for classic accounts (`G...`), not for smart accounts               |
 
 Protocol 30 lets a contract address carry a 64-bit ID: a `W...` address. The network puts the ID into the event of the
 payment and leaves the rest to you: handing out IDs, reading every event exactly once, keeping balances, and never
@@ -24,7 +24,7 @@ paying out twice. MuxLedger does that.
 
 ## How it works, in short
 
-![How the money moves: users pay their W address, the pool receives it, MuxLedger books it and pays out](images/architecture.png)
+![How the money moves: customers pay their W address, the pooled account receives it, MuxLedger books it and pays out](images/architecture.png)
 
 - The business has **one smart account** on Stellar (`C...`), the _pool_. All customers' money is in there.
 - Every customer gets **an address of their own** (`W...`): the pool's address with the customer's number in it.
@@ -53,7 +53,7 @@ You, as a developer, are usually building the business's side: a few calls from 
 
 | Word               | Meaning                                                                                              |
 | ------------------ | ---------------------------------------------------------------------------------------------------- |
-| **Pool**           | The smart account (`C...`) that holds everybody's money                                              |
+| **Pooled account** | The smart account (`C...`) that holds everybody's money; the pool, for short                         |
 | **`W...` address** | A customer's deposit address: the pool plus their number. It is not a wallet and has no key          |
 | **Ledger, books**  | The database that says how much of the pool belongs to whom                                          |
 | **Available**      | What a customer can spend: their balance without what is **held** for payouts under way              |

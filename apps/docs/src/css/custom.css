@@ -1,121 +1,195 @@
 /*
- * MuxLedger: mint for money in, gold for money out, on ink. Geist for text and code.
+ * The MuxLedger brand (brand/BRAND.md): Paper and Ink, Pine for code and footers, Mux Green for the
+ * one primary action and for credits, Amber only for what needs attention. Space Grotesk for
+ * headings, Inter for text, JetBrains Mono for code and data. Flat, like ledger paper: 1px rules
+ * instead of shadows, square corners, 4px on controls at most, no gradients or glows.
  */
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/geist-mono";
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
 
 :root {
-  --mux-mint: #2ef2b8;
-  --mux-aqua: #36dfe6;
-  --mux-gold: #ffc440;
-  --mux-violet: #8b6cff;
-  --mux-ink: #05070f;
+  --ml-ink: #0d1411;
+  --ml-pine: #0f3d2e;
+  --ml-mux-green: #17b26a;
+  --ml-amber: #f2a93b;
+  --ml-paper: #f4f6f1;
+  --ml-white: #ffffff;
+  --ml-green-700: #0b7a47;
+  --ml-slate: #4c5a53;
+  --ml-mist: #9aa8a0;
+  --ml-mist-light: #c4d1c9;
+  --ml-rule: #d5dcd2;
+  --ml-font-display: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
+  --ml-font-text: "Inter Variable", Inter, system-ui, sans-serif;
+  --ml-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
 
-  --ifm-color-primary: #087a5c;
-  --ifm-color-primary-dark: #076e53;
-  --ifm-color-primary-darker: #07684e;
-  --ifm-color-primary-darkest: #055640;
-  --ifm-color-primary-light: #098665;
-  --ifm-color-primary-lighter: #0a8c6a;
-  --ifm-color-primary-lightest: #0b9e78;
+  /* Light: Paper ground, Ink text, Green 700 for links. */
+  --ml-credit: var(--ml-green-700);
+  --ml-border: var(--ml-rule);
+  --ifm-color-primary: #0b7a47;
+  --ifm-color-primary-dark: #0a6e40;
+  --ifm-color-primary-darker: #09673c;
+  --ifm-color-primary-darkest: #085532;
+  --ifm-color-primary-light: #0c864e;
+  --ifm-color-primary-lighter: #0d8d52;
+  --ifm-color-primary-lightest: #0f9f5c;
+  --ifm-background-color: var(--ml-paper);
+  --ifm-background-surface-color: var(--ml-white);
+  --ifm-font-color-base: var(--ml-ink);
+  --ifm-color-content: var(--ml-ink);
+  --ifm-color-content-secondary: var(--ml-slate);
+  --ifm-heading-color: var(--ml-ink);
+  --ifm-navbar-background-color: var(--ml-paper);
+  --ifm-navbar-link-color: var(--ml-ink);
+  --ifm-toc-border-color: var(--ml-border);
+  --ifm-hr-background-color: var(--ml-border);
+  --ifm-table-border-color: var(--ml-border);
+  --ifm-table-stripe-background: transparent;
+  --ifm-color-emphasis-200: var(--ml-border);
+  --ifm-color-emphasis-300: var(--ml-border);
+  --ifm-code-background: rgba(13, 20, 17, 0.06);
+  --ifm-menu-color-background-active: rgba(13, 20, 17, 0.06);
+  --ifm-menu-color-background-hover: rgba(13, 20, 17, 0.04);
+  --docusaurus-highlighted-code-line-bg: rgba(23, 178, 106, 0.2);
 
-  --ifm-font-family-base: "Geist Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --ifm-font-family-monospace: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
-  --ifm-heading-font-weight: 700;
-  --ifm-code-font-size: 92%;
-  --ifm-global-radius: 10px;
+  --ifm-font-family-base: var(--ml-font-text);
+  --ifm-heading-font-family: var(--ml-font-display);
+  --ifm-font-family-monospace: var(--ml-font-mono);
+  --ifm-font-size-base: 100%;
+  --ifm-line-height-base: 1.625;
+  --ifm-heading-font-weight: 600;
+  --ifm-code-font-size: 0.875rem;
+  --ifm-global-radius: 0;
+  --ifm-button-border-radius: 4px;
+  --ifm-code-border-radius: 0;
+  --ifm-pagination-nav-border-radius: 0;
+  --ifm-alert-border-radius: 0;
+  --ifm-badge-border-radius: 0;
+  --ifm-breadcrumb-border-radius: 0;
+  --ifm-global-shadow-lw: none;
+  --ifm-global-shadow-md: none;
+  --ifm-global-shadow-tl: none;
+  --ifm-navbar-shadow: none;
   --ifm-navbar-height: 64px;
-  --ifm-color-content: #1b2130;
-  --ifm-color-content-secondary: #4a5468;
-  --ifm-background-color: #ffffff;
-  --ifm-table-stripe-background: rgba(8, 122, 92, 0.035);
-  --docusaurus-highlighted-code-line-bg: rgba(8, 122, 92, 0.12);
-  --docusaurus-announcement-bar-height: auto;
+  --ifm-footer-background-color: var(--ml-pine);
+  --ifm-footer-color: var(--ml-paper);
+  --ifm-footer-link-color: var(--ml-paper);
+  --ifm-footer-title-color: var(--ml-paper);
+
+  /* Docusaurus colours the announcement bar inline, from the config, which names these. */
+  --mux-bar-background: var(--ml-amber);
+  --mux-bar-text: var(--ml-ink);
 }
 
+/* Dark: Ink ground, Paper text, Mux Green for links. Pine is kept for code and the footer. */
 [data-theme="dark"] {
-  --ifm-color-primary: #2ef2b8;
-  --ifm-color-primary-dark: #10eaaa;
-  --ifm-color-primary-darker: #0fdda0;
-  --ifm-color-primary-darkest: #0cb684;
-  --ifm-color-primary-light: #4df4c4;
-  --ifm-color-primary-lighter: #5cf5c9;
-  --ifm-color-primary-lightest: #8af8d8;
-
-  --ifm-background-color: #05070f;
-  --ifm-background-surface-color: #0a0e1c;
-  --ifm-navbar-background-color: rgba(5, 7, 15, 0.82);
-  --ifm-footer-background-color: #03050b;
-  --ifm-color-content: #e8eef7;
-  --ifm-color-content-secondary: #a9b6c8;
-  --ifm-toc-border-color: rgba(255, 255, 255, 0.09);
-  --ifm-color-emphasis-200: rgba(255, 255, 255, 0.1);
-  --ifm-color-emphasis-300: rgba(255, 255, 255, 0.16);
-  --ifm-hr-background-color: rgba(255, 255, 255, 0.1);
-  --ifm-table-stripe-background: rgba(255, 255, 255, 0.025);
-  --ifm-code-background: rgba(255, 255, 255, 0.07);
-  --docusaurus-highlighted-code-line-bg: rgba(46, 242, 184, 0.12);
+  --ml-credit: var(--ml-mux-green);
+  --ml-border: rgba(244, 246, 241, 0.22);
+  --ifm-color-primary: #17b26a;
+  --ifm-color-primary-dark: #15a05f;
+  --ifm-color-primary-darker: #13975a;
+  --ifm-color-primary-darkest: #107c4a;
+  --ifm-color-primary-light: #19c475;
+  --ifm-color-primary-lighter: #1bcd7a;
+  --ifm-color-primary-lightest: #2fe08c;
+  --ifm-background-color: var(--ml-ink);
+  --ifm-background-surface-color: var(--ml-ink);
+  --ifm-font-color-base: var(--ml-paper);
+  --ifm-color-content: var(--ml-paper);
+  --ifm-color-content-secondary: var(--ml-mist);
+  --ifm-heading-color: var(--ml-paper);
+  --ifm-navbar-background-color: var(--ml-ink);
+  --ifm-navbar-link-color: var(--ml-paper);
+  --ifm-code-background: rgba(244, 246, 241, 0.08);
+  --ifm-menu-color-background-active: rgba(244, 246, 241, 0.08);
+  --ifm-menu-color-background-hover: rgba(244, 246, 241, 0.05);
 }
 
+/* Type scale */
 h1,
-h2,
-h3 {
+.markdown h1 {
+  font-size: 2.5rem;
+  line-height: 2.75rem;
   letter-spacing: -0.02em;
 }
 
-.markdown img {
-  border-radius: 12px;
+h2,
+.markdown h2 {
+  font-weight: 500;
+  font-size: 1.5rem;
+  line-height: 1.875rem;
+  letter-spacing: -0.01em;
 }
 
-.navbar {
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
-  border-bottom: 1px solid var(--ifm-toc-border-color);
-  box-shadow: none;
+h3,
+.markdown h3 {
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
-.navbar__logo img {
-  border-radius: 9px;
+/* The mark and the wordmark: muxledger, lowercase, Space Grotesk 600; 0.82 and 0.29 of the mark. */
+.navbar__logo {
+  height: 28px;
+  margin-right: 8px;
 }
 
 .navbar__title {
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-family: var(--ml-font-display);
+  font-weight: 600;
+  font-size: 23px;
+  letter-spacing: -0.03em;
+  text-transform: lowercase;
 }
 
-[data-theme="dark"] .navbar__logo img {
-  filter: drop-shadow(0 0 10px rgba(46, 242, 184, 0.45));
+.navbar {
+  border-bottom: 1px solid var(--ml-border);
 }
 
-/* Docusaurus colours the bar inline, from the config, which names these. */
-:root {
-  --mux-bar-background: #fff4d6;
-  --mux-bar-text: #3b2a00;
-}
-
-[data-theme="dark"] {
-  --mux-bar-background: #1f1a0b;
-  --mux-bar-text: #f3e6c4;
+.navbar__link {
+  font-weight: 500;
 }
 
 .theme-announcement-bar {
-  font-size: 0.92rem;
-  border-bottom: 1px solid rgba(201, 143, 0, 0.3);
+  font-size: 0.875rem;
+  font-weight: 500;
+  border-bottom: 1px solid var(--ml-ink);
 }
 
+.theme-announcement-bar a,
 .theme-announcement-bar button {
-  color: var(--mux-bar-text);
+  color: var(--ml-ink);
 }
 
-/* Tables are a large part of these pages: make them easy to scan. */
+/* Tables are ledger paper: rules only, headers as labels, figures in mono. */
 .markdown table {
   display: table;
   width: 100%;
-  font-size: 0.94rem;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+}
+
+.markdown table tr,
+.markdown table td,
+.markdown table th {
+  border-left: 0;
+  border-right: 0;
+  background: transparent;
+}
+
+.markdown table thead tr {
+  border-bottom: 1px solid var(--ifm-color-content);
 }
 
 .markdown table th {
   text-align: left;
+  font-family: var(--ml-font-mono);
+  font-weight: 400;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ifm-color-content-secondary);
 }
 
 .markdown code {
@@ -123,27 +197,58 @@ h3 {
 }
 
 .markdown blockquote {
-  border-left-color: #c98f00;
-  background: rgba(255, 196, 64, 0.1);
+  border-left: 4px solid var(--ml-amber);
+  background: var(--ifm-background-surface-color);
   color: var(--ifm-color-content);
-  border-radius: 0 var(--ifm-global-radius) var(--ifm-global-radius) 0;
   padding: 0.8rem 1rem;
+  outline: 1px solid var(--ml-border);
+  outline-offset: -1px;
 }
 
-[data-theme="dark"] .markdown blockquote {
-  border-left-color: var(--mux-gold);
-  background: rgba(255, 196, 64, 0.06);
+.markdown img {
+  border: 1px solid var(--ml-border);
+}
+
+/* Code: Pine, square. */
+.theme-code-block {
+  border: 0;
+  box-shadow: none;
+}
+
+/* Buttons: the one primary action is Mux Green with Ink text. */
+.button--primary {
+  --ifm-button-background-color: var(--ml-mux-green);
+  --ifm-button-border-color: var(--ml-mux-green);
+  --ifm-button-color: var(--ml-ink);
+  color: var(--ml-ink);
+}
+
+.button--primary:hover {
+  --ifm-button-background-color: #149c5d;
+  --ifm-button-border-color: #149c5d;
+  color: var(--ml-ink);
+}
+
+.button--secondary {
+  --ifm-button-background-color: transparent;
+  --ifm-button-border-color: var(--ifm-color-content);
+  --ifm-button-color: var(--ifm-color-content);
+  color: var(--ifm-color-content);
 }
 
 .menu__link--active:not(.menu__link--sublist) {
   font-weight: 600;
 }
 
-[data-theme="dark"] .menu__link--active:not(.menu__link--sublist) {
-  background: rgba(46, 242, 184, 0.1);
+.pagination-nav__link,
+.breadcrumbs__link {
+  border-radius: 0;
 }
 
 .footer--dark {
-  --ifm-footer-background-color: #03050b;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  --ifm-footer-background-color: var(--ml-pine);
+}
+
+.footer__copyright {
+  color: var(--ml-mist-light);
 }

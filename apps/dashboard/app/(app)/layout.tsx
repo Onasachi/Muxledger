@@ -1,4 +1,5 @@
 import { signOut } from '@/app/login/actions';
+import { Lockup } from '@/components/logo';
 import { Nav } from '@/components/nav';
 import { TenantProvider } from '@/components/tenant';
 import { Banner, Mono } from '@/components/ui';
@@ -15,8 +16,9 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <aside className="border-line p-4 max-md:border-b md:min-h-dvh md:border-r md:p-6">
         <div className="mb-4 flex items-start justify-between gap-4">
           <div>
-            <p className="font-semibold">{tenant.name}</p>
-            <p className="text-sm text-soft">{networkName(network_passphrase)}</p>
+            <Lockup size="md" />
+            <p className="mt-5 font-semibold">{tenant.name}</p>
+            <p className="label mt-0.5">{networkName(network_passphrase)}</p>
           </div>
           <form action={signOut} className="md:hidden">
             <button type="submit" className="link cursor-pointer text-sm">
@@ -32,7 +34,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           }}
         />
         <div className="mt-6 hidden text-sm text-soft md:block">
-          <p className="mb-1">Pooled account</p>
+          <p className="label mb-1">Pooled account</p>
           <Mono text={tenant.account} />
           <form action={signOut} className="mt-6">
             <button type="submit" className="link cursor-pointer">

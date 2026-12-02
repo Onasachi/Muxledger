@@ -51,7 +51,7 @@ export default async function Reconciliation() {
           </div>
         );
         return (
-          <section key={r.asset_contract} className="rounded-md border border-line bg-sheet">
+          <section key={r.asset_contract} className="border border-line bg-sheet">
             <h2 className="flex items-center justify-between border-b border-line px-4 py-3 font-semibold">
               {r.asset}
               <Status value={r.status} />

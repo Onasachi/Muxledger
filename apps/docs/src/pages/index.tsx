@@ -13,7 +13,7 @@ const mux = new MuxLedger({
   apiKey: process.env.MUXLEDGER_API_KEY!,
 });
 
-// A user signs up: their own deposit address, for good.
+// A customer signs up: their own deposit address, for good.
 const customer = await mux.customers.create(
   { external_ref: 'user_8841' },
   { idempotencyKey: 'signup-8841' },
@@ -31,72 +31,148 @@ await mux.withdrawals.create(
   { idempotencyKey: 'payout-9920' },
 );`;
 
-const FEATURES: { title: string; body: string; tone: 'in' | 'out' | 'neutral' }[] = [
+interface Row {
+  ledger: string;
+  customer: string;
+  address: string;
+  event: string;
+  amount: string;
+  asset: string;
+  credit: boolean;
+}
+
+const ROWS: Row[] = [
   {
-    title: 'An address per customer',
-    body: 'Protocol 30 lets a contract address carry a 64-bit ID. Every customer gets a W address of their own on one smart account: no memos, no sweeping, no account per user.',
-    tone: 'in',
+    ledger: '6022241',
+    customer: 'ada',
+    address: 'W…7Q2M',
+    event: 'deposit',
+    amount: '+25.00',
+    asset: 'USDC',
+    credit: true,
   },
   {
-    title: 'Every event, booked once',
-    body: 'The ledger reads the token events and books each one exactly once, with its webhook, in one database transaction. Reading a ledger again credits nothing twice.',
-    tone: 'in',
+    ledger: '6022243',
+    customer: 'bola',
+    address: 'W…K4DY',
+    event: 'deposit',
+    amount: '+100.00',
+    asset: 'XLM',
+    credit: true,
   },
   {
-    title: 'Books checked against the chain',
-    body: 'Balances are compared at the same ledger, and every event with the one that was booked. If they differ, payouts stop until a person has looked.',
-    tone: 'neutral',
+    ledger: '6022244',
+    customer: 'ada',
+    address: 'W…7Q2M',
+    event: 'transfer to bola',
+    amount: '−5.00',
+    asset: 'USDC',
+    credit: false,
   },
   {
-    title: 'Limits on the chain',
-    body: "The server's key can only pay out listed assets, up to limits per payment and per window that the chain enforces. A guardian can freeze the pool.",
-    tone: 'out',
+    ledger: '6022247',
+    customer: 'chidi',
+    address: 'W…P6TA',
+    event: 'payout',
+    amount: '−8.00',
+    asset: 'USDC',
+    credit: false,
   },
 ];
 
-const STEPS = [
-  ['Deposit', 'A user pays their W address. The pool receives it; the event carries their ID.'],
-  ['Book', 'MuxLedger reads the event, credits the user, and sends deposit.credited.'],
-  ['Move', 'Users pay each other inside the books: instantly, for free.'],
-  ['Pay out', 'Your app asks for a payout. It is signed only after books and chain agree.'],
+const FEATURES: [string, string][] = [
+  [
+    'A deposit address per customer',
+    'Each customer gets a W address: your pooled account plus their number. No memos, no account per customer, no sweeping.',
+  ],
+  [
+    'Every event booked once',
+    'Each token event is booked with its webhook in one database transaction. Reading a ledger again credits nothing twice.',
+  ],
+  [
+    'Reconciled with the chain',
+    'Balances and every event are compared with the chain. If they differ, payouts stop until a person has looked.',
+  ],
+  [
+    'Payouts within limits',
+    "The server's key can only pay out, within per-payment and per-window limits the chain enforces. A guardian can freeze the pooled account.",
+  ],
 ];
 
 export default function Home(): ReactNode {
-  const diagram = useBaseUrl('/architecture.svg');
+  const diagram = useBaseUrl('/architecture.png');
   return (
     <Layout
-      title="Virtual accounts for Stellar smart accounts"
-      description="MuxLedger gives every customer of a business their own Stellar deposit address on one smart account, keeps the books, checks them against the chain, and pays out within on-chain limits."
+      title="One account. Every customer accounted for."
+      description="MuxLedger gives each customer of your app their own Stellar deposit address on one pooled account, books every deposit once, reconciles with the chain, and pays out within on-chain limits. Self-hosted."
     >
       <header className={styles.hero}>
-        <div className={styles.glow} aria-hidden="true" />
-        <div className="container">
-          <p className={styles.kicker}>
-            <span className={styles.dot} /> Built on Stellar Protocol 30
-          </p>
-          <Heading as="h1" className={styles.title}>
-            One smart account. A <span className={styles.w}>W</span> address for every user.
-          </Heading>
-          <p className={styles.lead}>
-            MuxLedger gives every customer of your app their own deposit address, knows whose money
-            is whose, checks its books against the chain, and pays out within limits the chain
-            enforces.
-          </p>
-          <div className={styles.actions}>
-            <Link className="button button--primary button--lg" to="/docs/quickstart">
-              Quickstart
-            </Link>
-            <Link className="button button--secondary button--lg" to="/docs/architecture">
-              How it works
-            </Link>
-          </div>
-          <div className={styles.install}>
-            <code>npm install @muxledger/sdk@beta</code>
+        <div className={`container ${styles.heroGrid}`}>
+          <div>
+            <p className={styles.label}>Built on Stellar Protocol 30</p>
+            <Heading as="h1" className={styles.title}>
+              One account. Every customer accounted for.
+            </Heading>
+            <p className={styles.lead}>
+              MuxLedger gives each customer of your app their own deposit address on one pooled
+              account, books every deposit once, reconciles its books with the chain, and pays out
+              within limits the chain enforces. Self-hosted: you hold the keys, and we never hold
+              funds.
+            </p>
+            <div className={styles.actions}>
+              <Link className="button button--primary button--lg" to="/docs/quickstart">
+                Quickstart
+              </Link>
+              <Link className="button button--secondary button--lg" to="/docs/architecture">
+                How it works
+              </Link>
+            </div>
+            <p className={styles.install}>
+              <code>npm install @muxledger/sdk@beta</code>
+            </p>
             <p className={styles.agent}>
               Building with an AI agent?{' '}
               <Link to="/docs/agent-skills">Give it the MuxLedger skill</Link>.
             </p>
           </div>
+
+          <figure className={styles.ledger} aria-label="An example of the books">
+            <figcaption className={styles.ledgerHead}>
+              <span>Books</span>
+              <span>Pooled account C…NJ6D</span>
+            </figcaption>
+            <table>
+              <thead>
+                <tr>
+                  <th>Ledger</th>
+                  <th>Customer</th>
+                  <th>Event</th>
+                  <th className={styles.right}>Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ROWS.map((r) => (
+                  <tr key={r.ledger}>
+                    <td className={styles.mono}>{r.ledger}</td>
+                    <td>
+                      {r.customer}
+                      <span className={styles.address}>{r.address}</span>
+                    </td>
+                    <td>{r.event}</td>
+                    <td
+                      className={`${styles.mono} ${styles.right} ${r.credit ? styles.credit : ''}`}
+                    >
+                      {r.amount} {r.asset}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className={styles.ledgerFoot}>
+              <span>Reconciled at ledger 6022247</span>
+              <span>books = chain</span>
+            </p>
+          </figure>
         </div>
       </header>
 
@@ -104,10 +180,11 @@ export default function Home(): ReactNode {
         <section className={styles.section}>
           <div className="container">
             <div className={styles.features}>
-              {FEATURES.map((f) => (
-                <div key={f.title} className={`${styles.feature} ${styles[f.tone]}`}>
-                  <Heading as="h3">{f.title}</Heading>
-                  <p>{f.body}</p>
+              {FEATURES.map(([title, body], i) => (
+                <div key={title} className={styles.feature}>
+                  <p className={styles.label}>{String(i + 1).padStart(2, '0')}</p>
+                  <Heading as="h3">{title}</Heading>
+                  <p>{body}</p>
                 </div>
               ))}
             </div>
@@ -117,20 +194,18 @@ export default function Home(): ReactNode {
         <section className={styles.section}>
           <div className={`container ${styles.split}`}>
             <div>
-              <Heading as="h2">A few calls from your server</Heading>
+              <p className={styles.label}>For the server</p>
+              <Heading as="h2">A few calls, each safe to repeat</Heading>
               <p>
-                Create a customer when a user signs up, show their address, listen for webhooks, and
-                ask for payouts. Amounts are integers in the smallest unit. Every call that changes
-                something carries an idempotency key, so it can be repeated after a crash.
+                Create a customer when someone signs up, show their deposit address, handle the
+                webhooks, and ask for payouts. Amounts are integers in the smallest unit. Every call
+                that changes something carries an idempotency key, so it can be repeated after a
+                crash.
               </p>
-              <ol className={styles.steps}>
-                {STEPS.map(([title, body]) => (
-                  <li key={title}>
-                    <strong>{title}.</strong> {body}
-                  </li>
-                ))}
-              </ol>
-              <Link to="/docs/guides">Read the guides →</Link>
+              <p>
+                <Link to="/docs/guides">Read the guides</Link> ·{' '}
+                <Link to="/docs/sdk">SDK reference</Link> · <Link to="/docs/api">REST API</Link>
+              </p>
             </div>
             <CodeBlock language="ts" className={styles.code}>
               {EXAMPLE}
@@ -140,25 +215,24 @@ export default function Home(): ReactNode {
 
         <section className={styles.section}>
           <div className="container">
-            <Heading as="h2" className={styles.center}>
-              How the money moves
-            </Heading>
+            <p className={styles.label}>How the money moves</p>
             <img
               className={styles.diagram}
               src={diagram}
-              alt="A user pays their W address; the pool receives it and the token event carries their ID; MuxLedger reads it, books it, checks books against the chain, and signs payouts with one nonce each."
+              alt="A customer pays their W address; the pooled account receives it and the token event carries their number; MuxLedger books it, reconciles with the chain, and signs payouts with one nonce each."
               width={1600}
               height={900}
             />
           </div>
         </section>
 
-        <section className={styles.section}>
+        <section className={`${styles.section} ${styles.last}`}>
           <div className={`container ${styles.status}`}>
-            <Heading as="h2">Where it stands</Heading>
+            <p className={styles.label}>Status</p>
+            <Heading as="h2">Beta, on Testnet, not audited</Heading>
             <p>
-              MuxLedger runs on Testnet and has not been audited. The code, the tests, and what was
-              found along the way are open: read <Link to="/docs/security">Security</Link>,{' '}
+              The code, the tests, and what was found along the way are public: read{' '}
+              <Link to="/docs/security">Security</Link>,{' '}
               <Link to="/docs/verified">Verified facts</Link> and{' '}
               <Link to="/docs/testing">Testing</Link>, and try to break it.
             </p>

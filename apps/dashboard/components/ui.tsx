@@ -17,7 +17,7 @@ export function Page({
     <>
       <header className="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+          <h1 className="text-[2rem] leading-10 font-semibold tracking-[-0.02em]">{title}</h1>
           {intro && <p className="mt-1 max-w-prose text-soft">{intro}</p>}
         </div>
         {actions}
@@ -30,14 +30,14 @@ export function Page({
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section>
-      <h2 className="mb-3 text-sm font-semibold text-soft">{title}</h2>
+      <h2 className="label mb-3">{title}</h2>
       {children}
     </section>
   );
 }
 
 export function Sheet({ children }: { children: ReactNode }) {
-  return <div className="overflow-x-auto rounded-md border border-line bg-sheet">{children}</div>;
+  return <div className="overflow-x-auto border border-line bg-sheet">{children}</div>;
 }
 
 export interface Column<T> {
@@ -67,13 +67,13 @@ export function Table<T>({
   return (
     <Sheet>
       <table className="w-full text-left text-sm">
-        <thead className="border-b border-line text-soft">
+        <thead className="border-b border-ink text-soft">
           <tr>
             {columns.map((c) => (
               <th
                 key={c.head}
                 scope="col"
-                className={`px-4 py-2 font-medium ${c.align === 'right' ? 'text-right' : ''}`}
+                className={`label px-4 py-2.5 ${c.align === 'right' ? 'text-right' : ''}`}
               >
                 {c.head}
               </th>
@@ -105,12 +105,20 @@ const TONES: Record<Tone, string> = {
   good: 'bg-good-bg text-good',
   warn: 'bg-warn-bg text-warn',
   bad: 'bg-bad-bg text-bad',
-  plain: 'bg-line/60 text-soft',
+  plain: 'bg-line/60 text-ink',
+};
+
+const RULES: Record<Exclude<Tone, 'plain'>, string> = {
+  good: 'border-l-good',
+  warn: 'border-l-warn-bg',
+  bad: 'border-l-bad',
 };
 
 export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <span className={`inline-block rounded px-2 py-0.5 text-xs font-medium ${TONES[tone]}`}>
+    <span
+      className={`inline-block px-1.5 py-0.5 font-mono text-xs tracking-[0.04em] uppercase ${TONES[tone]}`}
+    >
       {children}
     </span>
   );
@@ -121,10 +129,11 @@ const STATUS_TONES: Record<string, Tone> = {
   active: 'good',
   confirmed: 'good',
   delivered: 'good',
-  pending: 'plain',
+  // Amber is for what is pending, held or needs attention, and nothing else (brand/BRAND.md).
+  pending: 'warn',
   submitted: 'warn',
   unknown: 'plain',
-  disabled: 'warn',
+  disabled: 'plain',
   failed: 'bad',
   mismatch: 'bad',
 };
@@ -145,7 +154,7 @@ export function Banner({
   return (
     <div
       role={tone === 'bad' ? 'alert' : 'status'}
-      className={`rounded-md px-4 py-3 ${TONES[tone]}`}
+      className={`border border-l-4 border-line bg-sheet px-4 py-3 ${RULES[tone]}`}
     >
       <p className="font-semibold">{title}</p>
       {children && <div className="mt-1 text-sm">{children}</div>}
@@ -164,8 +173,8 @@ export function Figure({
 }) {
   return (
     <div className="bg-sheet px-4 py-3">
-      <dt className="text-sm text-soft">{label}</dt>
-      <dd className="mt-1 text-xl font-semibold tabular-nums">{children}</dd>
+      <dt className="label">{label}</dt>
+      <dd className="mt-1.5 font-mono text-xl tabular-nums">{children}</dd>
       {note && <dd className="mt-0.5 text-sm text-soft">{note}</dd>}
     </div>
   );
@@ -173,27 +182,34 @@ export function Figure({
 
 export function Figures({ children }: { children: ReactNode }) {
   return (
-    <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-line bg-line lg:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-px overflow-hidden border border-line bg-line lg:grid-cols-4">
       {children}
     </dl>
   );
 }
 
+/**
+ * An amount in JetBrains Mono. A change of a balance (`signed`) always shows its sign, and a
+ * credit is green as well: colour is never the only clue.
+ */
 export function Amount({
   units,
   decimals,
   asset,
+  signed = false,
 }: {
   units: string;
   decimals: number;
   asset?: string;
+  signed?: boolean;
 }) {
-  const negative = units.startsWith('-');
+  const credit = signed && !units.startsWith('-') && !/^0+$/.test(units);
   return (
     <span
-      className={`font-mono whitespace-nowrap ${negative ? 'text-bad' : ''}`}
+      className={`font-mono whitespace-nowrap ${credit ? 'text-good' : ''}`}
       title={`${units} smallest units`}
     >
+      {credit && '+'}
       {formatAmount(units, decimals)}
       {asset && <span className="ml-1 text-soft">{asset}</span>}
     </span>

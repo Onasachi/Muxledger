@@ -1,5 +1,9 @@
 # MuxLedger
 
+![MuxLedger](brand/logo/lockup-horizontal-small.png)
+
+**One account. Every customer accounted for.**
+
 **Give every customer of a business their own Stellar deposit address, know whose money is whose, and pay it out
 safely.** MuxLedger is the back end that a business runs (or has run for it) to hold USDC, XLM and other Stellar
 assets for its customers: it hands out addresses, watches the chain, keeps the books, pays out, and checks all the
@@ -50,7 +54,7 @@ MuxLedger does it differently:
 
 |                     | Who                                                                              | Has                                                                                               | Does                                                                                                    |
 | ------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| **Customer**        | A user of the business's app                                                     | A login at the business, and a `W...` address. Nothing from MuxLedger: no account, no key, no app | Deposits, pays others, asks for payouts, all in the business's app                                      |
+| **Customer**        | Someone who uses the app                                                         | A login at the business, and a `W...` address. Nothing from MuxLedger: no account, no key, no app | Deposits, pays others, asks for payouts, all in the business's app                                      |
 | **Business**        | The company whose app it is                                                      | An API key and the webhook secret, on its own server                                              | Calls the API, shows balances, decides who may withdraw                                                 |
 | **Staff**           | People of the business                                                           | An API key, to sign in to the dashboard                                                           | Look things up, assign deposits without an owner, stop payouts                                          |
 | **Owners** (admins) | The people who own the pool, for instance 3 of them, any 2 of whom have to agree | Admin keys, offline. They are never on a server                                                   | Set limits, change keys, move any amount, in an emergency                                               |
@@ -149,7 +153,7 @@ export const mux = new MuxLedger({
 });
 ```
 
-### B2. When a user signs up: create a customer
+### B2. When someone signs up: create a customer
 
 ```ts
 export async function onSignUp(user: { id: string }) {
@@ -224,7 +228,7 @@ export async function account(customerId: string) {
 }
 ```
 
-### B6. One user pays another
+### B6. One customer pays another
 
 ```ts
 export async function pay(from: string, to: string, amount: bigint, order: string) {
@@ -238,7 +242,7 @@ export async function pay(from: string, to: string, amount: bigint, order: strin
 Instant, free, and not on the chain. The same is how a shop is paid, how a game pays out a prize, or how a salary is
 booked.
 
-### B7. A user withdraws
+### B7. A customer withdraws
 
 ```ts
 export async function withdraw(
@@ -263,7 +267,7 @@ export async function withdraw(
 It answers at once with `pending`. The webhook says how it ended, or `mux.withdrawals.waitFor(id)`.
 
 > **This is the step to protect.** Whoever can make your server call this can pay out a customer's money. Check the
-> user here, and give the `withdraw` scope to this one server only.
+> customer here, and give the `withdraw` scope to this one server only.
 
 ### B8. Charge fees
 
@@ -360,11 +364,11 @@ seconds later. So money does not leave a `W...` address; it leaves **the custome
                                              (the books say whose)          (asked for by the business)
 ```
 
-| Who                                            | How                                                                                                                 |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| **A customer**                                 | Presses _Withdraw_ in the business's app ([C5](#c5-withdraw)). The app asks MuxLedger ([B7](#b7-a-user-withdraws)). |
-| **The business**, for a customer or for itself | `POST /v1/withdrawals`, or `mux.withdrawals.create(...)`                                                            |
-| **Somebody who tests**                         | The same call, with the API key of the test business. From a shell:                                                 |
+| Who                                            | How                                                                                                                     |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| **A customer**                                 | Presses _Withdraw_ in the business's app ([C5](#c5-withdraw)). The app asks MuxLedger ([B7](#b7-a-customer-withdraws)). |
+| **The business**, for a customer or for itself | `POST /v1/withdrawals`, or `mux.withdrawals.create(...)`                                                                |
+| **Somebody who tests**                         | The same call, with the API key of the test business. From a shell:                                                     |
 
 ```sh
 curl -s https://muxledger.example.com/v1/withdrawals \
