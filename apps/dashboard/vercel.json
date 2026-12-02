@@ -3,6 +3,6 @@
   "framework": "nextjs",
   "installCommand": "cd ../.. && pnpm install --frozen-lockfile --ignore-scripts",
   "buildCommand": "cd ../.. && pnpm build:ts && pnpm --filter @muxledger/dashboard build",
-  "ignoreCommand": "git diff --quiet $VERCEL_GIT_PREVIOUS_SHA HEAD -- . ../../packages/sdk-js ../../packages/stellar ../../pnpm-lock.yaml",
+  "ignoreCommand": "[ -z \"$VERCEL_GIT_PREVIOUS_SHA\" ] && exit 1; git diff --quiet \"$VERCEL_GIT_PREVIOUS_SHA\" HEAD -- . ../../packages/sdk-js ../../packages/stellar ../../pnpm-lock.yaml",
   "regions": ["arn1"]
 }

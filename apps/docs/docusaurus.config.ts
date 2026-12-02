@@ -45,7 +45,11 @@ const config: Config = {
   tagline: 'One smart account. A W address for every user.',
   favicon: 'img/favicon.svg',
   // Where the site will be served. Until that is decided, a placeholder.
-  url: process.env.DOCS_URL ?? 'https://docs.muxledger.example',
+  url:
+    process.env.DOCS_URL ??
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : 'https://docs.muxledger.example'),
   baseUrl: process.env.DOCS_BASE_URL ?? '/',
   trailingSlash: false,
 
