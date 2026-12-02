@@ -121,6 +121,7 @@ export class WebhookDispatcher {
       const body = JSON.stringify(item.event);
       status = await postJson(checkWebhookUrl(url, policy), {
         body,
+        policy,
         timeoutMs: this.#timeoutMs,
         headers: {
           'user-agent': 'MuxLedger-Webhooks/1',

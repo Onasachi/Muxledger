@@ -41,7 +41,7 @@ import {
 import { checkWebhookUrl } from '@muxledger/webhooks';
 import pino from 'pino';
 import { parse, UsageError } from '../args.js';
-import { headers, read, required } from '../config.js';
+import { flag, headers, read, required } from '../config.js';
 import { archiveOf, type RpcUse } from '../services.js';
 import { type Command, findTenant, operator, print, withDatabase } from './shared.js';
 
@@ -490,7 +490,10 @@ export const webhookSet: Command = async (argv) => {
   const { options, args } = parse(argv, { url: {}, 'overlap-hours': { default: '24' } }, [
     'tenant',
   ]);
-  checkWebhookUrl(options.url, { allowHttp: read(process.env, 'WEBHOOK_ALLOW_HTTP') === 'true' });
+  checkWebhookUrl(options.url, {
+    allowHttp: read(process.env, 'WEBHOOK_ALLOW_HTTP') === 'true',
+    allowPrivate: flag(process.env, 'WEBHOOK_ALLOW_PRIVATE_NETWORKS', true),
+  });
   await issueSecret(args.tenant, options.url, Number(options['overlap-hours']));
 };
 

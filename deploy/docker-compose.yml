@@ -66,6 +66,7 @@ x-proof-env: &proof-env
 x-webhook-env: &webhook-env
   MUXLEDGER_ENCRYPTION_KEY: ${MUXLEDGER_ENCRYPTION_KEY:?set MUXLEDGER_ENCRYPTION_KEY}
   WEBHOOK_ALLOW_HTTP: ${WEBHOOK_ALLOW_HTTP:-false}
+  WEBHOOK_ALLOW_PRIVATE_NETWORKS: ${WEBHOOK_ALLOW_PRIVATE_NETWORKS:-true}
 
 x-after-migration: &after-migration
   migrate:

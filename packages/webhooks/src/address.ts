@@ -20,20 +20,63 @@ FORBIDDEN.addAddress('fd00:ec2::254', 'ipv6'); // AWS
 FORBIDDEN.addAddress('fd00:ec2::23', 'ipv6'); // AWS, containers
 FORBIDDEN.addAddress('fd20:ce::254', 'ipv6'); // Google
 
+/**
+ * This machine, private networks, and addresses that are nobody's. Receivers of a self-hosted
+ * deployment may well be there; those of somebody who only signed in to it may not, or they could
+ * reach what the server reaches and the rest of the world does not.
+ */
+const PRIVATE = new BlockList();
+PRIVATE.addSubnet('127.0.0.0', 8, 'ipv4'); // this machine
+PRIVATE.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE.addSubnet('172.16.0.0', 12, 'ipv4'); // Docker's networks among them
+PRIVATE.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE.addSubnet('100.64.0.0', 10, 'ipv4'); // carrier-grade NAT
+PRIVATE.addSubnet('192.0.0.0', 24, 'ipv4');
+PRIVATE.addSubnet('192.0.2.0', 24, 'ipv4'); // documentation
+PRIVATE.addSubnet('198.18.0.0', 15, 'ipv4'); // benchmarks
+PRIVATE.addSubnet('198.51.100.0', 24, 'ipv4'); // documentation
+PRIVATE.addSubnet('203.0.113.0', 24, 'ipv4'); // documentation
+PRIVATE.addSubnet('240.0.0.0', 4, 'ipv4'); // reserved
+PRIVATE.addAddress('::1', 'ipv6');
+PRIVATE.addSubnet('fc00::', 7, 'ipv6'); // unique local
+PRIVATE.addSubnet('fec0::', 10, 'ipv6'); // site-local, from before
+PRIVATE.addSubnet('2001:db8::', 32, 'ipv6'); // documentation
+PRIVATE.addSubnet('100::', 64, 'ipv6'); // discarded
+
 export class ForbiddenTargetError extends Error {
   override readonly name = 'ForbiddenTargetError';
 }
 
-export function checkAddress(address: string): void {
+export interface AddressPolicy {
+  /** This machine and private networks; allowed unless it says false. */
+  allowPrivate?: boolean;
+}
+
+export function checkAddress(address: string, policy: AddressPolicy = {}): void {
   const version = isIP(address);
   if (version === 0) throw new ForbiddenTargetError(`not an address: ${address}`);
   const hidden = version === 6 ? embeddedIpv4(address) : null;
-  if (
-    FORBIDDEN.check(address, version === 6 ? 'ipv6' : 'ipv4') ||
-    (hidden !== null && FORBIDDEN.check(hidden, 'ipv4'))
-  ) {
-    throw new ForbiddenTargetError(`${address} is not allowed`);
+  const lists = policy.allowPrivate === false ? [FORBIDDEN, PRIVATE] : [FORBIDDEN];
+  for (const list of lists) {
+    if (
+      list.check(address, version === 6 ? 'ipv6' : 'ipv4') ||
+      (hidden !== null && list.check(hidden, 'ipv4'))
+    ) {
+      throw new ForbiddenTargetError(`${address} is not allowed`);
+    }
   }
+}
+
+/**
+ * Names that only mean something on this machine or its network. Where they lead is checked when
+ * it is connected to; saying so early is kinder.
+ */
+export function isLocalName(hostname: string): boolean {
+  const name = hostname.toLowerCase().replace(/\.$/, '');
+  return (
+    !name.includes('.') ||
+    /(^|\.)(localhost|local|internal|lan|home\.arpa|localdomain|intranet|corp|private)$/.test(name)
+  );
 }
 
 /** The IPv4 address that an IPv6 address leads to, if it is of a kind that does. */

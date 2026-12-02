@@ -21,4 +21,5 @@ export * from './submit/relayer.js';
 export * from './submit/types.js';
 export * from './token-event.js';
 export * from './transaction.js';
+export * from './wallet-message.js';
 export * from './xdr.js';

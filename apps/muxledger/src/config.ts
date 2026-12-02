@@ -41,6 +41,8 @@ export interface Config {
   watchUnlistedTokens: boolean;
   reconcileIntervalMs: number;
   webhookAllowHttp: boolean;
+  /** False where people who only signed in set webhooks: then none goes to a private network. */
+  webhookAllowPrivate: boolean;
   publicPay: boolean;
   rateLimitPerMinute: number;
   trustProxy: false | number | string;
@@ -72,7 +74,7 @@ function integer(env: Env, name: string, fallback: number, min: number, max: num
   return n;
 }
 
-function flag(env: Env, name: string, fallback: boolean): boolean {
+export function flag(env: Env, name: string, fallback: boolean): boolean {
   const value = read(env, name);
   if (value === undefined) return fallback;
   if (['true', '1', 'yes', 'on'].includes(value.toLowerCase())) return true;
@@ -111,6 +113,7 @@ export function loadConfig(env: Env = process.env): Config {
     watchUnlistedTokens: flag(env, 'WATCH_UNLISTED_TOKENS', true),
     reconcileIntervalMs: integer(env, 'RECONCILE_INTERVAL_SECONDS', 300, 5, 86_400) * 1_000,
     webhookAllowHttp: flag(env, 'WEBHOOK_ALLOW_HTTP', false),
+    webhookAllowPrivate: flag(env, 'WEBHOOK_ALLOW_PRIVATE_NETWORKS', true),
     publicPay: flag(env, 'PUBLIC_PAY', false),
     rateLimitPerMinute: integer(env, 'RATE_LIMIT_PER_MINUTE', 600, 1, 1_000_000),
     trustProxy: proxies(env),

@@ -15,7 +15,9 @@ Until an address is set, events wait: the dashboard's _Webhooks_ page lists them
 is lost; they are sent once there is somewhere to send them.
 
 Webhooks only go to `https://` addresses (unless the server sets `WEBHOOK_ALLOW_HTTP=true`, for local development), never
-follow redirects, and never reach link-local addresses or the metadata services of clouds.
+follow redirects, and never reach link-local addresses or the metadata services of clouds. A server where developers sign
+in to make their own businesses (`WEBHOOK_ALLOW_PRIVATE_NETWORKS=false`) does not send them to itself or to private
+networks either: the address has to be one that the whole internet can reach.
 
 ## Handling one
 

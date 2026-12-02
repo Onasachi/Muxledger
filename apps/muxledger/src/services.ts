@@ -251,7 +251,7 @@ const webhooks: Service = async ({ config, db, logger, metrics }, signal) => {
     db,
     box: new SecretBox(config.encryptionKey),
     logger,
-    policy: { allowHttp: config.webhookAllowHttp },
+    policy: { allowHttp: config.webhookAllowHttp, allowPrivate: config.webhookAllowPrivate },
     onDelivery: (outcome) => metrics.deliveries.inc({ outcome }),
   }).run(signal);
 };

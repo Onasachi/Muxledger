@@ -243,6 +243,7 @@ own review.
 | `WATCH_UNLISTED_TOKENS`                                        | true              | Record payments in tokens that are not listed                                                                    |
 | `RECONCILE_INTERVAL_SECONDS`                                   | 300               | Payouts are checked when they are requested. This is how long a wrong balance can stand until it is noticed.     |
 | `WEBHOOK_ALLOW_HTTP`                                           | false             | For receivers on a private network                                                                               |
+| `WEBHOOK_ALLOW_PRIVATE_NETWORKS`                               | true              | Webhooks may go to this machine and private networks. `false` where people who only signed in set webhooks       |
 | `PUBLIC_PAY`                                                   | false             | Serve the hosted pay page's data                                                                                 |
 | `RATE_LIMIT_PER_MINUTE`                                        | 600               | Per API key, or per address without one                                                                          |
 | `TRUST_PROXY`                                                  | false             | How many proxies are in front, or their addresses                                                                |

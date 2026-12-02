@@ -54,6 +54,60 @@ describe('an address', () => {
       expect(() => checkWebhookUrl(`https://${host}/`), host).toThrow('not allowed');
     }
   });
+  // On a server where people who only signed in set webhooks.
+  const closed = { allowPrivate: false };
+
+  it.each([
+    '127.0.0.1',
+    '127.1.2.3',
+    '10.0.0.1',
+    '172.17.0.2',
+    '192.168.1.1',
+    '100.64.0.1',
+    '198.18.0.1',
+    '240.0.0.1',
+    '::1',
+    'fd12:3456::1',
+    'fc00::1',
+    '::ffff:10.0.0.1',
+    '::ffff:7f00:1',
+    '64:ff9b::10.0.0.1',
+    '2002:0a00:0001::1',
+    '169.254.169.254',
+  ])('%s is refused where private networks are', (address) => {
+    expect(() => checkAddress(address, closed)).toThrow('not allowed');
+  });
+
+  it.each(['8.8.8.8', '2606:4700::1111', '64:ff9b::8.8.8.8', '::ffff:1.1.1.1'])(
+    '%s is fine there',
+    (address) => {
+      expect(() => checkAddress(address, closed)).not.toThrow();
+    },
+  );
+
+  it('refuses names of a private network there, and only there', () => {
+    for (const host of [
+      'localhost',
+      'api.localhost',
+      'postgres',
+      'printer.local',
+      'db.internal',
+      'router.lan',
+      'nas.home.arpa',
+      '[::1]',
+      '127.0.0.1',
+      '2130706433',
+      '0x7f000001',
+    ]) {
+      expect(() => checkWebhookUrl(`https://${host}/hook`, closed), host).toThrow('not allowed');
+      if (!host.includes('[') && !/^\d|^0x/.test(host)) {
+        expect(() => checkWebhookUrl(`https://${host}/hook`), host).not.toThrow();
+      }
+    }
+    expect(checkWebhookUrl('https://hooks.example.com/muxledger', closed).host).toBe(
+      'hooks.example.com',
+    );
+  });
 });
 
 describe('a delivery', () => {
@@ -72,6 +126,19 @@ describe('a delivery', () => {
     return new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
   };
   const post = (url: URL) => postJson(url, { body: '{}', headers: {}, timeoutMs: 500 });
+
+  it('does not reach this machine by a name, where private networks are refused', async () => {
+    let reached = false;
+    const url = await serve((socket) => {
+      reached = true;
+      socket.end('HTTP/1.1 204 No Content\r\n\r\n');
+    });
+    const named = new URL(url.href.replace('127.0.0.1', 'localhost'));
+    await expect(
+      postJson(named, { body: '{}', headers: {}, timeoutMs: 500, policy: { allowPrivate: false } }),
+    ).rejects.toThrow('not allowed');
+    expect(reached).toBe(false);
+  });
 
   it.each([
     [

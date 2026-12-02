@@ -276,6 +276,7 @@ export class System {
       watchUnlistedTokens: true,
       reconcileIntervalMs: 3_600_000,
       webhookAllowHttp: true,
+      webhookAllowPrivate: true,
       publicPay: true,
       rateLimitPerMinute: 1_000_000,
       trustProxy: false,

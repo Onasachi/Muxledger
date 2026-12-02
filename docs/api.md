@@ -247,4 +247,5 @@ const event = await verifyWebhook({
 ```
 
 Webhooks are only sent over https unless `WEBHOOK_ALLOW_HTTP=true`, never follow redirects,
-and never reach link-local addresses or the metadata services of clouds.
+and never reach link-local addresses or the metadata services of clouds. With
+`WEBHOOK_ALLOW_PRIVATE_NETWORKS=false` they do not reach the server itself or private networks either.
