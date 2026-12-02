@@ -33,6 +33,8 @@ export class Metrics {
   constructor(db?: Database, services: readonly string[] = []) {
     collectDefaultMetrics({ register: this.registry });
     if (!db) return;
+    // Onboarding can read none of it.
+    if (services.length > 0 && services.every((s) => s === 'onboarding')) return;
     if (services.some((s) => s !== 'webhooks') || services.length === 0) this.#observe(db);
     this.#observeOutbox(db);
   }

@@ -37,7 +37,8 @@ import { read, required } from '../config.js';
 import { type Command, print } from './shared.js';
 import { chain } from './tenants.js';
 
-function artifacts(): ContractArtifacts {
+/** The contracts that are deployed: CONTRACT_ARTIFACTS, or those built in this repository. */
+export function artifacts(): ContractArtifacts {
   const dir =
     read(process.env, 'CONTRACT_ARTIFACTS') ??
     new URL('../../../../contracts/artifacts', import.meta.url).pathname;

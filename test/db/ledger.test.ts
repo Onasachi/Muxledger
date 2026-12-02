@@ -540,6 +540,8 @@ describe('the database', () => {
     const pruned: Partial<Record<RoleName, string[]>> = {
       app: ['unlisted_tokens', 'ignored_events'],
       ingestor: ['ignored_events'],
+      // Of a business it makes (there are none yet), and challenges that ran out long ago.
+      onboarding: ['unlisted_tokens', 'sign_in_challenges'],
     };
     for (const role of roles) {
       for (const table of tables) {

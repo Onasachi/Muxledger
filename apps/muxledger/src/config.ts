@@ -64,7 +64,13 @@ export function required(env: Env, name: string): string {
   return value;
 }
 
-function integer(env: Env, name: string, fallback: number, min: number, max: number): number {
+export function integer(
+  env: Env,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   const value = read(env, name);
   if (value === undefined) return fallback;
   const n = Number(value);

@@ -14,7 +14,7 @@ import {
   type Tenant,
 } from '@muxledger/core';
 import { MuxLedger, verifyWebhook, type WebhookEvent } from '@muxledger/sdk';
-import { LocalSigner, readTokenBalance, sleep } from '@muxledger/stellar';
+import { type Ed25519Signer, LocalSigner, readTokenBalance, sleep } from '@muxledger/stellar';
 import { Address, nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import type { Config } from '../../apps/muxledger/src/config.js';
@@ -403,6 +403,8 @@ export class System {
 
   start(
     services: ServiceName[] = ['api', 'ingestor', 'withdrawals', 'webhooks', 'reconciler'],
+    /** Where payout keys come from, instead of those of `business()`. */
+    signerFor?: (tenant: Tenant) => Promise<Ed25519Signer>,
   ): void {
     if (this.#running) throw new Error('already running');
     const logger = pino({ level: this.config.logLevel });
@@ -417,11 +419,13 @@ export class System {
             db: this.#databaseOf(service),
             logger,
             metrics: new Metrics(),
-            signerFor: async (tenant) => {
-              const signer = this.signers.get(tenant.account);
-              if (!signer) throw new Error('no signer');
-              return signer;
-            },
+            signerFor:
+              signerFor ??
+              (async (tenant) => {
+                const signer = this.signers.get(tenant.account);
+                if (!signer) throw new Error('no signer');
+                return signer;
+              }),
           },
           signal,
         ),

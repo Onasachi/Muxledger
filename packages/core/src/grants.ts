@@ -6,7 +6,9 @@ import type { Database, Queryable } from './db.js';
  * `muxledger_app` has what all services need together, for the command line and for running
  * everything in one process. The others have what one service needs: whoever takes over the
  * one that reads the chain cannot write the proof that payouts wait for, and whoever takes
- * over the API can neither make API keys nor change where webhooks go.
+ * over the API can neither make API keys nor change where webhooks go. `muxledger_onboarding`
+ * makes businesses for developers who sign in to the dashboard: it can make keys and set
+ * webhooks, but only for businesses that it made, and nothing that moves money.
  */
 export const ROLES = {
   app: 'muxledger_app',
@@ -15,6 +17,7 @@ export const ROLES = {
   withdrawals: 'muxledger_withdrawals',
   reconciler: 'muxledger_reconciler',
   webhooks: 'muxledger_webhooks',
+  onboarding: 'muxledger_onboarding',
 } as const;
 
 type Role = keyof typeof ROLES;
@@ -119,6 +122,13 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION reading_is_known(uuid), held_back(uuid), payouts_held_back(uuid)',
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
+    // Invitations are made at the command line; the rest of onboarding can run in this process.
+    'INSERT ON invitations, developers, sign_in_challenges, memberships, operator_keys',
+    'UPDATE (uses_left) ON invitations',
+    'UPDATE (last_seen_at) ON developers',
+    'UPDATE (used_at) ON sign_in_challenges',
+    'EXECUTE ON FUNCTION hosted_set_webhook(uuid, uuid, boolean, text, bytea, integer)',
+    'EXECUTE ON FUNCTION hosted_revoke_api_key(uuid, uuid, uuid)',
   ],
   api: [
     START,
@@ -165,6 +175,8 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION notice_lineage(bigint), notice_reading(bigint), nothing_to_notice()',
     'EXECUTE ON FUNCTION reading_is_known(uuid), held_back(uuid), owed(uuid), spent_elsewhere(uuid)',
     'SELECT ON assets, customers, withdrawal_attempts, books_proofs, event_audits',
+    // The payout keys of businesses made for developers, sealed.
+    'SELECT ON operator_keys',
     ALL_SEQUENCES,
     ...insert('withdrawal_attempts'),
     'UPDATE (status, error_code, error, lease_until, next_attempt_at, updated_at) ON withdrawals',
@@ -184,6 +196,35 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (ledger_seq, compared_at) ON event_audits',
     'EXECUTE ON FUNCTION last_settled_entry(), notice_lineage(bigint), notice_reading(bigint), ' +
       'nothing_to_notice()',
+  ],
+  // Makes a business with its pooled account, keys and webhook, for a developer who signed in with
+  // a wallet. What it may change, the database lets it change for businesses that it made only;
+  // it cannot read a webhook secret, nor a payout key, nor anything that says what moves money.
+  onboarding: [
+    START,
+    `SELECT (${TENANT}) ON tenants`,
+    'INSERT (id, name, account_c, operator_key_ref, nonce_key) ON tenants',
+    'SELECT ON assets, ledger_accounts, memberships, developers, invitations, sign_in_challenges',
+    'SELECT (id, tenant_id, name, prefix, scopes, created_at, last_used_at, expires_at, ' +
+      'revoked_at) ON api_keys',
+    'SELECT (id, public_key, created_at) ON operator_keys',
+    'SELECT (tenant_id, stream, cursor, ledger_seq) ON ingest_cursor',
+    'SELECT (tenant_id, token_c) ON unlisted_tokens',
+    ALL_SEQUENCES,
+    'INSERT ON developers, sign_in_challenges, memberships, operator_keys',
+    'INSERT (tenant_id) ON deposit_id_counters',
+    'INSERT (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at, ' +
+      'unnoticed_by_signer, unnoticed_by_comparer) ON ingest_cursor',
+    'INSERT (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger) ON assets',
+    'INSERT (id, tenant_id, name, prefix, hash, scopes, expires_at) ON api_keys',
+    ...insert('ledger_accounts', 'audit_log'),
+    'UPDATE (cursor, ledger_seq) ON ingest_cursor',
+    'UPDATE (uses_left) ON invitations',
+    'UPDATE (last_seen_at) ON developers',
+    'UPDATE (used_at) ON sign_in_challenges',
+    'DELETE ON unlisted_tokens, sign_in_challenges',
+    'EXECUTE ON FUNCTION hosted_set_webhook(uuid, uuid, boolean, text, bytea, integer)',
+    'EXECUTE ON FUNCTION hosted_revoke_api_key(uuid, uuid, uuid)',
   ],
   // Talks to strangers, and needs next to nothing.
   webhooks: [

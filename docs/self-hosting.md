@@ -194,7 +194,8 @@ node apps/muxledger/dist/main.js serve
 
 Node 22.12 or later, Postgres 15 or later. Run `migrate` as whoever owns the database, and services as
 `muxledger_api`, `muxledger_ingestor`, `muxledger_withdrawals`, `muxledger_reconciler` and
-`muxledger_webhooks`, or everything in one process as `muxledger_app`. Create the roles
+`muxledger_webhooks`, or everything in one process as `muxledger_app`. Developers who sign in with a wallet
+are served by `muxledger_onboarding`, in a process of its own ([onboarding.md](onboarding.md)). Create the roles
 (`CREATE ROLE muxledger_app LOGIN PASSWORD ...`), and `migrate` grants them what they need, every time it
 runs, and takes back what they are set to when they connect (`ALTER ROLE ... SET`): every role can do that to
 itself. Services have to connect _as_ these roles: what each may say is decided by who has connected, so a role

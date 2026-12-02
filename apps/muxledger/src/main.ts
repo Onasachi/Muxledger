@@ -3,18 +3,20 @@ import { assertMigrated, Database, LedgerError, pinNetwork } from '@muxledger/co
 import pino from 'pino';
 import { parse, UsageError } from './args.js';
 import * as account from './commands/account.js';
+import * as onboarding from './commands/onboarding.js';
 import * as ops from './commands/ops.js';
 import type { Command } from './commands/shared.js';
 import * as tenants from './commands/tenants.js';
 import { ConfigError, loadConfig } from './config.js';
 import { Metrics, serveMetrics } from './metrics.js';
-import { runServices, SERVICES, type ServiceName } from './services.js';
+import { OPTIONAL_SERVICES, runServices, SERVICES, type ServiceName } from './services.js';
 import { signerPool } from './signers.js';
 
 const HELP = `MuxLedger - virtual accounts for Stellar smart accounts
 
 Run
-  serve [--only api,ingestor,...]     run services (default: all)
+  serve [--only api,ingestor,...]     run services (default: all but onboarding)
+  serve --only onboarding             sign-in with a wallet and businesses for developers
   migrate                             apply database migrations
   doctor                              check configuration, network, keys and limits
 
@@ -75,7 +77,11 @@ Admin operations (m-of-n, signed offline)
 
   keygen                              a new ed25519 key pair
 
-Operator key references: aws-kms:<key>, vault:<mount>/<key>, local:<ENV_VAR>`;
+Onboarding (developers who sign in to the dashboard with a wallet)
+  invite create --uses N --days D [--note T]   a code that lets N developers sign up
+  invite list
+
+Operator key references: aws-kms:<key>, vault:<mount>/<key>, local:<ENV_VAR>, sealed:<id>`;
 
 const COMMANDS: Record<string, Command> = {
   serve,
@@ -123,13 +129,19 @@ const COMMANDS: Record<string, Command> = {
   'admin show': account.adminShow,
   'admin sign': account.adminSign,
   'admin submit': account.adminSubmit,
+  'invite create': onboarding.inviteCreate,
+  'invite list': onboarding.inviteList,
 };
 
 async function serve(argv: string[]): Promise<void> {
   const { options } = parse(argv, { only: { optional: true } }, []);
   const names = (options.only?.split(',') ?? [...SERVICES]) as ServiceName[];
-  const unknown = names.filter((n) => !SERVICES.includes(n));
+  const known: readonly string[] = [...SERVICES, ...OPTIONAL_SERVICES];
+  const unknown = names.filter((n) => !known.includes(n));
   if (unknown.length > 0) throw new UsageError(`unknown services: ${unknown.join(', ')}`);
+  if (names.includes('onboarding') && names.length > 1) {
+    throw new UsageError('onboarding runs alone, as its own database role: --only onboarding');
+  }
 
   const config = loadConfig();
   const logger = pino({
@@ -163,7 +175,13 @@ async function serve(argv: string[]): Promise<void> {
   try {
     await runServices(
       names,
-      { config, db, logger, metrics, signerFor: signerPool(config.networkPassphrase) },
+      {
+        config,
+        db,
+        logger,
+        metrics,
+        signerFor: signerPool(config.networkPassphrase, process.env, db),
+      },
       stop.signal,
     );
   } finally {

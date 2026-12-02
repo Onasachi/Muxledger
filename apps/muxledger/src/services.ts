@@ -5,6 +5,7 @@ import {
   type Database,
   ledgerSink,
   listTenants,
+  ROLES,
   recordIngestError,
   SecretBox,
   type Tenant,
@@ -19,6 +20,7 @@ import {
   RelayerSubmitter,
   RpcClient,
   RpcEventSource,
+  readContractInstance,
   type Submitter,
   sleep,
 } from '@muxledger/stellar';
@@ -26,11 +28,17 @@ import { WebhookDispatcher } from '@muxledger/webhooks';
 import { WithdrawalWorker } from '@muxledger/withdrawals';
 import { Keypair } from '@stellar/stellar-sdk';
 import type { Logger } from 'pino';
+import { artifacts } from './commands/account.js';
 import { type Config, ConfigError } from './config.js';
 import type { Metrics } from './metrics.js';
+import { businessMaker } from './onboarding/business.js';
+import { loadOnboardingConfig } from './onboarding/config.js';
+import { buildOnboardingServer } from './onboarding/server.js';
 
 export const SERVICES = ['api', 'ingestor', 'withdrawals', 'webhooks', 'reconciler'] as const;
-export type ServiceName = (typeof SERVICES)[number];
+/** Run only where they are named, each in a process of its own. */
+export const OPTIONAL_SERVICES = ['onboarding'] as const;
+export type ServiceName = (typeof SERVICES)[number] | (typeof OPTIONAL_SERVICES)[number];
 
 export interface Context {
   config: Config;
@@ -292,12 +300,59 @@ const reconciler: Service = async (ctx, signal) => {
   }).run(signal);
 };
 
+/**
+ * Makes businesses for developers who sign in to the dashboard with a wallet. Only the dashboard
+ * talks to it, and only as its own database role, which lets it do that and no more.
+ */
+const onboarding: Service = async (ctx, signal) => {
+  const { config, db, logger } = ctx;
+  const own = loadOnboardingConfig(config);
+  const { rows } = await db.query<{ role: string }>('SELECT session_user AS role');
+  if (rows[0]?.role !== ROLES.onboarding) {
+    throw new ConfigError(
+      `onboarding connects as ${ROLES.onboarding}, not ${rows[0]?.role}: what the database lets ` +
+        'that role do is what keeps it to businesses that it made',
+    );
+  }
+  await assertNetwork(ctx, ['live'], signal);
+  const rpc = rpcFor(config);
+  for (const asset of own.assets) {
+    const { exists, isStellarAsset } = await readContractInstance(rpc, asset.contract);
+    if (!exists || !isStellarAsset) {
+      throw new ConfigError(`${asset.code} has no Stellar Asset Contract at ${asset.contract}`);
+    }
+  }
+  const app = await buildOnboardingServer({
+    db,
+    logger,
+    token: own.token,
+    sessionSecret: own.sessionSecret,
+    webhookBox: own.webhookBox,
+    assets: own.assets,
+    makeBusiness: businessMaker({
+      db,
+      rpc,
+      networkPassphrase: config.networkPassphrase,
+      deployer: own.deployer,
+      wasm: artifacts(),
+      sealBox: own.sealBox,
+      assets: own.assets,
+      maxBusinesses: own.maxBusinesses,
+    }),
+  });
+  await app.listen({ host: config.host, port: own.port });
+  logger.info({ deployer: own.deployer.publicKey(), port: own.port }, 'onboarding');
+  await aborted(signal);
+  await app.close();
+};
+
 const REGISTRY: Record<ServiceName, Service> = {
   api,
   ingestor,
   withdrawals,
   webhooks,
   reconciler,
+  onboarding,
 };
 
 /**

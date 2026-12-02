@@ -62,6 +62,19 @@ const guardedLookup =
   };
 
 /**
+ * Where a webhook URL leads now. Refused if that is somewhere the policy does not allow, or
+ * nowhere. Said when the URL is set, to whoever sets it; deliveries check again, for the address
+ * that they connect to.
+ */
+export async function checkWebhookTarget(url: URL, policy: WebhookPolicy = {}): Promise<void> {
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host)) return checkAddress(host, policy);
+  const addresses = await names.resolve(host).catch(() => []);
+  if (addresses.length === 0) throw new ForbiddenTargetError(`${host} has no address`);
+  for (const { address } of addresses) checkAddress(address, policy);
+}
+
+/**
  * POSTs JSON and returns the status. Redirects are not followed, the response body is
  * discarded, and the whole exchange is bounded by `timeoutMs`.
  */

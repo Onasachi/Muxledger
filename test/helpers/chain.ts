@@ -78,8 +78,10 @@ export class Chain {
   }
 
   async friendbot(address: string): Promise<void> {
-    const url = new URL(this.rpcUrl);
-    const response = await fetch(`${url.origin}/friendbot?addr=${address}`);
+    // (Testnet's is at https://friendbot.stellar.org.)
+    const friendbot =
+      process.env['TEST_FRIENDBOT_URL'] ?? `${new URL(this.rpcUrl).origin}/friendbot`;
+    const response = await fetch(`${friendbot}?addr=${address}`);
     if (!response.ok)
       throw new Error(`friendbot: HTTP ${response.status} ${await response.text()}`);
   }

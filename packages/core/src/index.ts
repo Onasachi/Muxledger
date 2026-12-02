@@ -16,6 +16,7 @@ export * from './invariants.js';
 export * from './ledger.js';
 export * from './migrate.js';
 export * from './money.js';
+export * from './onboarding.js';
 export * from './outbox.js';
 export * from './reconciliation.js';
 export * from './repayments.js';

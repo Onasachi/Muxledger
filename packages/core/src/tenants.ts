@@ -156,7 +156,8 @@ export async function updateTenant(
 
 // ---------------------------------------------------------------- webhook secrets
 
-const secretContext = (tenantId: string) => `webhook-secret:${tenantId}`;
+/** What a webhook secret is sealed for: that business, and nothing else. */
+export const secretContext = (tenantId: string) => `webhook-secret:${tenantId}`;
 
 /**
  * Sets the webhook URL and issues a new signing secret. The previous secret keeps

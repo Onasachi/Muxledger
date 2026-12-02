@@ -25,3 +25,7 @@ role muxledger_ingestor "${INGESTOR_DB_PASSWORD:?}"
 role muxledger_withdrawals "${WITHDRAWALS_DB_PASSWORD:?}"
 role muxledger_reconciler "${RECONCILER_DB_PASSWORD:?}"
 role muxledger_webhooks "${WEBHOOKS_DB_PASSWORD:?}"
+# Only where developers sign in to make businesses of their own (docs/onboarding.md).
+if [ -n "${ONBOARDING_DB_PASSWORD:-}" ]; then
+  role muxledger_onboarding "$ONBOARDING_DB_PASSWORD"
+fi

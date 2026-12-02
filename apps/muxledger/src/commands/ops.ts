@@ -772,12 +772,19 @@ export const keygen: Command = async (argv) => {
 /** The address behind an operator key reference. Signs once, to prove that it can. */
 export const operatorShow: Command = async (argv) => {
   const { args } = parse(argv, {}, ['reference']);
-  const signer = await resolveSigner(
-    args.reference,
-    required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
-  );
-  await signer.sign(new Uint8Array(32));
-  print({ public_key: StrKey.encodeEd25519PublicKey(await signer.publicKey()) });
+  const show = async (db?: Database) => {
+    const signer = await resolveSigner(
+      args.reference,
+      required(process.env, 'STELLAR_NETWORK_PASSPHRASE'),
+      process.env,
+      db,
+    );
+    await signer.sign(new Uint8Array(32));
+    print({ public_key: StrKey.encodeEd25519PublicKey(await signer.publicKey()) });
+  };
+  // (Only a key made by onboarding is kept in the database.)
+  if (args.reference.startsWith('sealed:')) await withDatabase(show);
+  else await show();
 };
 
 /** An asset that was listed so many ledgers ago is new. (About an hour.) */
@@ -909,7 +916,12 @@ export const doctor: Command = async (argv) => {
       let operatorKey: Uint8Array | null = null;
       await report('operator key', async () => {
         assert(tenant.operatorKeyRef !== null, 'not configured');
-        const signer = await resolveSigner(tenant.operatorKeyRef!, networkPassphrase);
+        const signer = await resolveSigner(
+          tenant.operatorKeyRef!,
+          networkPassphrase,
+          process.env,
+          db,
+        );
         operatorKey = await signer.publicKey();
         await signer.sign(new Uint8Array(32));
         return StrKey.encodeEd25519PublicKey(operatorKey);

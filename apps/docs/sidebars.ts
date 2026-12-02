@@ -47,6 +47,7 @@ const sidebars: SidebarsConfig = {
         { type: 'doc', id: 'vps', label: 'On one server' },
         { type: 'doc', id: 'render', label: 'On Render' },
         { type: 'doc', id: 'vercel', label: 'Dashboard on Vercel' },
+        { type: 'doc', id: 'onboarding', label: 'Sign-in with a wallet' },
         'operations',
       ],
     },
