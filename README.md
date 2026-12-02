@@ -126,7 +126,11 @@ Once, by whoever runs the server together with the owners. Every step in detail:
 ## Flow B: the business builds it into its app
 
 From any language, over [REST](docs/api.md). The examples use the [TypeScript client](packages/sdk-js/README.md),
-`@muxledger/sdk`. (Until it is on npm, it is built from this repository.)
+[`@muxledger/sdk`](https://www.npmjs.com/package/@muxledger/sdk), a beta on npm:
+
+```sh
+npm install @muxledger/sdk@beta
+```
 
 ### B1. Connect
 
