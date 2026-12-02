@@ -23,7 +23,8 @@ export const inviteCreate: Command = async (argv) => {
     code: made.code,
     uses,
     expires_at: made.expiresAt.toISOString(),
-    note: 'shown once: only its hash is kept',
+    note: options.note,
+    shown: 'once: only its hash is kept',
   });
 };
 
