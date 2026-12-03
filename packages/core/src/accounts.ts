@@ -47,6 +47,8 @@ export interface SigningRequest {
   id: string;
   tenantId: string;
   accountId: string;
+  /** The business's own ID of the customer whose account it is. */
+  accountRef: string;
   kind: SigningRequestKind;
   /** One that still waits past its time has expired, whether or not that was written down. */
   status: SigningRequestStatus;
@@ -210,6 +212,7 @@ interface RequestRow {
   id: string;
   tenant_id: string;
   customer_account_id: string;
+  account_ref: string;
   kind: SigningRequestKind;
   status: SigningRequestStatus;
   asset_id: string | null;
@@ -229,7 +232,7 @@ interface RequestRow {
   updated_at: Date;
 }
 
-const REQUEST = `r.id, r.tenant_id, r.customer_account_id, r.kind,
+const REQUEST = `r.id, r.tenant_id, r.customer_account_id, ca.external_ref AS account_ref, r.kind,
   CASE WHEN r.status = 'waiting' AND r.expires_at <= now() THEN 'expired' ELSE r.status END
     AS status,
   r.asset_id, s.code AS asset_code, s.issuer AS asset_issuer, s.contract_c AS asset_contract,
@@ -237,12 +240,14 @@ const REQUEST = `r.id, r.tenant_id, r.customer_account_id, r.kind,
   r.passkey_id, r.tx_hash, r.error, r.network_fee::text AS network_fee, r.expires_at, r.created_at,
   r.updated_at`;
 const FROM_REQUESTS = `signing_requests r
+  JOIN customer_accounts ca ON ca.tenant_id = r.tenant_id AND ca.id = r.customer_account_id
   LEFT JOIN assets s ON s.tenant_id = r.tenant_id AND s.id = r.asset_id`;
 
 const request = (r: RequestRow): SigningRequest => ({
   id: r.id,
   tenantId: r.tenant_id,
   accountId: r.customer_account_id,
+  accountRef: r.account_ref,
   kind: r.kind,
   status: r.status,
   asset:

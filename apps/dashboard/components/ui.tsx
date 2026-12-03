@@ -129,9 +129,12 @@ const STATUS_TONES: Record<string, Tone> = {
   active: 'good',
   confirmed: 'good',
   delivered: 'good',
+  ready: 'good',
   // Amber is for what is pending, held or needs attention, and nothing else (brand/BRAND.md).
   pending: 'warn',
   submitted: 'warn',
+  waiting: 'warn',
+  waiting_for_customer: 'warn',
   unknown: 'plain',
   disabled: 'plain',
   failed: 'bad',
@@ -139,7 +142,7 @@ const STATUS_TONES: Record<string, Tone> = {
 };
 
 export function Status({ value }: { value: string }) {
-  return <Badge tone={STATUS_TONES[value] ?? 'plain'}>{value}</Badge>;
+  return <Badge tone={STATUS_TONES[value] ?? 'plain'}>{value.replaceAll('_', ' ')}</Badge>;
 }
 
 export function Banner({
@@ -180,9 +183,13 @@ export function Figure({
   );
 }
 
-export function Figures({ children }: { children: ReactNode }) {
+export function Figures({ children, columns = 4 }: { children: ReactNode; columns?: 2 | 4 }) {
   return (
-    <dl className="grid grid-cols-2 gap-px overflow-hidden border border-line bg-line lg:grid-cols-4">
+    <dl
+      className={`grid grid-cols-2 gap-px overflow-hidden border border-line bg-line ${
+        columns === 2 ? '' : 'lg:grid-cols-4'
+      }`}
+    >
       {children}
     </dl>
   );

@@ -36,6 +36,42 @@ Every method that changes something takes `{ idempotencyKey }` as its last argum
 [Errors and retries](errors-and-retries.md). Amounts go in as `bigint` or strings of digits, and come out as
 strings. Lists take `{ limit, cursor }` (1 to 200, default 50) and return `{ data, next_cursor }`.
 
+## Accounts that customers hold
+
+Each of your customers makes an account that only they control, and approves every payment out of it on
+the signing page ([self-custody.md](self-custody.md)). The link to send them to is in the answer to the call
+that made it, and nowhere else.
+
+| Method                                                                                           | Returns                     |                                                                      |
+| ------------------------------------------------------------------------------------------------ | --------------------------- | -------------------------------------------------------------------- |
+| `accounts.create({ external_ref, return_url?, expires_in? }, options?)`                          | `CreatedAccount`            | The account, which waits for them, and `set_up.url`                  |
+| `accounts.get(id)`                                                                               | `Account`                   | `status`: `waiting_for_customer`, then `ready`; `kind` and `address` |
+| `accounts.list({ external_ref?, kind?, limit?, cursor? })`                                       | `Page<Account>`             | `kind`: `passkey`, `wallet` or `none`                                |
+| `accounts.balances(id)`                                                                          | `AccountBalance[]`          | What it holds, read from the network now                             |
+| `accounts.deposits(id, { limit?, cursor? })`                                                     | `Page<AccountDeposit>`      | What arrived, newest first                                           |
+| `accounts.setUpLink(id, { return_url?, expires_in? }, options?)`                                 | `Link`                      | A new link to make it, when the first one expired                    |
+| `accounts.deviceLink(id, { return_url?, expires_in? }, options?)`                                | `Link`                      | A link to add a backup device to a passkey account                   |
+| `payments.create(accountId, { asset, amount, destination, return_url?, expires_in? }, options?)` | `Payment`                   | Waits for the customer to approve it at `url`                        |
+| `payments.get(id)` / `payments.list({ account_id?, limit?, cursor? })`                           | `Payment` / `Page<Payment>` |                                                                      |
+| `payments.cancel(id, options?)`                                                                  | `Payment`                   | Calls off one that still waits                                       |
+| `payments.waitFor(id, { timeoutMs?, pollMs? })`                                                  | `Payment`                   | Until it is neither `waiting` nor `submitted`                        |
+| `feeAccount.get()`                                                                               | `FeeAccount`                | Where the network fees come from, and who pays them                  |
+| `feeAccount.setPaidBy('business' \| 'customer', options?)`                                       | `{ paid_by }`               | Who pays the network fees of payments                                |
+
+```ts
+const { account, set_up } = await mux.accounts.create({
+  external_ref: user.id,
+  return_url: 'https://your-app.example/welcome',
+});
+// Send them to set_up.url. Once they made it: the account.ready webhook, with account.address.
+const payment = await mux.payments.create(account.account_id, {
+  asset: 'USDC',
+  amount: '12500000',
+  destination: shop,
+});
+// Send them to payment.url: they approve or decline it. Then payment.confirmed, or another ending.
+```
+
 ## Customers
 
 | Method                                                                | Returns          |                                                                                           |

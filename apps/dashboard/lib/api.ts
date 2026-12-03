@@ -56,6 +56,11 @@ export interface SecretState extends ActionState {
   secret?: string;
 }
 
+/** A link to the signing page, for a customer: in the answer that made it, and nowhere else. */
+export interface LinkState extends ActionState {
+  link?: string;
+}
+
 export interface AssignState extends ActionState {
   /** What was typed, and who that is. */
   asked?: string;

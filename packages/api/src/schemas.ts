@@ -397,6 +397,7 @@ export const CreatedAccount = Type.Object({ account: Account, set_up: Link });
 export const Payment = Type.Object({
   payment_id: Uuid,
   account_id: Uuid,
+  external_ref: Type.String({ description: 'Your own ID of the customer whose account it is.' }),
   asset: Type.String(),
   asset_contract: Type.String(),
   amount: Amount,

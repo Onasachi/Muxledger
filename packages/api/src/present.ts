@@ -194,6 +194,7 @@ export const link = (r: SigningRequest, url: string | null = null) => ({
 export const payment = (r: SigningRequest, url: string | null = null) => ({
   payment_id: r.id,
   account_id: r.accountId,
+  external_ref: r.accountRef,
   asset: r.asset!.issuer ? `${r.asset!.code}:${r.asset!.issuer}` : 'native',
   asset_contract: r.asset!.contract,
   amount: r.amount!.toString(),

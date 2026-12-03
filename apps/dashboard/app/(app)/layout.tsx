@@ -30,6 +30,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           </form>
         </div>
         <Nav
+          pooled={Boolean(tenant.account)}
           counts={{
             '/withdrawals': open.withdrawals,
             '/suspense': open.suspense,
@@ -37,8 +38,12 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           }}
         />
         <div className="mt-6 hidden text-sm text-soft md:block">
-          <p className="label mb-1">Pooled account</p>
-          <Mono text={tenant.account} />
+          {tenant.account && (
+            <>
+              <p className="label mb-1">Pooled account</p>
+              <Mono text={tenant.account} />
+            </>
+          )}
           {developer && (
             <Link href="/businesses" className="link mt-6 block">
               Your businesses

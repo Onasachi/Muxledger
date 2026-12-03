@@ -3,20 +3,27 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 
-const ITEMS = [
+/** Accounts that customers hold, and what is theirs to approve. */
+const OWN = [
   ['/', 'Overview'],
+  ['/accounts', 'Accounts'],
+  ['/payments', 'Payments'],
+  ['/fees', 'Fees'],
+] as const;
+/** The pooled account, where a business has one. */
+const POOLED = [
   ['/customers', 'Customers'],
   ['/withdrawals', 'Withdrawals'],
   ['/suspense', 'Suspense'],
   ['/reconciliation', 'Reconciliation'],
-  ['/webhooks', 'Webhooks'],
 ] as const;
 
-export function Nav({ counts }: { counts: Record<string, number> }) {
+export function Nav({ counts, pooled }: { counts: Record<string, number>; pooled: boolean }) {
   const path = usePathname();
+  const items = [...OWN, ...(pooled ? POOLED : []), ['/webhooks', 'Webhooks'] as const];
   return (
     <nav aria-label="Main" className="flex gap-1 overflow-x-auto md:flex-col">
-      {ITEMS.map(([href, label]) => {
+      {items.map(([href, label]) => {
         const active = href === '/' ? path === '/' : path.startsWith(href);
         const count = counts[href] ?? 0;
         return (

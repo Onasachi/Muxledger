@@ -263,6 +263,8 @@ export type PaymentStatus =
 export interface Payment {
   payment_id: string;
   account_id: string;
+  /** Your own ID of the customer whose account it is. */
+  external_ref: string;
   asset: string;
   asset_contract: string;
   amount: Amount;
