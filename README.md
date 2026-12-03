@@ -182,12 +182,12 @@ DASHBOARD_SECRET=$(openssl rand -hex 32) DASHBOARD_INSECURE_COOKIE=true \
   pnpm --filter @muxledger/dashboard dev
 ```
 
-The demo and the example below are of the pooled model, retired since. For accounts that customers hold, run the
-signing page and its service as [Accounts customers hold](docs/self-custody.md#run-it) says. On Testnet, with real
-wallets: [On one server](docs/vps.md).
+`pnpm demo` is of the pooled model, retired since. For accounts that customers hold, run the signing page and its
+service as [Accounts customers hold](docs/self-custody.md#run-it) says. On Testnet, with real wallets:
+[On one server](docs/vps.md).
 
-**An example of a business with a pooled account** is in [`apps/acme`](apps/acme/README.md): sign up, deposit, send,
-withdraw, and a panel that shows what its server asks of MuxLedger, in about 400 lines.
+**An example of a business** is in [`apps/acme`](apps/acme/README.md): its users make accounts of their own, receive
+test money, and send it, approving each payment on the signing page; a panel shows what its server asks of MuxLedger.
 
 ## More documentation
 

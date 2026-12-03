@@ -39,6 +39,11 @@ RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/app..."
 RUN rm -rf apps/dashboard apps/acme test
 
+# What the example of a business runs on, exactly as the lockfile says: apps/acme/README.md.
+FROM manifests AS acme-dependencies
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/acme..."
+
 # ---------------------------------------------------------------- build
 FROM dependencies AS build
 COPY tsconfig.json tsconfig.base.json ./
@@ -78,13 +83,13 @@ CMD ["node", "apps/dashboard/server.js"]
 # ---------------------------------------------------------------- an example of a business: apps/acme/README.md
 FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS acme
 ENV NODE_ENV=production
-WORKDIR /app
-COPY apps/acme/package.json ./
-COPY apps/acme/public ./public
-COPY --from=build /repo/apps/acme/dist ./dist
-COPY packages/sdk-js/package.json ./node_modules/@muxledger/sdk/
-COPY --from=build /repo/packages/sdk-js/dist ./node_modules/@muxledger/sdk/dist
+WORKDIR /repo
+COPY --from=acme-dependencies --chown=root:root /repo ./
+COPY --from=build --chown=root:root /repo/packages/sdk-js/dist ./packages/sdk-js/dist
+COPY --from=build --chown=root:root /repo/apps/acme/dist ./apps/acme/dist
+COPY apps/acme/public ./apps/acme/public
 COPY --from=build --chown=node:node /empty /data
+WORKDIR /repo/apps/acme
 USER node
 EXPOSE 4000
 CMD ["node", "dist/main.js"]

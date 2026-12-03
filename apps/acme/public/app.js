@@ -106,7 +106,7 @@ function signPage(mode = 'signup') {
       'p',
       { class: 'intro' },
       isNew
-        ? 'Open an account and get a deposit address of your own on Stellar. Receive, send and withdraw test money.'
+        ? 'Sign up, then make an account of your own on Stellar, that only you control. Receive test money, and send it: Acme asks, you approve.'
         : 'Welcome back.',
     ),
     form,
@@ -137,7 +137,8 @@ function submitting(form, send) {
 let me = null;
 let poll = 0;
 
-const MARKS = { deposit: '↓', payout: '↑', sent: '→', received: '←', gift: '★', other: '·' };
+const MARKS = { deposit: '↓', sent: '↑', received: '←', gift: '★' };
+const short = (address) => `${address.slice(0, 4)}…${address.slice(-4)}`;
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 async function load() {
@@ -157,12 +158,43 @@ async function load() {
 }
 
 function home() {
+  const top = h(
+    'div',
+    { class: 'row' },
+    h('p', { class: 'hello grow' }, `Hello, ${me.name}`),
+    h('button', { class: 'quiet', onclick: signOut }, 'Sign out'),
+  );
+  if (me.account.status !== 'ready') {
+    $('app').replaceChildren(
+      top,
+      h(
+        'div',
+        { class: 'setup' },
+        h('h3', {}, 'Make your account'),
+        h(
+          'p',
+          {},
+          'Acme keeps no money for you. Your money is in an account of your own on Stellar, that only you control: Acme can ask you for a payment, and you approve it, or not.',
+        ),
+        h('a', { class: 'button primary', href: me.account.setUp }, 'Make my account'),
+        h(
+          'p',
+          { class: 'hint' },
+          'On MuxLedger’s signing page: with a passkey (your face, fingerprint or PIN), or your Stellar wallet. Then it sends you back here.',
+        ),
+      ),
+    );
+    return;
+  }
   $('app').replaceChildren(
+    top,
     h(
-      'div',
-      { class: 'row' },
-      h('p', { class: 'hello grow' }, `Hello, ${me.name}`),
-      h('button', { class: 'quiet', onclick: signOut }, 'Sign out'),
+      'p',
+      { class: 'account-line' },
+      me.account.kind === 'passkey'
+        ? 'Your account, which only your passkey signs for. Your address: '
+        : 'Your account is your wallet’s own. Your address: ',
+      h('code', {}, short(me.account.depositAddress ?? me.account.address)),
     ),
     h(
       'dl',
@@ -171,10 +203,10 @@ function home() {
         h(
           'div',
           { class: 'balance' },
-          h('dt', {}, b.asset),
-          h('dd', {}, b.available),
-          b.held !== '0.00' &&
-            h('small', { class: 'balance-note' }, `and ${b.held} on its way out`),
+          h('dt', {}, b.code),
+          h('dd', {}, b.balance),
+          b.trustline === false &&
+            h('small', { class: 'balance-note' }, 'your wallet does not take it yet'),
         ),
       ),
     ),
@@ -183,9 +215,8 @@ function home() {
       { class: 'actions' },
       h('button', { onclick: depositDialog }, 'Deposit'),
       h('button', { onclick: sendDialog }, 'Send'),
-      h('button', { onclick: withdrawDialog }, 'Withdraw'),
     ),
-    ...(me.gift.length > 0 ? [giftBox()] : []),
+    ...(me.gift ? [giftBox()] : []),
     h('h3', {}, 'Activity'),
     me.activity.length > 0
       ? h('ul', { class: 'activity' }, me.activity.map(activityRow))
@@ -201,18 +232,20 @@ function giftBox() {
       class: 'link',
       onclick: async () => {
         button.disabled = true;
+        button.textContent = 'Sending it on Stellar…';
         try {
           await ask('POST', '/api/gift', {});
           await load();
         } catch (error) {
           problem.textContent = error.message;
+          button.textContent = `Take ${me.gift}`;
         }
         button.disabled = false;
       },
     },
-    `Take ${me.gift.join(' and ')}`,
+    `Take ${me.gift}`,
   );
-  return h('div', { class: 'gift' }, 'No test wallet at hand? ', button, problem);
+  return h('div', { class: 'gift' }, 'No test money at hand? ', button, problem);
 }
 
 function activityRow(a) {
@@ -226,6 +259,7 @@ function activityRow(a) {
       { class: 'what' },
       h('span', {}, a.title),
       a.note && h('p', { class: 'note' }, a.note),
+      a.approve && h('a', { class: 'button small', href: a.approve }, 'Approve or decline'),
       h(
         'p',
         {},
@@ -244,8 +278,8 @@ function activityRow(a) {
       'div',
       { class: `much${into && a.status === 'done' ? ' in' : ''}` },
       h('b', { class: 'amount' }, `${into ? '+' : ''}${a.amount} ${a.asset}`),
-      a.fee && h('small', { class: 'much-note' }, `fee ${a.fee}`),
       a.status === 'under way' && h('small', { class: 'much-note' }, 'on its way'),
+      a.status === 'waiting' && h('small', { class: 'much-note' }, 'waits for you'),
     ),
   );
 }
@@ -267,7 +301,9 @@ function open(title, ...content) {
 }
 
 function depositDialog() {
-  const code = qr(me.address);
+  // Their account, with their number at Acme: what is paid there arrives in their account.
+  const address = me.account.depositAddress ?? me.account.address;
+  const code = qr(address);
   const path = code
     .flatMap((row, y) => row.map((dark, x) => (dark ? `M${x} ${y}h1v1h-1z` : '')))
     .join('');
@@ -275,7 +311,7 @@ function depositDialog() {
   svg.setAttribute('viewBox', `-2 -2 ${code.length + 4} ${code.length + 4}`);
   svg.setAttribute('class', 'qr');
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', 'Your deposit address as a QR code');
+  svg.setAttribute('aria-label', 'Your account’s address as a QR code');
   const drawing = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   drawing.setAttribute('d', path);
   drawing.setAttribute('fill', '#000');
@@ -284,7 +320,7 @@ function depositDialog() {
     'button',
     {
       onclick: async () => {
-        await navigator.clipboard.writeText(me.address).catch(() => {});
+        await navigator.clipboard.writeText(address).catch(() => {});
         copy.textContent = 'Copied';
       },
     },
@@ -296,20 +332,15 @@ function depositDialog() {
       'div',
       { class: 'stack' },
       svg,
-      h('p', { class: 'address' }, me.address),
+      h('p', { class: 'address' }, address),
       copy,
       h(
         'p',
         { class: 'hint' },
-        `Send ${me.balances.map((b) => b.asset).join(' or ')} on Testnet to this address, from Varial (Freighter) for instance. `,
-        'It is yours alone, so no memo is needed. It arrives within seconds.',
+        `Send ${me.balances.map((b) => b.code).join(' or ')} on Testnet to this address. It is your account, with your number at Acme: no memo, and nobody else can move what arrives. `,
+        address.startsWith('W') ? 'Wallets that know Protocol 30 can pay a W… address. ' : '',
+        h('span', { class: 'quiet-line' }, `The account itself: ${me.account.address}`),
       ),
-      me.payUrl &&
-        h(
-          'a',
-          { class: 'button', href: me.payUrl, target: '_blank', rel: 'noopener noreferrer' },
-          'Pay with the wallet in this browser',
-        ),
     ),
   );
 }
@@ -318,7 +349,7 @@ const assetField = () =>
   h(
     'select',
     { name: 'asset', 'aria-label': 'Asset' },
-    me.balances.map((b) => h('option', { value: b.asset }, b.asset)),
+    me.balances.map((b) => h('option', { value: b.asset }, b.code)),
   );
 
 const amountField = () =>
@@ -332,53 +363,20 @@ const amountField = () =>
   });
 
 function sendDialog() {
-  // One for this form: the same click cannot pay twice, however often it arrives.
+  // One for this form: the same click asks for one payment, however often it arrives.
   const requestId = crypto.randomUUID();
-  const form = h(
-    'form',
-    {},
-    h(
-      'label',
-      {},
-      'To whom',
-      h('input', {
-        name: 'to',
-        required: true,
-        autocomplete: 'off',
-        autocapitalize: 'none',
-        spellcheck: 'false',
-        placeholder: 'the name of another user',
-      }),
-    ),
-    h('div', { class: 'two' }, amountField(), assetField()),
-    h('label', {}, 'Note', h('input', { name: 'note', maxlength: 64, autocomplete: 'off' })),
-    h('p', { class: 'hint' }, 'At once, for free, and not on the chain.'),
-    h('p', { class: 'error', role: 'alert' }),
-    h('button', { class: 'primary' }, 'Send'),
-  );
-  submitting(form, async (fields) => {
-    await ask('POST', '/api/send', { ...fields, requestId });
-    dialog.close();
-    await load();
-  });
-  open('Send', form);
-}
-
-function withdrawDialog() {
-  const requestId = crypto.randomUUID();
-  const destination = h('input', {
-    name: 'destination',
+  const to = h('input', {
+    name: 'to',
     required: true,
     autocomplete: 'off',
     autocapitalize: 'none',
     spellcheck: 'false',
-    placeholder: 'G…',
+    placeholder: 'a name here, or an address: W…, M…, C… or G…',
   });
   const form = h(
     'form',
     {},
-    h('div', { class: 'two' }, amountField(), assetField()),
-    h('label', {}, 'To which address on Stellar Testnet', destination),
+    h('label', {}, 'To whom', to),
     me.sampleDestination &&
       h(
         'button',
@@ -386,37 +384,30 @@ function withdrawDialog() {
           type: 'button',
           class: 'link',
           onclick: () => {
-            destination.value = me.sampleDestination;
+            to.value = me.sampleDestination;
           },
         },
-        'I have none: use one of Acme’s',
+        'I have nobody: send it back to Acme',
       ),
-    h(
-      'label',
-      {},
-      'Your password',
-      h('input', {
-        name: 'password',
-        type: 'password',
-        required: true,
-        autocomplete: 'current-password',
-      }),
-    ),
-    me.fee !== '0.00' && h('p', { class: 'sum' }, `Acme's fee is ${me.fee}, if it succeeds.`),
+    h('div', { class: 'two' }, amountField(), assetField()),
     h(
       'p',
       { class: 'hint' },
-      'Not to an exchange, unless it gave you an address that begins with M: a payout cannot carry a memo.',
+      'Next, you approve it on MuxLedger’s signing page, with your passkey or your wallet. Nothing leaves your account without you.',
     ),
     h('p', { class: 'error', role: 'alert' }),
-    h('button', { class: 'primary' }, 'Withdraw'),
+    h('button', { class: 'primary' }, 'Continue to approve'),
   );
   submitting(form, async (fields) => {
-    await ask('POST', '/api/withdraw', { ...fields, requestId });
+    const { approve } = await ask('POST', '/api/send', { ...fields, requestId });
+    if (approve) {
+      window.location.assign(approve);
+      return;
+    }
     dialog.close();
     await load();
   });
-  open('Withdraw', form);
+  open('Send', form);
 }
 
 // ---------------------------------------------------------------- behind the scenes
@@ -426,7 +417,7 @@ let stream = null;
 
 function panel() {
   const all = $('reads').checked;
-  const shown = lines.filter((l) => all || l.kind === 'webhook' || !l.title.startsWith('GET '));
+  const shown = lines.filter((l) => all || l.kind !== 'call' || !l.title.startsWith('GET '));
   $('lines').replaceChildren(
     ...(shown.length > 0
       ? shown.toReversed().map(lineRow)
@@ -436,7 +427,7 @@ function panel() {
             { class: 'wait' },
             me
               ? 'Nothing has been asked of MuxLedger yet. Do something in the app.'
-              : 'Open an account: the first thing you see here is how Acme asks for your deposit address.',
+              : 'Sign up: the first thing you see here is how Acme asks MuxLedger for an account of your own.',
           ),
         ]),
   );
@@ -446,6 +437,7 @@ const opened = new Set();
 
 function lineRow(line) {
   const hook = line.kind === 'webhook';
+  const chain = line.kind === 'chain';
   const refused = line.status === null ? !hook : line.status >= 400;
   const part = (title, value) =>
     value === null || value === undefined
@@ -460,12 +452,20 @@ function lineRow(line) {
     h(
       'summary',
       {},
-      h('span', { class: 'dir' }, hook ? 'MuxLedger → Acme' : 'Acme → MuxLedger'),
+      h(
+        'span',
+        { class: 'dir' },
+        hook ? 'MuxLedger → Acme' : chain ? 'Acme → Stellar' : 'Acme → MuxLedger',
+      ),
       h('span', { class: 'name' }, hook ? `webhook ${line.title}` : line.title),
       h(
         'span',
         { class: `meta${refused ? ' refused' : ''}` },
-        hook ? 'signature checked' : `${line.status ?? 'no answer'} · ${line.ms} ms`,
+        hook
+          ? 'signature checked'
+          : chain
+            ? `${line.status === null ? 'failed' : 'landed'} · ${line.ms} ms`
+            : `${line.status ?? 'no answer'} · ${line.ms} ms`,
       ),
     ),
     part('asked', line.request),

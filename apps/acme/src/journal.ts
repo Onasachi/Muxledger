@@ -1,9 +1,12 @@
-/** What the business's server asked of MuxLedger, or was told by it, on behalf of one user. */
+/**
+ * What the business's server asked of MuxLedger, or was told by it, on behalf of one user; or what
+ * it sent them on the network itself (test money).
+ */
 export interface Line {
   id: number;
   at: string;
-  kind: 'call' | 'webhook';
-  /** `POST /v1/withdrawals`, or `deposit.credited`. */
+  kind: 'call' | 'webhook' | 'chain';
+  /** `POST /v1/accounts/:id/payments`, `payment.confirmed`, or what was sent on the network. */
   title: string;
   status: number | null;
   ms: number | null;

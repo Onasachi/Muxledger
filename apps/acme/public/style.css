@@ -15,6 +15,7 @@
   --term-line: #22312b;
   --call: #7fd1b9;
   --hook: #f2c14e;
+  --chain: #a8b8ff;
   font:
     16px / 1.5 system-ui,
     -apple-system,
@@ -197,10 +198,18 @@ button:hover,
   border-color: var(--accent);
 }
 
-button.primary {
+button.primary,
+.button.primary {
   background: var(--accent);
   color: var(--on-accent);
   width: 100%;
+}
+
+.button.small {
+  padding: 6px 12px;
+  margin: 6px 0 2px;
+  font-size: 0.88rem;
+  border-radius: 10px;
 }
 
 button.quiet {
@@ -450,6 +459,10 @@ dialog h2 {
   color: var(--hook);
 }
 
+#lines .chain .dir {
+  color: var(--chain);
+}
+
 #lines .name {
   overflow-wrap: anywhere;
 }
@@ -546,4 +559,32 @@ a {
 .failed .note,
 .error {
   color: var(--bad);
+}
+
+/* Before the account is made: where to make it. */
+.setup {
+  display: grid;
+  gap: 12px;
+}
+
+.setup > * {
+  margin: 0;
+}
+
+.account-line {
+  margin: 0 0 14px;
+  color: var(--soft);
+  font-size: 0.92rem;
+}
+
+.account-line code {
+  color: var(--ink);
+}
+
+.quiet-line {
+  display: block;
+  margin-top: 8px;
+  color: var(--soft);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
 }

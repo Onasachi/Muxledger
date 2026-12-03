@@ -87,7 +87,7 @@ export function serve(acme: Acme, files: string): Server {
 
     'GET /api/start': async () => ({
       invite: config.invite !== null,
-      gift: config.gift.length > 0,
+      gift: config.gift > 0n && acme.gifter !== null,
     }),
 
     'POST /api/signup': async (request, response) => {
@@ -121,22 +121,12 @@ export function serve(acme: Acme, files: string): Server {
       return acme.overview(user);
     },
 
+    // Asks the user to pay: they approve it, or not, on the signing page that the answer leads to.
     'POST /api/send': async (request) => {
       const user = userOf(request);
-      const { to = '', asset = '', amount = '', note = '', requestId = '' } = await input(request);
+      const { to = '', asset = '', amount = '', requestId = '' } = await input(request);
       limit(`move ${user.id}`, 30, 1);
-      await acme.send(user, { to, asset, amount, note, requestId });
-      return { ok: true };
-    },
-
-    'POST /api/withdraw': async (request) => {
-      const user = userOf(request);
-      const fields = await input(request);
-      const { asset = '', amount = '', destination = '', password = '', requestId = '' } = fields;
-      limit(`move ${user.id}`, 30, 1);
-      limit(`withdraw ${user.id}`, 10, 5);
-      await acme.withdraw(user, { asset, amount, destination, password, requestId });
-      return { ok: true };
+      return acme.send(user, { to, asset, amount, requestId });
     },
 
     'POST /api/gift': async (request) => {

@@ -18,21 +18,24 @@ services:
     pids_limit: 100
     environment:
       MUXLEDGER_URL: http://api:8080
-      # read, write and withdraw, of the business on Testnet
+      # read and write, of a business without a pooled account, on Testnet
       MUXLEDGER_API_KEY: ${ACME_API_KEY:?set ACME_API_KEY}
       MUXLEDGER_WEBHOOK_SECRET: ${ACME_WEBHOOK_SECRET:-}
       ACME_SECRET: ${ACME_SECRET:?set ACME_SECRET}
       ACME_FILE: /data/acme.json
       ACME_INVITE: ${ACME_INVITE:-}
-      ACME_FEE: ${ACME_FEE:-}
+      # Where browsers reach it: the signing page sends users back here.
+      ACME_URL: ${ACME_URL:?set ACME_URL}
+      # Test XLM that a user may take once, sent on Testnet from ACME_GIFT_SECRET's account.
       ACME_GIFT: ${ACME_GIFT:-}
-      ACME_PAY_URL: ${ACME_PAY_URL:-}
+      ACME_GIFT_SECRET: ${ACME_GIFT_SECRET:-}
+      STELLAR_RPC_URL: ${STELLAR_RPC_URL}
+      STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
       ACME_EXPLORER_URL: ${ACME_EXPLORER_URL:-https://stellar.expert/explorer/testnet/tx/}
-      ACME_SAMPLE_DESTINATION: ${ACME_SAMPLE_DESTINATION:-}
       TRUST_PROXY: "1"
     volumes:
       - acme-data:/data
-    networks: [front]
+    networks: [front, out]
     depends_on:
       api:
         condition: service_healthy

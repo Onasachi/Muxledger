@@ -14,16 +14,17 @@ export interface Config {
   file: string;
   /** Without it, nobody can sign up. Null if everybody can. */
   invite: string | null;
-  /** What a user pays for a payout, in the smallest unit. */
-  fee: bigint;
-  /** What new users may have once, to try things out with. */
-  gift: { asset: string; amount: bigint }[];
-  /** The hosted pay page: an address is put after it. */
-  payUrl: string | null;
+  /** Where this app is, as browsers reach it: the signing page sends users back here. */
+  url: string;
+  /** Test XLM that a new user may have once, in stroops; 0 for none. */
+  gift: bigint;
+  /** The Testnet key that test XLM is sent from (`S...`); null for none. */
+  giftSecret: string | null;
+  /** Where the network is, to send test XLM with. */
+  rpcUrl: string | null;
+  networkPassphrase: string;
   /** Where transactions can be looked up: a hash is put after it. */
   explorerUrl: string | null;
-  /** For those who have no wallet, and want to see a payout. */
-  sampleDestination: string | null;
   /** Behind one proxy, which says who called. */
   trustProxy: boolean;
   /** Only without TLS, on one's own machine. */
@@ -39,15 +40,28 @@ export function loadConfig(env: Env = process.env): Config {
     if (!value) throw new Error(`${name} must be set`);
     return value;
   };
-  const amount = (name: string, text: string) => {
-    const value = parseAmount(text);
-    if (value === null) throw new Error(`${name}: "${text}" is not an amount`);
-    return value;
-  };
   const secret = need('ACME_SECRET');
   if (secret.length < 32) throw new Error('ACME_SECRET must have 32 characters or more');
+  const port = Number(read('PORT') ?? 4000);
+  // `5`, or `XLM=5` as it was written before: test money is XLM, sent on the network.
+  const giftText = read('ACME_GIFT');
+  let gift = 0n;
+  if (giftText) {
+    const [asset, amount] = giftText.includes('=') ? giftText.split('=') : ['XLM', giftText];
+    const parsed = parseAmount(amount?.trim() ?? '');
+    if (asset?.trim().toUpperCase() !== 'XLM' || parsed === null) {
+      throw new Error(`ACME_GIFT: "${giftText}" is not an amount of XLM, such as 5`);
+    }
+    gift = parsed;
+  }
+  const giftSecret = read('ACME_GIFT_SECRET');
+  if (giftSecret !== null && !/^S[A-Z2-7]{55}$/.test(giftSecret)) {
+    throw new Error('ACME_GIFT_SECRET must be an S... secret key, of Testnet');
+  }
+  const url = (read('ACME_URL') ?? `http://localhost:${port}`).replace(/\/+$/, '');
+  if (!URL.canParse(url)) throw new Error(`ACME_URL: "${url}" is not an address`);
   return {
-    port: Number(read('PORT') ?? 4000),
+    port,
     host: read('HOST') ?? '0.0.0.0',
     muxledgerUrl: need('MUXLEDGER_URL'),
     apiKey: need('MUXLEDGER_API_KEY'),
@@ -55,17 +69,12 @@ export function loadConfig(env: Env = process.env): Config {
     secret,
     file: read('ACME_FILE') ?? 'acme.json',
     invite: read('ACME_INVITE'),
-    fee: read('ACME_FEE') ? amount('ACME_FEE', need('ACME_FEE')) : 0n,
-    gift: (read('ACME_GIFT') ?? '')
-      .split(',')
-      .filter((part) => part.trim() !== '')
-      .map((part) => {
-        const [asset = '', text = ''] = part.split('=').map((x) => x.trim());
-        return { asset, amount: amount('ACME_GIFT', text) };
-      }),
-    payUrl: read('ACME_PAY_URL'),
+    url,
+    gift,
+    giftSecret,
+    rpcUrl: read('STELLAR_RPC_URL'),
+    networkPassphrase: read('STELLAR_NETWORK_PASSPHRASE') ?? 'Test SDF Network ; September 2015',
     explorerUrl: read('ACME_EXPLORER_URL'),
-    sampleDestination: read('ACME_SAMPLE_DESTINATION'),
     trustProxy: read('TRUST_PROXY') === '1',
     insecureCookie: read('ACME_INSECURE_COOKIE') === 'true',
   };

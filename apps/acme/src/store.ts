@@ -8,23 +8,34 @@ export interface User {
   name: string;
   /** Never the password itself. */
   password: string;
-  /** Who they are to MuxLedger, as soon as they are known there. */
-  customer?: { id: string; address: string };
+  /**
+   * Their account at MuxLedger, which they alone control: its ID, as soon as it was asked for; the
+   * link where they make it, and when that was given; once it is made, its address, and the
+   * address that they are given to be paid at (W..., their account with their number).
+   */
+  account?: {
+    id: string;
+    setUp: string | null;
+    setUpAt: string | null;
+    address: string | null;
+    depositAddress?: string | null;
+  };
+  /** Payments that wait for them to approve, and the link to do it, by ID. */
+  waiting?: Record<string, string>;
   gifted?: boolean;
   createdAt: string;
 }
 
 interface Data {
   users: User[];
-  /** The business's own money: what gifts are made from. */
-  house?: { id: string; address: string };
   /** Webhooks that were handled. */
   seen: string[];
-  /** Of deposits: the transaction, by what is known of the entry in the books. */
-  deposits: [key: string, txHash: string][];
 }
 
-/** A file, because this is an example. Balances are not in it: MuxLedger is asked for them. */
+/**
+ * A file, because this is an example. No money is in it, nor what anybody holds: their accounts are
+ * their own, and MuxLedger is asked what is in them.
+ */
 export class Store {
   readonly #file: string;
   readonly #data: Data;
@@ -36,17 +47,12 @@ export class Store {
     this.#data = {
       users: [],
       seen: [],
-      deposits: [],
       ...(existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Partial<Data>) : {}),
     };
   }
 
   get count(): number {
     return this.#data.users.length;
-  }
-
-  get house(): Data['house'] {
-    return this.#data.house;
   }
 
   byId(id: string): User | undefined {
@@ -57,8 +63,15 @@ export class Store {
     return this.#data.users.find((u) => u.name === name);
   }
 
-  byCustomer(customerId: string): User | undefined {
-    return this.#data.users.find((u) => u.customer?.id === customerId);
+  byAccount(accountId: string): User | undefined {
+    return this.#data.users.find((u) => u.account?.id === accountId);
+  }
+
+  /** By either address of their account: its own, or the one they are paid at. */
+  byAddress(address: string): User | undefined {
+    return this.#data.users.find(
+      (u) => u.account?.address === address || u.account?.depositAddress === address,
+    );
   }
 
   /** Null if somebody has that name already. */
@@ -70,28 +83,13 @@ export class Store {
     return user;
   }
 
-  async setHouse(house: { id: string; address: string }): Promise<void> {
-    this.#data.house = house;
-    await this.save();
-  }
-
   seen(eventId: string): boolean {
     return this.#data.seen.includes(eventId);
   }
 
-  async handled(eventId: string, deposit?: { key: string; txHash: string }): Promise<void> {
+  async handled(eventId: string): Promise<void> {
     this.#data.seen = [...this.#data.seen, eventId].slice(-5_000);
-    if (deposit) {
-      this.#data.deposits = [
-        ...this.#data.deposits,
-        [deposit.key, deposit.txHash] as [string, string],
-      ].slice(-5_000);
-    }
     await this.save();
-  }
-
-  depositTx(key: string): string | null {
-    return this.#data.deposits.find(([k]) => k === key)?.[1] ?? null;
   }
 
   /** Resolves when what is there now is on disk. One write at a time, and never half of one. */

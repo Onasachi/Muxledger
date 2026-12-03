@@ -1,7 +1,7 @@
 {
   "name": "@muxledger/acme",
   "version": "0.1.0",
-  "description": "Acme Pay: an example of a business that uses MuxLedger, for Testnet.",
+  "description": "Acme Pay: an example of a business whose customers hold their own accounts, on MuxLedger, for Testnet.",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -10,6 +10,7 @@
     "start": "node dist/main.js"
   },
   "dependencies": {
-    "@muxledger/sdk": "workspace:*"
+    "@muxledger/sdk": "workspace:*",
+    "@stellar/stellar-sdk": "catalog:"
   }
 }

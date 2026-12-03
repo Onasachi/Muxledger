@@ -47,6 +47,9 @@ importers:
       '@muxledger/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk-js
+      '@stellar/stellar-sdk':
+        specifier: 'catalog:'
+        version: 17.4.0
 
   apps/dashboard:
     dependencies:

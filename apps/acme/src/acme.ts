@@ -1,14 +1,16 @@
 import {
+  type AccountDeposit,
   type MuxLedger,
   MuxLedgerConnectionError,
   MuxLedgerError,
+  type Payment,
   verifyWebhook,
   type WebhookEvent,
   WebhookVerificationError,
-  type Withdrawal,
 } from '@muxledger/sdk';
 import { checkPassword, hashPassword } from './auth.js';
 import type { Config } from './config.js';
+import type { Gifter } from './gift.js';
 import type { Journal } from './journal.js';
 import { onBehalfOf } from './muxledger.js';
 import type { Store, User } from './store.js';
@@ -26,55 +28,74 @@ export class Refused extends Error {
 
 export interface Activity {
   id: string;
-  kind: 'deposit' | 'sent' | 'received' | 'gift' | 'payout' | 'other';
+  kind: 'deposit' | 'gift' | 'received' | 'sent';
+  /** Its code: XLM, USDC. */
   asset: string;
   /** With a sign. */
   amount: string;
-  fee: string | null;
   title: string;
   note: string | null;
-  status: 'done' | 'under way' | 'failed';
+  status: 'done' | 'waiting' | 'under way' | 'failed';
+  /** While it waits for them: where they approve it. */
+  approve: string | null;
   txHash: string | null;
   at: string;
 }
 
 export interface Overview {
   name: string;
-  address: string;
-  balances: { asset: string; balance: string; held: string; available: string }[];
+  account: {
+    /** `waiting`: they have not made it yet, on the signing page. */
+    status: 'waiting' | 'ready';
+    kind: 'passkey' | 'wallet' | null;
+    /** The account itself: C... for a passkey account, their wallet's G... */
+    address: string | null;
+    /** Where they are paid: W... (M... for a wallet), their account with their number at Acme. */
+    depositAddress: string | null;
+    /** Where they make it, while they have not. */
+    setUp: string | null;
+  };
+  balances: {
+    /** As MuxLedger names it, to pay with: `native`, `USDC:G...`. */
+    asset: string;
+    code: string;
+    balance: string;
+    /** False: their wallet does not take this asset yet. */
+    trustline: boolean | null;
+  }[];
   activity: Activity[];
-  fee: string;
-  gift: string[];
-  payUrl: string | null;
+  /** What they may take once, to try things with: `5.00 XLM`. */
+  gift: string | null;
   explorerUrl: string | null;
+  /** Acme's own address on Testnet: somewhere to send test money to. */
   sampleDestination: string | null;
 }
 
 const NAME = /^[a-z][a-z0-9_]{2,19}$/;
 const REQUEST_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const ADDRESS = /^[GMCW][A-Z2-7]{55}([A-Z2-7]{13})?$/;
+/** A set-up link works for 7 days: a new one before that. */
+const SET_UP_DAYS = 6;
 
-/** The business: what its app can do, and how that is done with MuxLedger. */
+/**
+ * The business: what its app can do, and how that is done with MuxLedger. It holds no money of its
+ * users: each of them has an account of their own on Stellar, and approves every payment out of it
+ * on MuxLedger's signing page. Acme asks; they decide.
+ */
 export class Acme {
-  /** Who sent or received a transfer does not change. */
-  readonly #parties = new Map<string, { from: string; to: string; memo: string | null }>();
-
   constructor(
     readonly mux: MuxLedger,
     readonly store: Store,
     readonly journal: Journal,
     readonly config: Config,
+    /** Test money, if this demo gives some. */
+    readonly gifter: Gifter | null = null,
   ) {}
 
-  /** The business is a customer of its own, too: gifts come from there. */
-  async start(): Promise<{ id: string; address: string }> {
-    if (this.store.house) return this.store.house;
-    const customer = await this.mux.customers.create(
-      { external_ref: 'acme_house' },
-      { idempotencyKey: 'acme-house' },
-    );
-    const house = { id: customer.customer_id, address: customer.address_w };
-    await this.store.setHouse(house);
-    return house;
+  /** What the business is, at MuxLedger. */
+  async start(): Promise<{ business: string; pooled: boolean }> {
+    const { tenant } = await this.mux.status();
+    return { business: tenant.name, pooled: tenant.account !== null };
   }
 
   // ------------------------------------------------------------------ users
@@ -93,8 +114,8 @@ export class Acme {
     if (this.store.count >= 1_000) throw new Refused(503, 'This demo is full.');
     const user = await this.store.add(name, await hashPassword(input.password));
     if (!user) throw new Refused(409, 'Somebody has that name already.');
-    // If this fails, it is done when they come back: the key makes it one customer anyway.
-    await this.#customer(user).catch(() => {});
+    // If this fails, it is done when they come back: the key makes it one account anyway.
+    await this.#account(user).catch(() => {});
     return user;
   }
 
@@ -106,204 +127,264 @@ export class Acme {
     return user;
   }
 
-  /** The user as a customer of this business, with a deposit address. */
-  async #customer(user: User): Promise<{ id: string; address: string }> {
-    if (user.customer) return user.customer;
-    const customer = await onBehalfOf(user.id, () =>
-      this.mux.customers.create(
-        { external_ref: `acme_${user.id}` },
-        { idempotencyKey: `signup-${user.id}` },
+  /** Where the signing page sends them back to. */
+  #back(): string {
+    return `${this.config.url}/`;
+  }
+
+  /** Their account at MuxLedger: asked for once, whatever happens. They make it themselves. */
+  async #account(user: User): Promise<NonNullable<User['account']>> {
+    if (user.account) return user.account;
+    const made = await onBehalfOf(user.id, () =>
+      this.mux.accounts.create(
+        { external_ref: `acme_${user.id}`, return_url: this.#back() },
+        { idempotencyKey: `account-${user.id}` },
       ),
     );
-    user.customer = { id: customer.customer_id, address: customer.address_w };
+    user.account = {
+      id: made.account.account_id,
+      setUp: made.set_up.url,
+      setUpAt: made.set_up.url ? new Date().toISOString() : null,
+      address: made.account.address,
+    };
     await this.store.save();
-    return user.customer;
+    return user.account;
+  }
+
+  /** The link where they make their account: the one they were given, or a new one. */
+  async #setUpLink(user: User, account: NonNullable<User['account']>): Promise<string> {
+    const age = account.setUpAt ? Date.now() - Date.parse(account.setUpAt) : Infinity;
+    if (account.setUp && age < SET_UP_DAYS * 86_400_000) return account.setUp;
+    const day = Math.floor(Date.now() / 86_400_000);
+    const link = await onBehalfOf(user.id, () =>
+      this.mux.accounts.setUpLink(
+        account.id,
+        { return_url: this.#back() },
+        { idempotencyKey: `set-up-${user.id}-${day}` },
+      ),
+    );
+    if (!link.url) throw new Refused(503, 'Please try again tomorrow.');
+    account.setUp = link.url;
+    account.setUpAt = new Date().toISOString();
+    await this.store.save();
+    return link.url;
   }
 
   // ------------------------------------------------------------------ looking
 
   async overview(user: User): Promise<Overview> {
     return explain(async () => {
-      const { id, address } = await this.#customer(user);
-      const [balances, entries, payouts] = await onBehalfOf(user.id, () =>
+      const mine = await this.#account(user);
+      const account = await onBehalfOf(user.id, () => this.mux.accounts.get(mine.id));
+      const common = {
+        name: user.name,
+        explorerUrl: this.config.explorerUrl,
+        sampleDestination: this.gifter?.address ?? null,
+      };
+      if (account.status !== 'ready' || !account.address) {
+        return {
+          ...common,
+          account: {
+            status: 'waiting',
+            kind: null,
+            address: null,
+            depositAddress: null,
+            setUp: await this.#setUpLink(user, mine),
+          },
+          balances: [],
+          activity: [],
+          gift: null,
+        };
+      }
+      if (
+        mine.address !== account.address ||
+        mine.depositAddress !== account.deposit_address ||
+        mine.setUp
+      ) {
+        mine.address = account.address;
+        mine.depositAddress = account.deposit_address;
+        mine.setUp = null;
+        mine.setUpAt = null;
+        await this.store.save();
+      }
+      const [balances, deposits, payments] = await onBehalfOf(user.id, () =>
         Promise.all([
-          this.mux.customers.balances(id),
-          this.mux.customers.entries(id, { limit: 40 }),
-          this.mux.withdrawals.list({ customer_id: id, limit: 20 }),
+          this.mux.accounts.balances(mine.id),
+          this.mux.accounts.deposits(mine.id, { limit: 30 }),
+          this.mux.payments.list({ account_id: mine.id, limit: 30 }),
         ]),
       );
-      const activity: Activity[] = payouts.data.map(payoutActivity);
-      for (const entry of entries.data) {
-        // (What left the pool and its fee are shown as the payout that they belong to.)
-        if (entry.reason === 'withdrawal' || entry.reason === 'fee') continue;
-        const common = {
-          id: entry.entry_id,
-          asset: entry.asset,
-          amount: formatAmount(entry.amount),
-          fee: null,
-          note: null,
-          status: 'done' as const,
-          at: entry.created_at,
-        };
-        if (entry.reason === 'transfer' && entry.ref_id) {
-          activity.push({
-            ...common,
-            ...(await this.#transfer(user, id, entry.ref_id)),
-            txHash: null,
-          });
-        } else if (entry.reason === 'deposit' || entry.reason === 'assignment') {
-          const txHash = this.store.depositTx(depositKey(id, entry));
-          activity.push({ ...common, kind: 'deposit', title: 'Deposit', txHash });
-        } else {
-          activity.push({ ...common, kind: 'other', title: 'Correction', txHash: null });
-        }
-      }
-      activity.sort((a, b) => (a.at < b.at ? 1 : -1));
+      await this.#forget(user, payments.data);
+      const activity = [
+        ...deposits.data.map((d) => this.#arrived(d)),
+        ...payments.data.map((p) => this.#paid(user, p)),
+      ].sort((a, b) => (a.at < b.at ? 1 : -1));
       return {
-        name: user.name,
-        address,
+        ...common,
+        account: {
+          status: 'ready',
+          kind: account.kind,
+          address: account.address,
+          depositAddress: account.deposit_address,
+          setUp: null,
+        },
         balances: balances.map((b) => ({
           asset: b.asset,
+          code: codeOf(b.asset),
           balance: formatAmount(b.balance),
-          held: formatAmount(b.held),
-          available: formatAmount(b.available),
+          trustline: b.trustline,
         })),
         activity: activity.slice(0, 40),
-        fee: formatAmount(this.config.fee),
-        gift: user.gifted
-          ? []
-          : this.config.gift.map((g) => `${formatAmount(g.amount)} ${g.asset}`),
-        payUrl: this.config.payUrl && `${this.config.payUrl}${address}`,
-        explorerUrl: this.config.explorerUrl,
-        sampleDestination: this.config.sampleDestination,
+        gift:
+          !user.gifted && this.gifter && this.config.gift > 0n
+            ? `${formatAmount(this.config.gift)} XLM`
+            : null,
       };
     });
   }
 
-  async #transfer(
-    user: User,
-    customerId: string,
-    transferId: string,
-  ): Promise<Pick<Activity, 'kind' | 'title' | 'note'>> {
-    let parties = this.#parties.get(transferId);
-    if (!parties) {
-      const t = await onBehalfOf(user.id, () => this.mux.transfers.get(transferId));
-      parties = { from: t.from_customer_id, to: t.to_customer_id, memo: t.memo };
-      if (this.#parties.size > 10_000) this.#parties.clear();
-      this.#parties.set(transferId, parties);
-    }
-    const name = (id: string) =>
-      id === this.store.house?.id ? 'Acme' : (this.store.byCustomer(id)?.name ?? 'somebody');
-    if (parties.from === customerId) {
-      return { kind: 'sent', title: `To ${name(parties.to)}`, note: parties.memo };
-    }
-    const gift = parties.from === this.store.house?.id;
+  #arrived(d: AccountDeposit): Activity {
+    const gift = this.gifter !== null && d.from === this.gifter.address;
+    const from = d.from === null ? undefined : this.store.byAddress(d.from);
     return {
-      kind: gift ? 'gift' : 'received',
-      title: gift ? 'Test money from Acme' : `From ${name(parties.from)}`,
-      note: gift ? null : parties.memo,
+      id: d.deposit_id,
+      kind: gift ? 'gift' : from ? 'received' : 'deposit',
+      asset: codeOf(d.asset),
+      amount: formatAmount(d.amount),
+      title: gift ? 'Test money from Acme' : from ? `From ${from.name}` : 'Deposit',
+      note: null,
+      status: 'done',
+      approve: null,
+      txHash: d.tx_hash,
+      at: d.closed_at,
     };
+  }
+
+  #paid(user: User, p: Payment): Activity {
+    const to = this.store.byAddress(p.destination);
+    const toAcme = this.gifter !== null && p.destination === this.gifter.address;
+    const short = `${p.destination.slice(0, 4)}…${p.destination.slice(-4)}`;
+    const nothing = 'Nothing left your account.';
+    const [status, note]: [Activity['status'], string | null] =
+      p.status === 'waiting'
+        ? ['waiting', 'Waiting for you to approve it']
+        : p.status === 'submitted'
+          ? ['under way', 'On its way']
+          : p.status === 'confirmed'
+            ? ['done', null]
+            : p.status === 'declined'
+              ? ['failed', `You declined it. ${nothing}`]
+              : p.status === 'cancelled'
+                ? ['failed', `Called off. ${nothing}`]
+                : p.status === 'expired'
+                  ? ['failed', `Not approved in time. ${nothing}`]
+                  : ['failed', `Not made: ${p.error ?? 'it did not work'}. ${nothing}`];
+    return {
+      id: p.payment_id,
+      kind: 'sent',
+      asset: codeOf(p.asset),
+      amount: formatAmount(-BigInt(p.amount)),
+      title: `To ${to ? to.name : toAcme ? 'Acme' : short}`,
+      note,
+      status,
+      approve: status === 'waiting' ? (user.waiting?.[p.payment_id] ?? null) : null,
+      txHash: p.status === 'confirmed' ? p.tx_hash : null,
+      at: p.created_at,
+    };
+  }
+
+  /** Links of payments that wait no more. */
+  async #forget(user: User, payments: Payment[]): Promise<void> {
+    const waiting = user.waiting ?? {};
+    const still = new Set(payments.filter((p) => p.status === 'waiting').map((p) => p.payment_id));
+    const left = Object.fromEntries(Object.entries(waiting).filter(([id]) => still.has(id)));
+    if (Object.keys(left).length !== Object.keys(waiting).length) {
+      user.waiting = left;
+      await this.store.save();
+    }
   }
 
   // ------------------------------------------------------------------ moving money
 
-  /** To another user: in the books only. */
+  /**
+   * Asks them to pay: to another user, by name, or to any address on Stellar. Nothing moves until
+   * they approve it on the signing page, with their passkey or their wallet. Returns where.
+   */
   async send(
     user: User,
-    input: { to: string; asset: string; amount: string; note: string; requestId: string },
-  ): Promise<void> {
+    input: { to: string; asset: string; amount: string; requestId: string },
+  ): Promise<{ approve: string | null }> {
     const amount = this.#amount(input.amount);
-    const key = this.#key('send', user, input.requestId);
-    const to = this.store.byName(input.to.trim().toLowerCase());
-    if (!to) throw new Refused(404, 'Nobody has that name here.');
-    if (to.id === user.id) throw new Refused(400, 'That is you.');
-    await explain(async () => {
-      const [from, recipient] = [await this.#customer(user), await this.#customer(to)];
-      const memo = input.note.trim().slice(0, 64);
-      await onBehalfOf(user.id, () =>
-        this.mux.transfers.create(
-          {
-            from_customer_id: from.id,
-            to_customer_id: recipient.id,
-            asset: input.asset,
-            amount,
-            ...(memo && { memo }),
-          },
-          { idempotencyKey: key },
-        ),
-      );
-    });
-    this.journal.changed(user.id);
-    this.journal.changed(to.id);
-  }
-
-  /** To any address on Stellar. Whoever gets here can take the money away, so they are asked again. */
-  async withdraw(
-    user: User,
-    input: {
-      asset: string;
-      amount: string;
-      destination: string;
-      password: string;
-      requestId: string;
-    },
-  ): Promise<void> {
-    const amount = this.#amount(input.amount);
-    const key = this.#key('payout', user, input.requestId);
-    if (!/^[GMCW][A-Z2-7]{55,68}$/.test(input.destination.trim())) {
-      throw new Refused(400, 'That is not an address on Stellar. They begin with G, M, C or W.');
-    }
-    if (!(await checkPassword(input.password, user.password))) {
-      throw new Refused(403, 'That is not your password.');
-    }
-    await explain(async () => {
-      const { id } = await this.#customer(user);
-      await onBehalfOf(user.id, () =>
-        this.mux.withdrawals.create(
-          {
-            customer_id: id,
-            asset: input.asset,
-            amount,
-            destination: input.destination.trim(),
-            ...(this.config.fee > 0n && { fee: this.config.fee }),
-          },
-          { idempotencyKey: key },
-        ),
-      );
-    });
-    this.journal.changed(user.id);
-  }
-
-  /** Once, from the business's own money, if there is some left. */
-  async gift(user: User): Promise<void> {
-    const house = this.store.house;
-    if (user.gifted || this.config.gift.length === 0 || !house) {
-      throw new Refused(409, 'You had yours.');
-    }
-    await explain(async () => {
-      const { id } = await this.#customer(user);
-      const funds = await this.mux.customers.balances(house.id);
-      const given = this.config.gift.filter(
-        (g) => BigInt(funds.find((b) => b.asset === g.asset)?.available ?? 0) >= g.amount,
-      );
-      if (given.length === 0) throw new Refused(503, 'There is no test money left. Tell Acme.');
-      for (const { asset, amount } of given) {
-        await onBehalfOf(user.id, () =>
-          this.mux.transfers.create(
-            { from_customer_id: house.id, to_customer_id: id, asset, amount },
-            { idempotencyKey: `gift-${user.id}-${asset}` },
-          ),
-        );
+    const key = this.#key('payment', user, input.requestId);
+    const to = input.to.trim();
+    let destination = to;
+    if (!ADDRESS.test(to)) {
+      const other = this.store.byName(to.toLowerCase());
+      if (!other) throw new Refused(404, 'Nobody has that name here.');
+      if (other.id === user.id) throw new Refused(400, 'That is you.');
+      if (!other.account?.address) {
+        throw new Refused(409, `${other.name} has not made their account yet.`);
       }
-      user.gifted = true;
-      await this.store.save();
+      // Where they are paid: their account, with their number.
+      destination = other.account.depositAddress ?? other.account.address;
+    }
+    const payment = await explain(async () => {
+      const { id } = await this.#account(user);
+      return onBehalfOf(user.id, () =>
+        this.mux.payments.create(
+          id,
+          { asset: input.asset, amount, destination, return_url: this.#back() },
+          { idempotencyKey: key },
+        ),
+      );
     });
+    if (payment.url) {
+      user.waiting = { ...user.waiting, [payment.payment_id]: payment.url };
+      await this.store.save();
+    }
+    this.journal.changed(user.id);
+    return { approve: payment.url ?? user.waiting?.[payment.payment_id] ?? null };
+  }
+
+  /** Once: test XLM, sent on the network from Acme's own account to theirs. */
+  async gift(user: User): Promise<void> {
+    const gifter = this.gifter;
+    if (user.gifted || !gifter || this.config.gift === 0n) throw new Refused(409, 'You had yours.');
+    const address = await explain(async () => {
+      const { id } = await this.#account(user);
+      return (await onBehalfOf(user.id, () => this.mux.accounts.get(id))).address;
+    });
+    if (!address) throw new Refused(409, 'Make your account first.');
+    // Taken before it is sent: two clicks give one gift.
+    user.gifted = true;
+    await this.store.save();
+    const started = performance.now();
+    const line = (status: number | null, response: unknown) =>
+      this.journal.add(user.id, {
+        kind: 'chain',
+        title: `${formatAmount(this.config.gift)} XLM of test money, to your account`,
+        status,
+        ms: Math.round(performance.now() - started),
+        request: { from: gifter.address, to: address, amount: String(this.config.gift) },
+        response,
+      });
+    try {
+      const txHash = await gifter.send(address, this.config.gift);
+      line(200, { tx_hash: txHash });
+    } catch (error) {
+      user.gifted = false;
+      await this.store.save();
+      line(null, error instanceof Error ? error.message : String(error));
+      throw new Refused(503, 'There is no test money to be had at the moment. Try again later.');
+    }
     this.journal.changed(user.id);
   }
 
   #amount(text: string): bigint {
     const amount = parseAmount(text);
-    if (amount === null) throw new Refused(400, 'That is not an amount. For example: 2.50');
+    if (amount === null || amount <= 0n) {
+      throw new Refused(400, 'That is not an amount. For example: 2.50');
+    }
     return amount;
   }
 
@@ -326,17 +407,8 @@ export class Acme {
       throw error;
     }
     if (this.store.seen(event.id)) return true;
-    const customerId = 'customer_id' in event.data ? event.data.customer_id : null;
-    const user = customerId ? this.store.byCustomer(customerId) : undefined;
-    await this.store.handled(
-      event.id,
-      event.type === 'deposit.credited'
-        ? {
-            key: depositKey(event.data.customer_id, event.data),
-            txHash: event.data.tx_hash,
-          }
-        : undefined,
-    );
+    await this.store.handled(event.id);
+    const user = this.store.byAccount(accountOf(event) ?? '');
     if (user) {
       this.journal.add(user.id, {
         kind: 'webhook',
@@ -347,64 +419,40 @@ export class Acme {
         response: event,
       });
       this.journal.changed(user.id);
-    } else if (!event.type.startsWith('deposit.') && !event.type.startsWith('withdrawal.')) {
-      console.warn(`for the staff: ${event.type} ${event.id}`);
+    } else if (event.type === 'fees.low') {
+      console.warn(`for the staff: Acme's fee account is running out of XLM (${event.id})`);
     }
     return true;
   }
 }
 
-/** An entry in the books does not say which transaction it was; the webhook does. */
-const depositKey = (
-  customerId: string,
-  of: { asset: string; amount: string; ledger: number | null },
-) => `${customerId} ${of.asset} ${of.amount} ${of.ledger}`;
-
-const REASONS: Record<string, string> = {
-  destination_not_found: 'nobody is at that address yet',
-  destination_no_trustline: 'that account does not accept this asset yet',
-  destination_requires_memo: 'that account asks for a memo: use its M… address',
-  destination_limit: 'that account cannot hold this much',
-  not_authorized: 'the issuer of the asset does not allow it',
-  transfer_limit_exceeded: 'it is more than can be paid at once',
-  window_limit_exceeded: 'too much was paid out today: try again tomorrow',
-  destination_not_allowed: 'that address is not allowed',
-};
-
-function payoutActivity(w: Withdrawal): Activity {
-  const short = `${w.destination.slice(0, 4)}…${w.destination.slice(-4)}`;
-  const failed = w.status === 'failed';
-  return {
-    id: w.withdrawal_id,
-    kind: 'payout',
-    asset: w.asset,
-    amount: formatAmount(-BigInt(w.amount)),
-    fee: BigInt(w.fee) > 0n && !failed ? formatAmount(w.fee) : null,
-    title: `Withdrawn to ${short}`,
-    note: failed
-      ? `Not made: ${REASONS[w.error?.code ?? ''] ?? 'it did not work'}. The money is yours again.`
-      : w.status === 'confirmed'
-        ? null
-        : w.status === 'submitted'
-          ? 'On its way'
-          : 'Being checked',
-    status: failed ? 'failed' : w.status === 'confirmed' ? 'done' : 'under way',
-    txHash: w.status === 'confirmed' ? w.tx_hash : null,
-    at: w.created_at,
+/** The account that an event is about. */
+function accountOf(event: WebhookEvent): string | null {
+  const data = event.data as {
+    account?: { id?: string };
+    deposit?: { account_id?: string };
+    payment?: { account_id?: string };
   };
+  return data.account?.id ?? data.deposit?.account_id ?? data.payment?.account_id ?? null;
+}
+
+/** `native` is XLM; `USDC:G...` is USDC. */
+export function codeOf(asset: string): string {
+  return asset === 'native' ? 'XLM' : (asset.split(':')[0] ?? asset);
 }
 
 const WORDS: Record<string, string> = {
   insufficient_funds: 'You do not have that much.',
-  withdrawals_paused: 'Payouts are stopped at the moment. Please try again later.',
-  books_mismatch: 'Payouts are stopped at the moment. Please try again later.',
-  books_short: 'Payouts are stopped at the moment. Please try again later.',
-  use_internal_transfer: 'That address is at Acme: use Send.',
   invalid_destination: 'That is not an address on Stellar.',
+  invalid_amount: 'That is not an amount.',
   asset_not_found: 'Acme does not have that asset.',
   asset_disabled: 'That asset cannot be moved at the moment.',
-  customer_disabled: 'This account is closed.',
+  not_set_up: 'Make your account first.',
+  fees_unpaid: 'Acme cannot pay the network fee at the moment. Please try again later.',
+  request_closed: 'That was closed already.',
   idempotency_key_reused: 'Please load the page again.',
+  unavailable: 'Accounts cannot be made here at the moment.',
+  no_pooled_account: 'Acme is set up the old way. Tell Acme.',
 };
 
 /** What MuxLedger says, in words for users. */
@@ -412,6 +460,7 @@ async function explain<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (error) {
+    if (error instanceof Refused) throw error;
     if (error instanceof MuxLedgerError && error.status < 500 && error.status !== 401) {
       throw new Refused(409, WORDS[error.code] ?? 'That was refused.');
     }

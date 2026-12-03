@@ -1,44 +1,70 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { WebhookEvent } from '@muxledger/sdk';
+import {
+  Account,
+  encodeMuxedContractAddress,
+  Keypair,
+  MuxedAccount,
+  StrKey,
+} from '@stellar/stellar-sdk';
 
-interface FakeCustomer {
+/** The issuer of the fake USDC. */
+export const USDC_ISSUER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+export const USDC = `USDC:${USDC_ISSUER}`;
+const ASSETS = ['native', USDC];
+
+interface FakeAccount {
   id: string;
   ref: string;
-  address: string;
+  muxedId: bigint;
+  kind: 'passkey' | 'wallet' | null;
+  address: string | null;
+  setUpAt: string | null;
+  createdAt: string;
   balances: Map<string, bigint>;
-  held: Map<string, bigint>;
-  entries: Record<string, unknown>[];
+  deposits: Record<string, unknown>[];
 }
 
-interface FakePayout {
-  withdrawal_id: string;
-  customer_id: string;
+export interface FakePayment {
+  payment_id: string;
+  account_id: string;
+  external_ref: string;
   asset: string;
+  asset_contract: string;
   amount: string;
-  fee: string;
   destination: string;
   status: string;
+  url: string | null;
+  return_url: string | null;
   tx_hash: string | null;
-  error: { code: string; message: string } | null;
+  error: string | null;
+  network_fee: string | null;
+  expires_at: string;
   created_at: string;
+  updated_at: string;
 }
 
-/** As much of MuxLedger's API as this app uses, with the same rules about money and keys. */
+/**
+ * As much of MuxLedger's API as this app uses, for a business whose customers hold their own
+ * accounts, with the same rules about keys, and about links: in the first answer only.
+ */
 export class FakeMuxLedger {
   readonly secret = `whsec_${Buffer.alloc(32, 7).toString('base64url')}`;
   readonly apiKey = 'mxl_the_key_of_acme';
-  readonly customers = new Map<string, FakeCustomer>();
-  readonly payouts: FakePayout[] = [];
-  readonly transfers = new Map<string, Record<string, unknown>>();
+  readonly accounts = new Map<string, FakeAccount>();
+  readonly payments: FakePayment[] = [];
   /** What was asked, with its idempotency key. */
   readonly calls: { method: string; path: string; key: string | null; body: unknown }[] = [];
   down = false;
+  /** Whether the business has a pooled account, as the status says. */
+  pooled = false;
   url = '';
   readonly #answers = new Map<string, { status: number; body: unknown }>();
   readonly #server: Server;
   #clock = Date.parse('2026-12-01T10:00:00Z');
+  #next = 1n;
 
   constructor() {
     this.#server = createServer(async (request, response) => {
@@ -61,7 +87,10 @@ export class FakeMuxLedger {
       const before = keyed === null ? undefined : this.#answers.get(keyed);
       if (before) return answer(before.status, before.body);
       const result = this.#handle(request.method!, url, body);
-      if (keyed !== null && result.status < 400) this.#answers.set(keyed, result);
+      // Repeated, an answer has no link: it was in the first one.
+      if (keyed !== null && result.status < 400) {
+        this.#answers.set(keyed, { status: result.status, body: withoutLinks(result.body) });
+      }
       answer(result.status, result.body);
     });
   }
@@ -77,8 +106,8 @@ export class FakeMuxLedger {
     this.#server.close();
   }
 
-  byRef(ref: string): FakeCustomer {
-    return [...this.customers.values()].find((c) => c.ref === ref)!;
+  byRef(ref: string): FakeAccount {
+    return [...this.accounts.values()].find((a) => a.ref === ref)!;
   }
 
   #now(): string {
@@ -86,22 +115,31 @@ export class FakeMuxLedger {
     return new Date(this.#clock).toISOString();
   }
 
-  #move(id: string, asset: string, amount: bigint, entry: Record<string, unknown>): void {
-    const customer = this.customers.get(id)!;
-    customer.balances.set(asset, (customer.balances.get(asset) ?? 0n) + amount);
-    customer.entries.unshift({
-      entry_id: randomUUID(),
-      asset,
-      amount: String(amount),
-      ledger: null,
-      created_at: this.#now(),
-      ...entry,
-    });
+  #present(a: FakeAccount) {
+    return {
+      account_id: a.id,
+      external_ref: a.ref,
+      status: a.kind === null ? 'waiting_for_customer' : 'ready',
+      kind: a.kind,
+      address: a.address,
+      deposit_address: a.address === null ? null : numbered(a.address, a.muxedId),
+      muxed_id: String(a.muxedId),
+      set_up_at: a.setUpAt,
+      created_at: a.createdAt,
+    };
   }
 
-  #available(id: string, asset: string): bigint {
-    const c = this.customers.get(id)!;
-    return (c.balances.get(asset) ?? 0n) - (c.held.get(asset) ?? 0n);
+  #link(a: FakeAccount, returnUrl: string | null) {
+    return {
+      request_id: randomUUID(),
+      kind: 'set_up',
+      account_id: a.id,
+      status: 'waiting',
+      url: `https://sign.test/s/${randomBytes(32).toString('base64url')}`,
+      return_url: returnUrl,
+      expires_at: new Date(this.#clock + 7 * 86_400_000).toISOString(),
+      created_at: this.#now(),
+    };
   }
 
   #handle(
@@ -114,141 +152,217 @@ export class FakeMuxLedger {
       body: { error: { code, message: code } },
     });
     const [, , kind, id, sub] = url.pathname.split('/');
-    if (kind === 'customers' && method === 'POST') {
-      const customer: FakeCustomer = {
-        id: randomUUID(),
-        ref: body['external_ref']!,
-        address: `W${randomUUID()
-          .replaceAll(/[^a-z2-7]/g, '')
-          .toUpperCase()
-          .padEnd(68, 'A')}`,
-        balances: new Map(),
-        held: new Map(),
-        entries: [],
-      };
-      this.customers.set(customer.id, customer);
-      return {
-        status: 201,
-        body: { customer_id: customer.id, external_ref: customer.ref, address_w: customer.address },
-      };
-    }
-    if (kind === 'customers' && sub === 'balances') {
-      const customer = this.customers.get(id!)!;
+    if (kind === 'status') {
       return {
         status: 200,
         body: {
-          data: ['USDC', 'XLM'].map((asset) => ({
+          tenant: {
+            tenant_id: 't1',
+            name: 'Acme',
+            account: this.pooled ? StrKey.encodeContract(Buffer.alloc(32, 9)) : null,
+          },
+        },
+      };
+    }
+    if (kind === 'accounts' && method === 'POST' && !id) {
+      const ref = body['external_ref']!;
+      if (this.byRef(ref)) return refuse(409, 'account_exists');
+      const account: FakeAccount = {
+        id: randomUUID(),
+        ref,
+        muxedId: this.#next++ * 1_000_000_000n + 42n,
+        kind: null,
+        address: null,
+        setUpAt: null,
+        createdAt: this.#now(),
+        balances: new Map(),
+        deposits: [],
+      };
+      this.accounts.set(account.id, account);
+      return {
+        status: 201,
+        body: {
+          account: this.#present(account),
+          set_up: this.#link(account, body['return_url'] ?? null),
+        },
+      };
+    }
+    const account = id ? this.accounts.get(id) : undefined;
+    if (kind === 'accounts' && !account) return refuse(404, 'account_not_found');
+    if (kind === 'accounts' && account && method === 'GET' && !sub) {
+      return { status: 200, body: this.#present(account) };
+    }
+    if (kind === 'accounts' && account && sub === 'balances') {
+      return {
+        status: 200,
+        body: {
+          data: ASSETS.map((asset) => ({
             asset,
-            balance: String(customer.balances.get(asset) ?? 0n),
-            held: String(customer.held.get(asset) ?? 0n),
-            available: String(this.#available(id!, asset)),
+            asset_contract: `C${asset.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
+            issuer: asset === 'native' ? null : USDC_ISSUER,
+            decimals: 7,
+            balance: String(account.balances.get(asset) ?? 0n),
+            trustline: account.kind === 'wallet' && asset !== 'native' ? true : null,
           })),
         },
       };
     }
-    if (kind === 'customers' && sub === 'entries') {
-      return { status: 200, body: { data: this.customers.get(id!)!.entries, next_cursor: null } };
+    if (kind === 'accounts' && account && sub === 'deposits') {
+      return { status: 200, body: { data: account.deposits, next_cursor: null } };
     }
-    if (kind === 'transfers' && method === 'POST') {
-      const { from_customer_id: from, to_customer_id: to, asset, amount, memo } = body;
-      if (this.#available(from!, asset!) < BigInt(amount!))
-        return refuse(409, 'insufficient_funds');
-      const transfer = {
-        transfer_id: randomUUID(),
-        from_customer_id: from,
-        to_customer_id: to,
-        asset,
-        amount,
-        memo: memo ?? null,
-      };
-      this.transfers.set(transfer.transfer_id, transfer);
-      const entry = { reason: 'transfer', ref_type: 'transfer', ref_id: transfer.transfer_id };
-      this.#move(from!, asset!, -BigInt(amount!), entry);
-      this.#move(to!, asset!, BigInt(amount!), entry);
-      return { status: 201, body: transfer };
+    if (kind === 'accounts' && account && sub === 'set-up-links') {
+      if (account.kind !== null) return refuse(409, 'already_set_up');
+      return { status: 201, body: this.#link(account, body['return_url'] ?? null) };
     }
-    if (kind === 'transfers') return { status: 200, body: this.transfers.get(id!) };
-    if (kind === 'withdrawals' && method === 'POST') {
-      const total = BigInt(body['amount']!) + BigInt(body['fee'] ?? 0);
-      if (this.#available(body['customer_id']!, body['asset']!) < total) {
-        return refuse(409, 'insufficient_funds');
+    if (kind === 'accounts' && account && sub === 'payments' && method === 'POST') {
+      if (account.kind === null) return refuse(409, 'not_set_up');
+      if (!ASSETS.includes(body['asset']!)) return refuse(404, 'asset_not_found');
+      if (!/^[GMCW][A-Z2-7]{55}/.test(body['destination'] ?? '')) {
+        return refuse(400, 'invalid_destination');
       }
-      const customer = this.customers.get(body['customer_id']!)!;
-      customer.held.set(body['asset']!, (customer.held.get(body['asset']!) ?? 0n) + total);
-      const payout: FakePayout = {
-        withdrawal_id: randomUUID(),
-        customer_id: customer.id,
+      const at = this.#now();
+      const payment: FakePayment = {
+        payment_id: randomUUID(),
+        account_id: account.id,
+        external_ref: account.ref,
         asset: body['asset']!,
+        asset_contract: `C${body['asset']!.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
         amount: body['amount']!,
-        fee: body['fee'] ?? '0',
         destination: body['destination']!,
-        status: 'pending',
+        status: 'waiting',
+        url: `https://sign.test/s/${randomBytes(32).toString('base64url')}`,
+        return_url: body['return_url'] ?? null,
         tx_hash: null,
         error: null,
-        created_at: this.#now(),
+        network_fee: null,
+        expires_at: new Date(this.#clock + 3_600_000).toISOString(),
+        created_at: at,
+        updated_at: at,
       };
-      this.payouts.unshift(payout);
-      return { status: 202, body: payout };
+      this.payments.unshift(payment);
+      return { status: 201, body: payment };
     }
-    if (kind === 'withdrawals') {
-      const of = url.searchParams.get('customer_id');
+    if (kind === 'payments' && method === 'GET') {
+      if (id) {
+        const found = this.payments.find((p) => p.payment_id === id);
+        return found ? { status: 200, body: { ...found, url: null } } : refuse(404, 'not_found');
+      }
+      const of = url.searchParams.get('account_id');
       return {
         status: 200,
-        body: { data: this.payouts.filter((p) => p.customer_id === of), next_cursor: null },
+        body: {
+          data: this.payments.filter((p) => p.account_id === of).map((p) => ({ ...p, url: null })),
+          next_cursor: null,
+        },
       };
     }
     return refuse(404, 'not_found');
   }
 
-  /** Somebody paid a customer's address. Returns what the business is told. */
-  deposit(ref: string, asset: string, amount: bigint, txHash = 'ab'.repeat(32)): WebhookEvent {
-    const customer = this.byRef(ref);
-    this.#move(customer.id, asset, amount, {
-      reason: 'deposit',
-      ref_type: 'chain_event',
-      ref_id: '7',
-      ledger: 77,
-    });
-    return {
-      id: `evt_${randomUUID()}`,
-      type: 'deposit.credited',
-      created_at: this.#now(),
-      data: {
-        customer_id: customer.id,
-        external_ref: ref,
-        asset,
-        amount: String(amount),
-        ledger: 77,
-        tx_hash: txHash,
-        event_id: randomUUID(),
-      },
-    } as unknown as WebhookEvent;
+  /** The customer made their account on the signing page. Returns what the business is told. */
+  makeAccount(ref: string, kind: 'passkey' | 'wallet' = 'passkey'): WebhookEvent {
+    const account = this.byRef(ref);
+    account.kind = kind;
+    account.address =
+      kind === 'passkey' ? StrKey.encodeContract(randomBytes(32)) : Keypair.random().publicKey();
+    account.setUpAt = this.#now();
+    return this.#event('account.ready', { account: this.#hooked(account) });
   }
 
-  /** How a payout ends. Returns what the business is told. */
-  settle(payout: FakePayout, code?: string): WebhookEvent {
-    const customer = this.customers.get(payout.customer_id)!;
-    const total = BigInt(payout.amount) + BigInt(payout.fee);
-    customer.held.set(payout.asset, customer.held.get(payout.asset)! - total);
-    payout.status = code ? 'failed' : 'confirmed';
-    payout.error = code ? { code, message: code } : null;
-    payout.tx_hash = code ? null : 'cd'.repeat(32);
-    if (!code) {
-      this.#move(customer.id, payout.asset, -BigInt(payout.amount), { reason: 'withdrawal' });
-      if (payout.fee !== '0') {
-        this.#move(customer.id, payout.asset, -BigInt(payout.fee), { reason: 'fee' });
-      }
+  /** Somebody paid a customer's account: at its address, or at the one they are given. */
+  deposit(
+    ref: string,
+    asset: string,
+    amount: bigint,
+    options: { from?: string | null; toTheirAddress?: boolean; txHash?: string } = {},
+  ): WebhookEvent {
+    const account = this.byRef(ref);
+    account.balances.set(asset, (account.balances.get(asset) ?? 0n) + amount);
+    const deposit = {
+      deposit_id: randomUUID(),
+      account_id: account.id,
+      asset,
+      asset_contract: `C${asset.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
+      amount: String(amount),
+      from: options.from === undefined ? Keypair.random().publicKey() : options.from,
+      to_muxed_id: options.toTheirAddress ? String(account.muxedId) : null,
+      tx_hash: options.txHash ?? randomBytes(32).toString('hex'),
+      ledger: 77,
+      closed_at: this.#now(),
+    };
+    account.deposits.unshift(deposit);
+    return this.#event('deposit.received', {
+      deposit: {
+        id: deposit.deposit_id,
+        external_ref: ref,
+        address: account.address,
+        ...deposit,
+      },
+    });
+  }
+
+  /** How a payment ends, on the signing page and the network. Returns what the business is told. */
+  settle(payment: FakePayment, outcome: 'confirmed' | 'declined' | 'failed'): WebhookEvent {
+    const account = this.accounts.get(payment.account_id)!;
+    payment.status = outcome;
+    payment.updated_at = this.#now();
+    if (outcome === 'confirmed') {
+      payment.tx_hash = 'cd'.repeat(32);
+      const left = (account.balances.get(payment.asset) ?? 0n) - BigInt(payment.amount);
+      account.balances.set(payment.asset, left);
     }
+    if (outcome === 'failed') payment.error = 'the account does not hold that much';
+    return this.#event(`payment.${outcome}`, {
+      payment: {
+        id: payment.payment_id,
+        account_id: payment.account_id,
+        external_ref: payment.external_ref,
+        asset: payment.asset,
+        amount: payment.amount,
+        destination: payment.destination,
+        status: payment.status,
+        tx_hash: payment.tx_hash,
+        error: payment.error,
+        network_fee: payment.network_fee,
+      },
+    });
+  }
+
+  #hooked(a: FakeAccount) {
     return {
-      id: `evt_${randomUUID()}`,
-      type: code ? 'withdrawal.failed' : 'withdrawal.confirmed',
-      created_at: this.#now(),
-      data: { ...payout, external_ref: customer.ref },
-    } as unknown as WebhookEvent;
+      id: a.id,
+      external_ref: a.ref,
+      kind: a.kind,
+      address: a.address,
+      deposit_address: a.address === null ? null : numbered(a.address, a.muxedId),
+      muxed_id: String(a.muxedId),
+      set_up_at: a.setUpAt,
+    };
+  }
+
+  #event(type: string, data: unknown): WebhookEvent {
+    return { id: `evt_${randomUUID()}`, type, created_at: this.#now(), data } as WebhookEvent;
   }
 
   sign(body: string, at = Math.floor(Date.now() / 1_000)): string {
     const key = Buffer.from(this.secret.slice(6), 'base64url');
     return `t=${at},v1=${createHmac('sha256', key).update(`${at}.${body}`).digest('hex')}`;
   }
+}
+
+/** W... for a contract, M... for an account: the address with the number. */
+function numbered(address: string, id: bigint): string {
+  return address.startsWith('C')
+    ? encodeMuxedContractAddress(address, String(id))
+    : new MuxedAccount(new Account(address, '0'), String(id)).accountId();
+}
+
+/** What a repeated answer is: the same, without the links. */
+function withoutLinks(body: unknown): unknown {
+  if (!body || typeof body !== 'object') return body;
+  const copy = structuredClone(body) as Record<string, unknown>;
+  if ('url' in copy) copy['url'] = null;
+  const setUp = copy['set_up'] as Record<string, unknown> | undefined;
+  if (setUp && 'url' in setUp) setUp['url'] = null;
+  return copy;
 }
