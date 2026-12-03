@@ -217,13 +217,6 @@
   font-size: 0.8125rem;
 }
 
-.diagram {
-  display: block;
-  width: 100%;
-  height: auto;
-  border: 1px solid var(--ml-border);
-}
-
 .status {
   max-width: 44rem;
 }

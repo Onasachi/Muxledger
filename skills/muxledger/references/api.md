@@ -10,14 +10,16 @@ in [`packages/sdk-js`](https://bitbucket.org/crackedstudios/muxledger/src/main/p
 **Authentication.** `Authorization: Bearer mxl_...`. A key belongs to one tenant and has one
 or more scopes:
 
-| Scope      | Allows                                   |
-| ---------- | ---------------------------------------- |
-| `read`     | Reading everything of the tenant         |
-| `write`    | Customers, transfers, suspense, webhooks |
-| `withdraw` | Payouts, pausing and resuming them       |
+| Scope      | Allows                                                                                                                                         |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`     | Reading everything of the tenant                                                                                                               |
+| `write`    | Asking customers for accounts, payments and backup devices; who pays the fees; webhooks. With a pooled account: customers, transfers, suspense |
+| `withdraw` | With a pooled account only: payouts, pausing and resuming them                                                                                 |
 
-Scopes do not include each other. A backend that does everything has all three; a support
-tool needs `read` and perhaps `write`.
+Scopes do not include each other. A backend has `read` and `write`, and with a pooled account `withdraw` for
+payouts; a support tool needs `read` and perhaps `write`. A business without a pooled account cannot have a key with
+`withdraw`: its customers approve every payment themselves ([Accounts customers hold](self-custody.md)). The calls
+of pooled accounts (customers, transfers, payouts, suspense, reconciliation) answer it `409`, `no_pooled_account`.
 
 **Amounts** are strings of digits, in the asset's smallest unit. Stellar assets have 7
 decimals, so `"250000000"` is 25. JSON numbers are refused, because they cannot hold every
@@ -53,16 +55,17 @@ which is null on the last page.
 }
 ```
 
-| Status | Codes                                                                                                                                                                                                                             |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request` `invalid_amount` `invalid_destination` `idempotency_key_required`                                                                                                                                               |
-| 401    | `unauthorized`                                                                                                                                                                                                                    |
-| 403    | `forbidden`                                                                                                                                                                                                                       |
-| 404    | `not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                                               |
-| 409    | `insufficient_funds` `customer_exists` `customer_disabled` `asset_disabled` `asset_ambiguous` `already_assigned` `already_paid` `withdrawals_paused` `books_mismatch` `books_short` `use_internal_transfer` `muxed_ids_exhausted` |
-| 422    | `idempotency_key_reused`                                                                                                                                                                                                          |
-| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                                                |
-| 500    | `internal`                                                                                                                                                                                                                        |
+| Status | Codes                                                                                                                                                                                                                                                                                                                                                                    |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 400    | `invalid_request` `invalid_amount` `invalid_destination` `signature_invalid` `idempotency_key_required`                                                                                                                                                                                                                                                                  |
+| 401    | `unauthorized`                                                                                                                                                                                                                                                                                                                                                           |
+| 403    | `forbidden`                                                                                                                                                                                                                                                                                                                                                              |
+| 404    | `not_found` `account_not_found` `request_not_found` `customer_not_found` `asset_not_found` `withdrawal_not_found` `transfer_not_found` `suspense_not_found`                                                                                                                                                                                                              |
+| 409    | `insufficient_funds` `account_exists` `already_set_up` `not_set_up` `request_closed` `fees_unpaid` `no_pooled_account` `asset_disabled` `asset_ambiguous` `limit_reached`; of pooled accounts: `customer_exists` `customer_disabled` `already_assigned` `already_paid` `withdrawals_paused` `books_mismatch` `books_short` `use_internal_transfer` `muxed_ids_exhausted` |
+| 422    | `idempotency_key_reused`                                                                                                                                                                                                                                                                                                                                                 |
+| 429    | `rate_limited` (see `Retry-After`)                                                                                                                                                                                                                                                                                                                                       |
+| 500    | `internal`                                                                                                                                                                                                                                                                                                                                                               |
+| 503    | `unavailable`: this server has no signing page, so it offers no accounts that customers hold                                                                                                                                                                                                                                                                             |
 
 Codes are stable. Messages are for humans and can change.
 

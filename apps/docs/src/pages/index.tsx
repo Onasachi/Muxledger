@@ -1,5 +1,4 @@
 import Link from '@docusaurus/Link';
-import useBaseUrl from '@docusaurus/useBaseUrl';
 import CodeBlock from '@theme/CodeBlock';
 import Heading from '@theme/Heading';
 import Layout from '@theme/Layout';
@@ -13,118 +12,104 @@ const mux = new MuxLedger({
   apiKey: process.env.MUXLEDGER_API_KEY!,
 });
 
-// A customer signs up: their own deposit address, for good.
-const customer = await mux.customers.create(
+// A customer signs up: ask for their account, and send them the link.
+const { account, set_up } = await mux.accounts.create(
   { external_ref: 'user_8841' },
-  { idempotencyKey: 'signup-8841' },
+  { idempotencyKey: 'account-8841' },
 );
-customer.address_w; // W...
+set_up.url; // the signing page: a passkey, or their wallet
 
-// They withdraw 25 USDC: one call, then a webhook.
-await mux.withdrawals.create(
-  {
-    customer_id: customer.customer_id,
-    asset: 'USDC',
-    amount: 250_000_000n,
-    destination: 'G...',
-  },
-  { idempotencyKey: 'payout-9920' },
-);`;
+// Ask them for 25 USDC: they approve it, or decline it, there.
+const payment = await mux.payments.create(
+  account.account_id,
+  { asset: 'USDC', amount: 250_000_000n, destination: 'G...' },
+  { idempotencyKey: 'payment-9920' },
+);
+payment.url; // send them here; a webhook tells you how it ended`;
 
 interface Row {
   ledger: string;
-  customer: string;
-  address: string;
   event: string;
+  detail: string;
   amount: string;
-  asset: string;
   credit: boolean;
 }
 
 const ROWS: Row[] = [
   {
     ledger: '6022241',
-    customer: 'ada',
-    address: 'W…7Q2M',
-    event: 'deposit',
-    amount: '+25.00',
-    asset: 'USDC',
-    credit: true,
+    event: 'account made',
+    detail: 'with a passkey',
+    amount: '',
+    credit: false,
   },
   {
     ledger: '6022243',
-    customer: 'bola',
-    address: 'W…K4DY',
     event: 'deposit',
-    amount: '+100.00',
-    asset: 'XLM',
+    detail: 'from G…K4DY',
+    amount: '+100.00 USDC',
     credit: true,
   },
   {
     ledger: '6022244',
-    customer: 'ada',
-    address: 'W…7Q2M',
-    event: 'transfer to bola',
-    amount: '−5.00',
-    asset: 'USDC',
+    event: 'payment, approved',
+    detail: 'to G…P6TA',
+    amount: '−25.00 USDC',
     credit: false,
   },
   {
     ledger: '6022247',
-    customer: 'chidi',
-    address: 'W…P6TA',
-    event: 'payout',
-    amount: '−8.00',
-    asset: 'USDC',
+    event: 'payment, declined',
+    detail: 'to G…X2LQ',
+    amount: '0.00 USDC',
     credit: false,
   },
 ];
 
 const FEATURES: [string, string][] = [
   [
-    'A deposit address per customer',
-    'Each customer gets a W address: your pooled account plus their number. No memos, no account per customer, no sweeping.',
+    'Accounts your customers hold',
+    'Each customer makes their own: a smart account that only their passkeys sign for, or their own Stellar wallet. No seed phrase to write down.',
   ],
   [
-    'Every event booked once',
-    'Each token event is booked with its webhook in one database transaction. Reading a ledger again credits nothing twice.',
+    'You ask, they approve',
+    'Your server asks for a payment. The customer sees exactly what, how much and to whom on the signing page, and approves it or declines it.',
   ],
   [
-    'Reconciled with the chain',
-    'Balances and every event are compared with the chain. If they differ, payouts stop until a person has looked.',
+    'Network fees, as you choose',
+    "Your business's fee account pays them, or your customers pay their own. A payment costs a fraction of an XLM.",
   ],
   [
-    'Payouts within limits',
-    "The server's key can only pay out, within per-payment and per-window limits the chain enforces. A guardian can freeze the pooled account.",
+    'A backup device',
+    'A customer adds a second device, so that losing a phone does not lose their money. Only a passkey of the account can approve one.',
   ],
 ];
 
 export default function Home(): ReactNode {
-  const diagram = useBaseUrl('/architecture.png');
   return (
     <Layout
       title="One account. Every customer accounted for."
-      description="MuxLedger gives each customer of your app their own Stellar deposit address on one pooled account, books every deposit once, reconciles with the chain, and pays out within on-chain limits. Self-hosted."
+      description="MuxLedger lets the customers of your app hold their own Stellar accounts, made with a passkey or their wallet. Your server asks for payments; they approve each one. Self-hosted."
     >
       <header className={styles.hero}>
         <div className={`container ${styles.heroGrid}`}>
           <div>
-            <p className={styles.label}>Built on Stellar Protocol 30</p>
+            <p className={styles.label}>Built on Stellar</p>
             <Heading as="h1" className={styles.title}>
               One account. Every customer accounted for.
             </Heading>
             <p className={styles.lead}>
-              MuxLedger gives each customer of your app their own deposit address on one pooled
-              account, books every deposit once, reconciles its books with the chain, and pays out
-              within limits the chain enforces. Self-hosted: you hold the keys, and we never hold
-              funds.
+              The customers of your app hold their own accounts on Stellar, made with a passkey or
+              their own wallet, and only they can move what is in them. Your server asks for
+              payments; they approve each one. MuxLedger tells you what arrives, and pays the
+              network fees if you like. Nobody else holds their money: not you, and not us.
             </p>
             <div className={styles.actions}>
-              <Link className="button button--primary button--lg" to="/docs/quickstart">
-                Quickstart
+              <Link className="button button--primary button--lg" to="/docs/self-custody">
+                Get started
               </Link>
-              <Link className="button button--secondary button--lg" to="/docs/architecture">
-                How it works
+              <Link className="button button--secondary button--lg" to="/docs">
+                Introduction
               </Link>
             </div>
             <p className={styles.install}>
@@ -136,17 +121,16 @@ export default function Home(): ReactNode {
             </p>
           </div>
 
-          <figure className={styles.ledger} aria-label="An example of the books">
+          <figure className={styles.ledger} aria-label="An example of a customer's account">
             <figcaption className={styles.ledgerHead}>
-              <span>Books</span>
-              <span>Pooled account C…NJ6D</span>
+              <span>Ada's account</span>
+              <span>C…7Q2M</span>
             </figcaption>
             <table>
               <thead>
                 <tr>
                   <th>Ledger</th>
-                  <th>Customer</th>
-                  <th>Event</th>
+                  <th>What happened</th>
                   <th className={styles.right}>Amount</th>
                 </tr>
               </thead>
@@ -155,22 +139,21 @@ export default function Home(): ReactNode {
                   <tr key={r.ledger}>
                     <td className={styles.mono}>{r.ledger}</td>
                     <td>
-                      {r.customer}
-                      <span className={styles.address}>{r.address}</span>
+                      {r.event}
+                      <span className={styles.address}>{r.detail}</span>
                     </td>
-                    <td>{r.event}</td>
                     <td
                       className={`${styles.mono} ${styles.right} ${r.credit ? styles.credit : ''}`}
                     >
-                      {r.amount} {r.asset}
+                      {r.amount || '–'}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
             <p className={styles.ledgerFoot}>
-              <span>Reconciled at ledger 6022247</span>
-              <span>books = chain</span>
+              <span>Signed by Ada's passkeys</span>
+              <span>nobody else can</span>
             </p>
           </figure>
         </div>
@@ -197,32 +180,18 @@ export default function Home(): ReactNode {
               <p className={styles.label}>For the server</p>
               <Heading as="h2">A few calls, each safe to repeat</Heading>
               <p>
-                Create a customer when someone signs up, show their deposit address, handle the
-                webhooks, and ask for payouts. Amounts are integers in the smallest unit. Every call
-                that changes something carries an idempotency key, so it can be repeated after a
-                crash.
+                Ask for an account when someone signs up, send them the link, handle the webhooks,
+                and ask for payments. Amounts are integers in the smallest unit. Every call that
+                changes something carries an idempotency key, so it can be repeated after a crash.
               </p>
               <p>
-                <Link to="/docs/guides">Read the guides</Link> ·{' '}
+                <Link to="/docs/self-custody">Read the guide</Link> ·{' '}
                 <Link to="/docs/sdk">SDK reference</Link> · <Link to="/docs/api">REST API</Link>
               </p>
             </div>
             <CodeBlock language="ts" className={styles.code}>
               {EXAMPLE}
             </CodeBlock>
-          </div>
-        </section>
-
-        <section className={styles.section}>
-          <div className="container">
-            <p className={styles.label}>How the money moves</p>
-            <img
-              className={styles.diagram}
-              src={diagram}
-              alt="A customer pays their W address; the pooled account receives it and the token event carries their number; MuxLedger books it, reconciles with the chain, and signs payouts with one nonce each."
-              width={1600}
-              height={900}
-            />
           </div>
         </section>
 
@@ -234,7 +203,9 @@ export default function Home(): ReactNode {
               The code, the tests, and what was found along the way are public: read{' '}
               <Link to="/docs/security">Security</Link>,{' '}
               <Link to="/docs/verified">Verified facts</Link> and{' '}
-              <Link to="/docs/testing">Testing</Link>, and try to break it.
+              <Link to="/docs/testing">Testing</Link>, and try to break it. Pooled accounts, as
+              MuxLedger had them before December 2026, are retired:{' '}
+              <Link to="/docs/pooled">what changed</Link>.
             </p>
           </div>
         </section>

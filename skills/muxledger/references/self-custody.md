@@ -6,8 +6,9 @@ Each of your customers can have an account on Stellar that only they control. Th
 signing page, with a passkey or with their own Stellar wallet. Nobody else can move what it holds: not you, not
 MuxLedger, and not whoever pays its fees. You ask; they approve.
 
-This runs on test networks for now. It is new: the pooled accounts that the other guides describe still work, and
-will give way to this.
+This is how a business made now works: it has no pooled account. A business that has one, made before December 2026,
+keeps it, and can offer these accounts to its customers as well ([Pooled accounts](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md)). Test networks only,
+for now.
 
 ## Who holds which key
 
@@ -156,7 +157,9 @@ hour, on the page where an account was just made. A request only goes forward, a
 `test/db/self-custody.test.ts`, and on Testnet in `test/integration/signing.test.ts`.
 
 The signing page itself is code that whoever runs MuxLedger serves: it is what customers trust. It holds no key and
-sees only signatures, and every payment shows the customer what they sign before they sign it.
+sees only signatures. It shows every payment before the customer approves it, but a passkey signs a hash of what the
+signing service prepared, and shows nothing of it: customers trust the page and the service to show them truly what
+they sign ([Security](security.md#accounts-that-customers-hold)). A wallet shows what it signs itself.
 
 ## Run it
 
@@ -177,8 +180,13 @@ Stellar archives what nobody pays to keep. Every six hours the signing service e
 here, and the verifier and policy that they use, that have less than a month left, by four months; the sponsor
 key pays. An account that was archived all the same keeps its money: the next transaction restores it, at a fee.
 
+## In the dashboard and the SDK
+
+The dashboard shows a business's accounts, their balances and deposits, its payments and its fee account, and asks
+for links from there. The SDK has `mux.accounts`, `mux.payments` (with `waitFor`) and `mux.feeAccount`: see
+[SDK](sdk.md).
+
 ## Not yet
 
 - What arrived before the watch first ran on a server is not reported: it starts from then.
 - Test networks only.
-- The dashboard and the SDK do not show these accounts yet.

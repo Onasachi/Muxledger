@@ -6,7 +6,9 @@ import {
   authenticate,
   type Database,
   ERROR_STATUS,
+  getTenant,
   LedgerError,
+  pooled,
   type Scope,
   sha256,
 } from '@muxledger/core';
@@ -21,6 +23,11 @@ declare module 'fastify' {
   interface FastifyContextConfig {
     /** Scope a key needs. Routes without one are public. */
     scope?: Scope;
+    /**
+     * Of a pooled account: refused, as `no_pooled_account`, for a business without one, whose
+     * customers hold their own accounts.
+     */
+    pooled?: boolean;
   }
 }
 
@@ -124,6 +131,7 @@ export async function buildServer(options: ApiOptions) {
     if (!key.scopes.includes(scope)) {
       throw new LedgerError('forbidden', `this API key lacks the "${scope}" scope`);
     }
+    if (request.routeOptions.config.pooled) pooled(await getTenant(options.db, key.tenantId));
     request.apiKey = key;
   });
 

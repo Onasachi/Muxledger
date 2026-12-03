@@ -9,8 +9,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       items: [
         { type: 'doc', id: 'README', label: 'Introduction' },
-        'quickstart',
-        { type: 'doc', id: 'architecture', label: 'How it works' },
+        { type: 'doc', id: 'self-custody', label: 'Accounts customers hold' },
       ],
     },
     {
@@ -19,12 +18,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       link: { type: 'doc', id: 'guides/README' },
       items: [
-        { type: 'doc', id: 'self-custody', label: 'Accounts customers hold' },
         'guides/your-own-business',
-        'guides/customers',
-        'guides/deposits',
-        'guides/transfers',
-        'guides/payouts',
         'guides/webhooks',
         'guides/errors-and-retries',
         'guides/going-live',
@@ -38,7 +32,6 @@ const sidebars: SidebarsConfig = {
         { type: 'doc', id: 'sdk', label: 'TypeScript SDK' },
         'agent-skills',
         { type: 'doc', id: 'api', label: 'REST API and webhooks' },
-        { type: 'doc', id: 'wallets', label: 'Wallets' },
       ],
     },
     {
@@ -57,6 +50,20 @@ const sidebars: SidebarsConfig = {
       type: 'category',
       label: 'Security and trust',
       items: ['security', { type: 'doc', id: 'verified', label: 'Verified facts' }, 'testing'],
+    },
+    {
+      type: 'category',
+      label: 'Pooled accounts (retired)',
+      link: { type: 'doc', id: 'pooled' },
+      items: [
+        'quickstart',
+        { type: 'doc', id: 'architecture', label: 'How it works' },
+        'guides/customers',
+        'guides/deposits',
+        'guides/transfers',
+        'guides/payouts',
+        { type: 'doc', id: 'wallets', label: 'Wallets' },
+      ],
     },
     {
       type: 'category',

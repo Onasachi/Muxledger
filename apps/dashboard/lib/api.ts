@@ -40,6 +40,15 @@ export const status = cache(async () => {
 
 export const assets = cache(async () => (await api()).assets.list());
 
+/**
+ * For the pages of a pooled account. A business without one, made since they were retired, has
+ * none of what they show: it goes to its overview instead.
+ */
+export async function pooledOnly(): Promise<void> {
+  const { tenant } = await status();
+  if (!tenant.account) redirect('/');
+}
+
 /** Decimals per asset code and contract, for formatting. */
 export async function decimals(): Promise<(contract: string) => number> {
   const list = await assets();

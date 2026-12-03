@@ -268,7 +268,12 @@ export const Status = Type.Object({
   tenant: Type.Object({
     tenant_id: Uuid,
     name: Type.String(),
-    account: Type.String({ description: 'Pooled smart account.' }),
+    account: Nullable(
+      Type.String({
+        description:
+          'Pooled smart account, of a business made before it was retired; null for one whose customers hold their own.',
+      }),
+    ),
   }),
   network_passphrase: Type.String(),
   withdrawals: PauseState,

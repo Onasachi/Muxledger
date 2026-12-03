@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   authenticate,
   createInvitation,
@@ -7,7 +7,7 @@ import {
   SecretBox,
   webhookSecrets,
 } from '@muxledger/core';
-import { Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
+import { Keypair, Networks } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { type MakeBusiness, recordBusiness } from '../../apps/muxledger/src/onboarding/business.js';
@@ -22,7 +22,6 @@ import { createDatabase, type RoleName } from '../helpers/db.js';
 const TOKEN = 't'.repeat(40);
 const SESSION_SECRET = 's'.repeat(40);
 const webhookBox = new SecretBox('11'.repeat(32));
-const sealBox = new SecretBox('22'.repeat(32));
 /** Reads and decides requests for an invitation. */
 const adminWallet = Keypair.random();
 const assets = hostedAssets(
@@ -34,26 +33,13 @@ let db: Database;
 let as: (role: RoleName) => Database;
 let drop: () => Promise<void>;
 let app: OnboardingServer;
-/** Accounts the chain would have deployed. */
-let deployed: string[];
 
 beforeEach(async () => {
   ({ db, as, drop } = await createDatabase(inject('databaseUrl')));
-  deployed = [];
   const onboarding = as('onboarding');
   // As businessMaker, without the chain.
-  const makeBusiness: MakeBusiness = (developer, name) => {
-    const account = StrKey.encodeContract(randomBytes(32));
-    deployed.push(account);
-    return recordBusiness(onboarding, sealBox, {
-      developer,
-      name,
-      account,
-      operator: Keypair.random(),
-      startLedger: 1_000,
-      assets,
-    });
-  };
+  const makeBusiness: MakeBusiness = (developer, name) =>
+    recordBusiness(onboarding, { developer, name, startLedger: 1_000, assets });
   app = await buildOnboardingServer({
     db: onboarding,
     logger: pino({ level: 'silent' }),
@@ -199,14 +185,10 @@ describe('the onboarding server', () => {
       body: { name: '  Ada shop ' },
     });
     expect(made.status).toBe(201);
-    expect(made.body).toMatchObject({ name: 'Ada shop', account: deployed[0] });
+    // Its customers hold their own accounts: no pooled account, nothing paid out of one.
+    expect(made.body).toMatchObject({ name: 'Ada shop', account: null, payout_key: null });
     expect(made.body.assets.map((a: { code: string }) => a.code)).toEqual(['USDC', 'XLM']);
-    expect(made.body.assets[1].payout_limits).toEqual({
-      per_payout: '1000000000',
-      per_window: '10000000000',
-      window_seconds: 86_400,
-    });
-    expect(made.body.payout_key).toMatch(/^G[A-Z2-7]{55}$/);
+    expect(made.body.assets[1].payout_limits).toBeUndefined();
     const id = made.body.id as string;
 
     const listed = await call('GET', '/v1/businesses', { session: ada.session });
@@ -229,12 +211,13 @@ describe('the onboarding server', () => {
     expect(revoked.body).toEqual({ revoked: true });
     expect(await authenticate(as('api'), key.body.key)).toBeNull();
 
-    // The dashboard's own key: everything, for a while.
+    // The dashboard's own key: everything there is, for a while. (Payouts are of a pooled
+    // account, and this business has none.)
     const dashboard = await call('POST', `/v1/businesses/${id}/dashboard-key`, {
       session: ada.session,
     });
     const found = await authenticate(as('api'), dashboard.body.key);
-    expect(found).toMatchObject({ tenantId: id, scopes: ['read', 'write', 'withdraw'] });
+    expect(found).toMatchObject({ tenantId: id, scopes: ['read', 'write'] });
     expect(new Date(dashboard.body.expires_at).getTime()).toBeLessThan(Date.now() + 9 * 3_600_000);
 
     // A webhook, over https, to where the internet can reach.

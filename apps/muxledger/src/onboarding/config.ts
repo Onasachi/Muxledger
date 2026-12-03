@@ -17,11 +17,12 @@ export interface OnboardingConfig {
   port: number;
   token: string;
   sessionSecret: string;
-  /** Seals the payout keys of the businesses that onboarding makes. */
-  sealBox: SecretBox;
   /** Seals webhook secrets, as the webhooks service opens them. */
   webhookBox: SecretBox;
-  /** Pays for the contracts of new businesses. */
+  /**
+   * Pays for keeping the pooled accounts of businesses made here before they were retired from
+   * being archived. (Businesses made now have none: onboarding seals no payout keys either.)
+   */
   deployer: Keypair;
   assets: HostedAsset[];
   maxBusinesses: number;
@@ -68,15 +69,10 @@ export function loadOnboardingConfig(config: Config, env: Env = process.env): On
     if (error instanceof ConfigError) throw error;
     throw new ConfigError('DEPLOYER_SECRET_KEY must be an S... secret key');
   }
-  const sealKey = required(env, 'OPERATOR_SEAL_KEY');
-  if (config.encryptionKey.split(',').some((key) => sealKey.split(',').includes(key))) {
-    throw new ConfigError('OPERATOR_SEAL_KEY must differ from MUXLEDGER_ENCRYPTION_KEY');
-  }
   return {
     port: integer(env, 'ONBOARDING_PORT', 8090, 1, 65_535),
     token,
     sessionSecret,
-    sealBox: box('OPERATOR_SEAL_KEY', sealKey),
     webhookBox: box('MUXLEDGER_ENCRYPTION_KEY', config.encryptionKey),
     deployer,
     assets: hostedAssets(

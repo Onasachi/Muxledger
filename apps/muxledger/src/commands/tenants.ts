@@ -4,6 +4,7 @@ import {
   createAsset,
   createTenant,
   getCursor,
+  hasPool,
   ledgerTotalAt,
   listApiKeys,
   listAssets,
@@ -11,6 +12,7 @@ import {
   nonceKeyOf,
   pauseWithdrawals,
   pinNetwork,
+  pooled,
   resealWebhookSecrets,
   resolveAsset,
   restoreCustomer,
@@ -92,7 +94,7 @@ export const tenantCreate: Command = async (argv) => {
     argv,
     {
       name: {},
-      account: {},
+      account: { optional: true },
       'operator-key': { optional: true },
       'nonce-key': { optional: true },
       id: { optional: true },
@@ -103,13 +105,23 @@ export const tenantCreate: Command = async (argv) => {
   if (given !== undefined && !/^[0-9a-f]{64}$/.test(given)) {
     throw new UsageError('--nonce-key must be 64 hex digits, as tenant create has printed them');
   }
-  const { rpc, networkPassphrase } = await connect();
-  const { protocolVersion } = await rpc.getNetwork();
-  if (protocolVersion < 30) {
-    throw new UsageError(`W... addresses need Protocol 30; this network is on ${protocolVersion}`);
+  // Without a pooled account, its customers hold their own (docs/self-custody.md). With one, it is a
+  // business that had one before they were retired, made again: after a database was lost, say.
+  const account = options.account ?? null;
+  if (account === null && options['operator-key']) {
+    throw new UsageError('--operator-key pays out of a pooled account: give its --account');
   }
-  const instance = await readContractInstance(rpc, options.account);
-  if (!instance.exists) throw new UsageError(`${options.account} does not exist on this network`);
+  const { rpc, networkPassphrase } = await connect();
+  if (account !== null) {
+    const { protocolVersion } = await rpc.getNetwork();
+    if (protocolVersion < 30) {
+      throw new UsageError(
+        `W... addresses need Protocol 30; this network is on ${protocolVersion}`,
+      );
+    }
+    const instance = await readContractInstance(rpc, account);
+    if (!instance.exists) throw new UsageError(`${account} does not exist on this network`);
+  }
 
   const startLedger = await rpc.getLatestLedger();
   await withDatabase(async (db) => {
@@ -117,7 +129,7 @@ export const tenantCreate: Command = async (argv) => {
     const tenant = await db.tx((tx) =>
       createTenant(tx, {
         name: options.name,
-        account: options.account,
+        account,
         startLedger,
         actor: operator(),
         ...(options['operator-key'] && { operatorKeyRef: options['operator-key'] }),
@@ -125,6 +137,15 @@ export const tenantCreate: Command = async (argv) => {
         ...(options.id && { id: options.id.toLowerCase() }),
       }),
     );
+    if (!hasPool(tenant)) {
+      print({
+        tenant_id: tenant.id,
+        name: tenant.name,
+        account: null,
+        note: 'its customers hold their own accounts: see docs/self-custody.md',
+      });
+      return;
+    }
     print({
       tenant_id: tenant.id,
       name: tenant.name,
@@ -209,9 +230,10 @@ export const customerRestore: Command = async (argv) => {
 };
 
 /**
- * Lists a token. What the pool holds of it is the opening balance, and what happened before that is
- * not read. If it has paid it out before, that may be what this database has lost: then it has to
- * be listed as of an earlier ledger, and what happened since is read.
+ * Lists a token. For a business whose customers hold their own accounts, that is all: they hold it
+ * there. For one with a pooled account, what the pool holds of it is the opening balance, and what
+ * happened before that is not read. If it has paid it out before, that may be what this database
+ * has lost: then it has to be listed as of an earlier ledger, and what happened since is read.
  */
 export const assetAdd: Command = async (argv) => {
   const { options, args } = parse(
@@ -236,7 +258,27 @@ export const assetAdd: Command = async (argv) => {
   }
   await withDatabase(async (db) => {
     await pinNetwork(db, networkPassphrase);
-    const tenant = await findTenant(db, args.tenant);
+    const found = await findTenant(db, args.tenant);
+    if (!hasPool(found)) {
+      if (asOf !== null || options['despite-payouts'] !== 'no') {
+        throw new UsageError('--as-of and --despite-payouts are of a pooled account: it has none');
+      }
+      const ledger = await rpc.getLatestLedger();
+      const asset = await db.tx((tx) =>
+        createAsset(tx, {
+          tenantId: found.id,
+          contract,
+          code: identity.code,
+          issuer: identity.issuer,
+          decimals: SAC_DECIMALS,
+          openingBalance: 0n,
+          openingLedger: ledger,
+          actor: operator(),
+        }),
+      );
+      return print({ asset_id: asset.id, asset: formatAsset(identity), contract });
+    }
+    const tenant = found;
     const balance = await readTokenBalance(rpc, contract, tenant.account, networkPassphrase);
     const before = await movementsBefore(rpc, tenant.account, contract, {
       after: asOf,
@@ -375,7 +417,7 @@ export const assetCorrectOpening: Command = async (argv) => {
   const { options, args } = parse(argv, { reason: {} }, ['tenant', 'asset']);
   const { rpc, networkPassphrase } = await connect('reconcile');
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const asset = await resolveAsset(db, tenant.id, args.asset);
     // Compares the events as well. If they are right and the total is not, it never was.
     const reconciler = new Reconciler({

@@ -164,10 +164,10 @@ const config: Config = {
         { type: 'docSidebar', sidebarId: 'docs', position: 'left', label: 'Docs' },
         // Plain links: a `doc` item would look active on every page of the same sidebar.
         {
-          to: '/docs/quickstart',
-          label: 'Quickstart',
+          to: '/docs/self-custody',
+          label: 'Get started',
           position: 'left',
-          activeBaseRegex: '^/docs/quickstart$',
+          activeBaseRegex: '^/docs/self-custody$',
         },
         { to: '/docs/sdk', label: 'SDK', position: 'left', activeBaseRegex: '^/docs/sdk$' },
         { to: '/docs/api', label: 'API', position: 'left', activeBaseRegex: '^/docs/api$' },
@@ -182,8 +182,8 @@ const config: Config = {
           title: 'Start',
           items: [
             { label: 'Introduction', to: '/docs' },
-            { label: 'Quickstart', to: '/docs/quickstart' },
-            { label: 'How it works', to: '/docs/architecture' },
+            { label: 'Accounts customers hold', to: '/docs/self-custody' },
+            { label: 'Pooled accounts (retired)', to: '/docs/pooled' },
           ],
         },
         {

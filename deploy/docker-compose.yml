@@ -57,7 +57,8 @@ x-payout-env: &payout-env
   AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
   AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
   OPERATOR_SECRET_KEY: ${OPERATOR_SECRET_KEY:-}
-  # Opens the payout keys that onboarding made for the businesses of developers (sealed:<id>).
+  # Opens the payout keys that onboarding made for the businesses of developers (sealed:<id>),
+  # before pooled accounts were retired.
   OPERATOR_SEAL_KEY: ${OPERATOR_SEAL_KEY:-}
 
 # Whoever asks whether the books are right, or whether a payout happened.
@@ -266,7 +267,6 @@ services:
       DATABASE_URL: postgres://muxledger_onboarding:${ONBOARDING_DB_PASSWORD:-}@postgres:5432/muxledger
       ONBOARDING_TOKEN: ${ONBOARDING_TOKEN:-}
       ONBOARDING_SESSION_SECRET: ${ONBOARDING_SESSION_SECRET:-}
-      OPERATOR_SEAL_KEY: ${OPERATOR_SEAL_KEY:-}
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
       ONBOARDING_ASSETS: ${ONBOARDING_ASSETS:-}
       ONBOARDING_MAX_BUSINESSES: ${ONBOARDING_MAX_BUSINESSES:-3}

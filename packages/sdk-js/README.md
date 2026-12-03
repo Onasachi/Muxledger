@@ -1,7 +1,7 @@
 # @muxledger/sdk
 
-Client for the API of [MuxLedger](https://bitbucket.org/crackedstudios/muxledger): virtual accounts for Stellar
-smart accounts.
+Client for the API of [MuxLedger](https://bitbucket.org/crackedstudios/muxledger): Stellar accounts that the customers
+of your app hold themselves, and payments that they approve.
 
 > **Beta, for Testnet.** MuxLedger has not been audited, and this may still change. Do not use it with money that
 > matters.
@@ -12,7 +12,7 @@ npm install @muxledger/sdk@beta
 
 Node 22 or later, Deno, or Bun. It has no dependencies, and needs nothing but web standards (`fetch`, WebCrypto), so
 edge runtimes should do as well. Keep it on your server, and use `https://` outside of a private network: the API key
-can move money.
+asks your customers for payments in your name.
 
 ```ts
 import { MuxLedger } from '@muxledger/sdk';
@@ -22,25 +22,26 @@ const mux = new MuxLedger({
   apiKey: process.env.MUXLEDGER_API_KEY!,
 });
 
-const customer = await mux.customers.create(
+const { account, set_up } = await mux.accounts.create(
   { external_ref: 'user_8841' },
-  { idempotencyKey: 'signup-8841' },
+  { idempotencyKey: 'account-8841' },
 );
-customer.address_w; // their deposit address, for good
+set_up.url; // send your customer here: they make it with a passkey, or connect their wallet
 
-await mux.customers.balances(customer.customer_id); // [{ asset, balance, held, available }]
+await mux.accounts.balances(account.account_id); // [{ asset, balance, ... }], read from the network
 
-await mux.transfers.create(
-  { from_customer_id, to_customer_id, asset: 'USDC', amount: 5_000_000n },
-  { idempotencyKey: 'order-551' },
+const payment = await mux.payments.create(
+  account.account_id,
+  { asset: 'USDC', amount: 250_000_000n, destination: 'G...' },
+  { idempotencyKey: 'payment-9920' },
 );
-
-const payout = await mux.withdrawals.create(
-  { customer_id, asset: 'USDC', amount: 250_000_000n, destination: 'G...' },
-  { idempotencyKey: 'payout-9920' },
-);
-await mux.withdrawals.waitFor(payout.withdrawal_id); // or listen for webhooks
+payment.url; // they approve it, or decline it, there
+await mux.payments.waitFor(payment.payment_id); // or listen for webhooks
 ```
+
+Only your customers can move what is in their accounts. A business with a pooled account, made before December 2026,
+also has `mux.customers`, `mux.transfers` and `mux.withdrawals`
+([pooled accounts](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md)).
 
 Amounts are integers in the smallest unit: `bigint` or a string of digits going in, strings coming
 out. Never numbers.
@@ -53,7 +54,7 @@ holds across a crash of your process.
 `MuxLedgerConnectionError` the outcome is unknown; repeat the call with the same key. Redirects are not followed:
 the key would go wherever they lead.
 
-**Pages.** `for await (const e of mux.all((p) => mux.customers.entries(id, p), {}))`.
+**Pages.** `for await (const d of mux.all((p) => mux.accounts.deposits(id, p), {}))`.
 
 ## Webhooks
 
@@ -67,7 +68,7 @@ const event = await verifyWebhook({
 });
 if (await alreadyHandled(event.id)) return;
 switch (event.type) {
-  case 'deposit.credited':
-    event.data.external_ref;                               // typed by event
+  case 'payment.confirmed':
+    event.data.payment.tx_hash;                            // typed by event
 }
 ```

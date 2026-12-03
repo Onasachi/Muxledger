@@ -10,7 +10,7 @@ import {
   recordIgnored,
 } from './chain.js';
 import type { Database } from './db.js';
-import { getTenant } from './tenants.js';
+import { getTenant, pooled } from './tenants.js';
 
 export interface IngestBatch {
   from: string;
@@ -37,7 +37,7 @@ export function ledgerSink(
       // One statement would do as well, but a batch that was read with an old answer is
       // refused below.
       const { cursor } = await getCursor(db, tenantId, 'main');
-      const tenant = await getTenant(db, tenantId);
+      const tenant = pooled(await getTenant(db, tenantId));
       const assets = await listAssets(db, tenantId);
       // Disabled assets are followed too: their money is still in the pool.
       return { account: tenant.account, tokens: assets.map((a) => a.contract), cursor };
@@ -115,7 +115,7 @@ class StaleBatch extends Error {}
 export function unlistedSink(db: Database, tenantId: string) {
   return {
     async target() {
-      const tenant = await getTenant(db, tenantId);
+      const tenant = pooled(await getTenant(db, tenantId));
       const { cursor } = await getCursor(db, tenantId, 'unlisted');
       return { account: tenant.account, tokens: [], cursor };
     },

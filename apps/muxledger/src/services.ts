@@ -4,6 +4,7 @@ import {
   accountWatchStore,
   booksDigest,
   type Database,
+  hasPool,
   ledgerSink,
   listTenants,
   ROLES,
@@ -220,7 +221,9 @@ async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
 
   while (!signal.aborted) {
     try {
-      for (const tenant of await listTenants(db)) if (!running.has(tenant.id)) start(tenant);
+      for (const tenant of await listTenants(db)) {
+        if (hasPool(tenant) && !running.has(tenant.id)) start(tenant);
+      }
     } catch (error) {
       logger.error({ err: error }, 'cannot list tenants');
     }
@@ -350,8 +353,6 @@ const onboarding: Service = async (ctx, signal) => {
     rpc,
     networkPassphrase: config.networkPassphrase,
     deployer: own.deployer,
-    wasm: artifacts(),
-    sealBox: own.sealBox,
     assets: own.assets,
     maxBusinesses: own.maxBusinesses,
   });

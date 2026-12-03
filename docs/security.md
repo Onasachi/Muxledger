@@ -4,6 +4,30 @@ MuxLedger has not been audited. An external audit of the contracts and their con
 before Mainnet is planned and still ahead. Report vulnerabilities in
 private to whoever runs the deployment.
 
+## Accounts that customers hold
+
+Nobody but the customer can sign for their account: not the business, not whoever runs MuxLedger, not whoever pays
+its fees. Their passkeys, or their wallet, never give a key to anybody.
+
+| Secret                    | Where                                                                            | Can do                                                       |
+| ------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| A customer's passkeys     | On their devices, which they never leave                                         | Sign for that account: every payment, every backup device    |
+| A customer's wallet key   | In their wallet                                                                  | Everything, for a wallet account, as always                  |
+| `SIGN_SPONSOR_SECRET_KEY` | Environment of the signing service                                               | Pay for deploying accounts and keeping them. No say over any |
+| Fee account keys          | In the database, sealed with `SIGN_SEAL_KEY`, which only the signing service has | Spend their own XLM on fees. Hold little                     |
+| `SIGN_TOKEN`              | The signing service and the signing page                                         | Lets the page talk to the service                            |
+
+| Compromised                                                     | Worst case                                                                                                                                                                                                        | What stops it                                                                                                                                                        |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The signing service, or the signing page                        | A passkey signs the hash that it is given, and shows nothing of what it is: whoever controls them could have a customer approve another payment than the one on the page. Nothing is signed without the customer. | The customer's own device, presence and verification, for every signature. A wallet shows what it signs. The page on a domain of its own, apart from everything else |
+| The API, or an API key with `write`                             | Payments asked of customers that they did not expect; links sent to the wrong person                                                                                                                              | The customer decides: nothing moves without them. Whoever opens a set-up link first makes that account: send links as you would sign-in links                        |
+| A fee account key, or `SIGN_SEAL_KEY` and the database together | The XLM on the fee accounts                                                                                                                                                                                       | Keep on them what fees need                                                                                                                                          |
+| The sponsor key                                                 | Its XLM                                                                                                                                                                                                           | It has no say over any account                                                                                                                                       |
+| The database                                                    | Customer references, and account addresses, which are public anyway                                                                                                                                               | No key of any account is in it; links are kept as hashes                                                                                                             |
+
+So customers trust whoever runs the signing page with one thing: that it shows them what they sign. The rest of this
+page is of pooled accounts, which are retired ([Pooled accounts](pooled.md)).
+
 ## Who holds what
 
 | Secret             | Where                                                                  | Can do                                                              |
@@ -113,6 +137,8 @@ Described in [architecture.md](architecture.md). What matters for security:
 7. Alerts from [operations.md](operations.md), delivered to somebody who is awake.
 8. Backups, and one restore that was actually tried.
 9. A soak on Testnet (`pnpm soak`), then a pilot with limits that would not hurt.
+10. For accounts that customers hold: the signing page checks the hash that a passkey is given against the payment
+    that it shows, so that the signing service alone cannot change what a customer approves. It does not yet.
 
 ## How this was tested
 

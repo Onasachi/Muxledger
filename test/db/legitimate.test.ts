@@ -16,6 +16,7 @@ import {
   listLosses,
   listSuspense,
   type PoolEvent,
+  pooled,
   reinstateEvent,
   requestWithdrawal,
   resumeWithdrawals,
@@ -302,7 +303,7 @@ it('a payout from one business to a customer of another', async () => {
       openingBalance: 0n,
       openingLedger: 1_000,
     });
-    return new Books(db, tenant, asset);
+    return new Books(db, pooled(tenant), asset);
   });
   const theirs = await two.customer();
   const w = await pay(s, theirs.address, 70n, 1n);

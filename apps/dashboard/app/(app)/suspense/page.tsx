@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { AssignForm } from '@/components/assign-form';
 import { Amount, Mono, Page, Pager, Table, TxLink } from '@/components/ui';
-import { api, decimals, status } from '@/lib/api';
+import { api, decimals, pooledOnly, status } from '@/lib/api';
 import { formatTime, SUSPENSE_REASONS } from '@/lib/format';
 import { assignSuspense } from '../actions';
 
@@ -13,6 +13,7 @@ export default async function Suspense({
 }: {
   searchParams: Promise<{ view?: string; cursor?: string }>;
 }) {
+  await pooledOnly();
   const { view, cursor } = await searchParams;
   const assigned = view === 'assigned';
   const mux = await api();

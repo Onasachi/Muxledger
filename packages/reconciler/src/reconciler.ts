@@ -7,6 +7,7 @@ import {
   eventsToCome,
   getCursor,
   getTenant,
+  hasPool,
   ledgerTotalAt,
   listAssets,
   listTenants,
@@ -15,6 +16,7 @@ import {
   movements,
   noticeGap,
   parseReconciliationRequest,
+  pooled,
   type Reconciliation,
   recordReconciliation,
 } from '@muxledger/core';
@@ -134,7 +136,7 @@ export class Reconciler {
       if (Date.now() >= next) {
         next = Date.now() + intervalMs;
         try {
-          for (const tenant of await listTenants(db)) ask(tenant.id, null);
+          for (const tenant of await listTenants(db)) if (hasPool(tenant)) ask(tenant.id, null);
         } catch (error) {
           logger.error({ err: error }, 'cannot list tenants');
           next = Date.now() + 5_000;
@@ -190,7 +192,7 @@ export class Reconciler {
     options: { forTheRecord?: boolean; signal?: AbortSignal | undefined } = {},
   ): Promise<ReconcileResult> {
     const { db, rpc, networkPassphrase, logger } = this.#o;
-    const tenant = await getTenant(db, asset.tenantId);
+    const tenant = pooled(await getTenant(db, asset.tenantId));
     const reading = await readTokenBalance(rpc, asset.contract, tenant.account, networkPassphrase);
 
     // The books can only be judged at a ledger they have reached.
@@ -248,7 +250,7 @@ export class Reconciler {
     signal?: AbortSignal,
   ): Promise<{ differences: EventDifference[]; unknown?: string }> {
     const { db, rpc, networkPassphrase } = this.#o;
-    const tenant = await getTenant(db, asset.tenantId);
+    const tenant = pooled(await getTenant(db, asset.tenantId));
     const { ledger } = await readTokenBalance(
       rpc,
       asset.contract,

@@ -176,7 +176,8 @@ export async function getDeveloper(db: Queryable, id: string): Promise<Developer
 export interface Business {
   tenantId: string;
   name: string;
-  account: string;
+  /** Its pooled account, if it was made before they were retired; null since. */
+  account: string | null;
   createdAt: Date;
 }
 
@@ -184,7 +185,7 @@ export async function businessesOf(db: Queryable, developerId: string): Promise<
   const { rows } = await db.query<{
     id: string;
     name: string;
-    account_c: string;
+    account_c: string | null;
     created_at: Date;
   }>(
     `SELECT t.id, t.name, t.account_c, m.created_at

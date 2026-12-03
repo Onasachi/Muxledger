@@ -47,22 +47,25 @@ under **Settings → Capabilities → Skills**.
 
 ## Use it
 
-Ask for what you want: "add MuxLedger deposits to the sign-up flow", "write the webhook handler", "review this payout
-route". The agent loads the skill when the task matches its description. In Claude Code you can also call it directly
+Ask for what you want: "give each new user a MuxLedger account at sign-up", "write the webhook handler", "review this
+payment route". The agent loads the skill when the task matches its description. In Claude Code you can also call it directly
 with `/muxledger:muxledger`.
 
 The agent still needs what you would need: an API's URL and a key, in environment variables. Point it at Testnet.
 
 ## What it teaches
 
-- **Ten rules** that it follows in what it writes, and checks in what it reviews: integer amounts, idempotency keys from
-  your own data, webhooks verified on the raw body, no balances of your own, no second payout while one is under way,
-  which errors mean "nothing happened" and which mean "unknown", where the keys live.
-- **The common tasks**: sign-up, deposit address, balance and history, transfers, payouts, the webhook handler, suspense,
-  pausing payouts.
+- **Nine rules** that it follows in what it writes, and checks in what it reviews: integer amounts, idempotency keys
+  from your own data, links sent only to their customer, a payment done only when `payment.confirmed` says so, webhooks
+  verified on the raw body, no balances of your own, which errors mean "nothing happened" and which mean "unknown",
+  where the keys live.
+- **The common tasks**: an account at sign-up, showing where to pay in, balance and history, asking for a payment, a
+  backup device, who pays the network fees, the webhook handler.
 - **A review checklist** for MuxLedger code.
-- **References**: the quickstart, every guide, the [SDK](sdk.md), the [REST API](api.md), [wallets](wallets.md),
-  [how it works](architecture.md) and [security](security.md), copied from these docs.
+- **Pooled accounts**, retired: what to know about code that still uses them.
+- **References**: [accounts customers hold](self-custody.md), every guide, the [SDK](sdk.md), the
+  [REST API](api.md), [security](security.md), and the pages of [pooled accounts](pooled.md), copied from these
+  docs.
 
 ## Keeping it current
 

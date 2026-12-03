@@ -19,6 +19,7 @@ import {
   getTenant,
   getTransfer,
   getWithdrawal,
+  hasPool,
   type IdempotentResponse,
   idempotent,
   LedgerError,
@@ -77,6 +78,8 @@ const errors = {
   '5xx': s.ErrorBody,
 };
 const requires = (scope: Scope) => ({ scope });
+/** Of a pooled account, which a business made since they were retired has not: refused for it. */
+const ofPool = (scope: Scope) => ({ scope, pooled: true });
 const idempotencyHeader = Type.Object({
   'idempotency-key': Type.Optional(
     Type.String({ description: 'Required. Repeating a request with the same key is safe.' }),
@@ -581,7 +584,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/customers',
     {
-      config: requires('write'),
+      config: ofPool('write'),
       schema: {
         summary: 'Create a customer and their W... deposit address',
         tags: ['customers'],
@@ -602,7 +605,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/customers',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'List customers, newest first',
         tags: ['customers'],
@@ -644,7 +647,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/customers/:id',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Customer and address',
         tags: ['customers'],
@@ -659,7 +662,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.patch(
     '/v1/customers/:id',
     {
-      config: requires('write'),
+      config: ofPool('write'),
       schema: {
         summary: 'Enable or disable a customer',
         description: 'Deposits to a disabled customer go to suspense.',
@@ -688,7 +691,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/customers/:id/balances',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Balances per asset',
         tags: ['customers'],
@@ -706,7 +709,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/customers/:id/entries',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Ledger history, newest first',
         tags: ['customers'],
@@ -737,7 +740,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/transfers',
     {
-      config: requires('write'),
+      config: ofPool('write'),
       schema: {
         summary: 'Move money between two customers, without a chain transaction',
         tags: ['transfers'],
@@ -763,7 +766,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/transfers/:id',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'A transfer',
         tags: ['transfers'],
@@ -780,7 +783,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/withdrawals',
     {
-      config: requires('withdraw'),
+      config: ofPool('withdraw'),
       schema: {
         summary: 'Pay out to any address',
         tags: ['withdrawals'],
@@ -807,7 +810,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/withdrawals',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'List payouts, newest first',
         tags: ['withdrawals'],
@@ -842,7 +845,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/withdrawals/:id',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Payout status',
         tags: ['withdrawals'],
@@ -857,7 +860,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/withdrawals/pause',
     {
-      config: requires('withdraw'),
+      config: ofPool('withdraw'),
       schema: {
         summary: 'Stop all payouts',
         description:
@@ -882,7 +885,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/withdrawals/resume',
     {
-      config: requires('withdraw'),
+      config: ofPool('withdraw'),
       schema: {
         summary: 'Allow payouts again, e.g. after a reconciliation mismatch was understood',
         description:
@@ -911,7 +914,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/suspense',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Unassigned deposits, newest first',
         tags: ['suspense'],
@@ -936,7 +939,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/suspense/:id/assign',
     {
-      config: requires('write'),
+      config: ofPool('write'),
       schema: {
         summary: 'Credit a suspense deposit to a customer',
         tags: ['suspense'],
@@ -964,7 +967,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/reconciliation',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Latest reconciliation result per asset',
         tags: ['operations'],
@@ -995,7 +998,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/reconciliation/history',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Past reconciliation results, newest first',
         tags: ['operations'],
@@ -1019,7 +1022,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.post(
     '/v1/reconciliation/run',
     {
-      config: requires('write'),
+      config: ofPool('write'),
       schema: {
         summary: 'Ask for a reconciliation now',
         tags: ['operations'],
@@ -1058,7 +1061,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/unlisted-tokens',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Tokens sent to the pool that are not allow-listed',
         description: 'Not booked. Events of unlisted tokens can be forged by anyone.',
@@ -1074,7 +1077,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   app.get(
     '/v1/ignored-events',
     {
-      config: requires('read'),
+      config: ofPool('read'),
       schema: {
         summary: 'Latest payments in tokens that are not allow-listed, newest first',
         description:
@@ -1164,9 +1167,36 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     },
     async (request) => {
       const { tenantId } = request.apiKey;
-      const [tenant, cursor, open] = await Promise.all([
+      /** How far what arrives has been read: at its pooled account, or at its customers' own. */
+      const reading = async (pool: boolean) => {
+        if (!pool) {
+          const { rows } = await db.query<{ ledger_seq: string; updated_at: Date }>(
+            'SELECT ledger_seq, updated_at FROM account_watch WHERE id = 1',
+          );
+          return {
+            ledger: Number(rows[0]?.ledger_seq ?? 0),
+            latest_ledger: null,
+            lag: null,
+            latest_closed_at: null,
+            polled_at: rows[0]?.updated_at.toISOString() ?? null,
+            error: null,
+          };
+        }
+        const cursor = await getCursor(db, tenantId, 'main');
+        return {
+          ledger: cursor.ledgerSeq,
+          latest_ledger: cursor.latestLedger,
+          lag:
+            cursor.latestLedger === null
+              ? null
+              : Math.max(0, cursor.latestLedger - cursor.ledgerSeq),
+          latest_closed_at: cursor.latestClosedAt?.toISOString() ?? null,
+          polled_at: cursor.polledAt?.toISOString() ?? null,
+          error: cursor.error,
+        };
+      };
+      const [tenant, open] = await Promise.all([
         getTenant(db, tenantId),
-        getCursor(db, tenantId, 'main'),
         db.query<{ withdrawals: string; suspense: string; webhooks: string; failed: string }>(
           `SELECT
              (SELECT count(*) FROM withdrawals
@@ -1185,17 +1215,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
         tenant: { tenant_id: tenant.id, name: tenant.name, account: tenant.account },
         network_passphrase: options.networkPassphrase,
         withdrawals: present.pauseState(tenant),
-        ingestion: {
-          ledger: cursor.ledgerSeq,
-          latest_ledger: cursor.latestLedger,
-          lag:
-            cursor.latestLedger === null
-              ? null
-              : Math.max(0, cursor.latestLedger - cursor.ledgerSeq),
-          latest_closed_at: cursor.latestClosedAt?.toISOString() ?? null,
-          polled_at: cursor.polledAt?.toISOString() ?? null,
-          error: cursor.error,
-        },
+        ingestion: await reading(hasPool(tenant)),
         open: {
           withdrawals: Number(counts.withdrawals),
           suspense: Number(counts.suspense),

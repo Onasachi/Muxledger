@@ -1,5 +1,9 @@
 # Quickstart
 
+> **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
+> A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
+> [What changed](pooled.md).
+
 From nothing to a deposit, a transfer and a payout on Testnet, with the TypeScript SDK. About ten minutes.
 
 ## What you need

@@ -163,7 +163,7 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
     // Asks customers for their account, for payments and for backup devices; calls off what still
     // waits. What they do is for the signing service to see through.
-    'SELECT ON customer_accounts, passkeys, signing_requests, account_deposits',
+    'SELECT ON customer_accounts, passkeys, signing_requests, account_deposits, account_watch',
     'SELECT (tenant_id, public_key, created_at) ON fee_accounts',
     // Whether the business pays its customers' network fees, or they do: the business's choice.
     'SELECT, INSERT (tenant_id, paid_by), UPDATE (paid_by) ON network_fees',
@@ -225,38 +225,33 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION last_settled_entry(), notice_lineage(bigint), notice_reading(bigint), ' +
       'nothing_to_notice()',
   ],
-  // Makes a business with its pooled account, keys and webhook, for a developer who signed in with
-  // a wallet. What it may change, the database lets it change for businesses that it made only;
-  // it cannot read a webhook secret, nor a payout key, nor anything that says what moves money.
+  // Makes a business with its keys and webhook, for a developer who signed in with a wallet: one
+  // whose customers hold their own accounts, without a pooled account or a payout key. What it
+  // may change, the database lets it change for businesses that it made only; it cannot read a
+  // webhook secret, nor a payout key, nor anything that says what moves money.
   onboarding: [
     START,
     `SELECT (${TENANT}) ON tenants`,
-    'INSERT (id, name, account_c, operator_key_ref, nonce_key) ON tenants',
-    'SELECT ON assets, ledger_accounts, memberships, developers, invitations, sign_in_challenges',
+    'INSERT (id, name, nonce_key) ON tenants',
+    'SELECT ON assets, memberships, developers, invitations, sign_in_challenges',
     'SELECT (id, tenant_id, name, prefix, scopes, created_at, last_used_at, expires_at, ' +
       'revoked_at) ON api_keys',
     'SELECT (id, public_key, created_at) ON operator_keys',
-    'SELECT (tenant_id, stream, cursor, ledger_seq) ON ingest_cursor',
-    'SELECT (tenant_id, token_c) ON unlisted_tokens',
     ALL_SEQUENCES,
-    'INSERT ON developers, sign_in_challenges, memberships, operator_keys',
+    'INSERT ON developers, sign_in_challenges, memberships',
     // Requests from the public form, and the invitations its admins make for them (for one
     // developer each, for a month at most: the database says so).
     'SELECT ON access_requests',
     'INSERT (id, name, email, project, address) ON access_requests',
     'UPDATE (decision, decided_at, decided_by, invitation_id) ON access_requests',
     'INSERT (id, code_hash, note, uses_left, expires_at) ON invitations',
-    'INSERT (tenant_id) ON deposit_id_counters',
-    'INSERT (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at, ' +
-      'unnoticed_by_signer, unnoticed_by_comparer) ON ingest_cursor',
     'INSERT (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger) ON assets',
     'INSERT (id, tenant_id, name, prefix, hash, scopes, expires_at) ON api_keys',
-    ...insert('ledger_accounts', 'audit_log'),
-    'UPDATE (cursor, ledger_seq) ON ingest_cursor',
+    ...insert('audit_log'),
     'UPDATE (uses_left) ON invitations',
     'UPDATE (last_seen_at) ON developers',
     'UPDATE (used_at) ON sign_in_challenges',
-    'DELETE ON unlisted_tokens, sign_in_challenges',
+    'DELETE ON sign_in_challenges',
     'EXECUTE ON FUNCTION hosted_set_webhook(uuid, uuid, boolean, text, bytea, integer)',
     'EXECUTE ON FUNCTION hosted_revoke_api_key(uuid, uuid, uuid)',
   ],

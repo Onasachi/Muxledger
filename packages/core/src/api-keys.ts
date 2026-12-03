@@ -4,6 +4,7 @@ import { sha256 } from './crypto.js';
 import type { Queryable } from './db.js';
 import { LedgerError } from './errors.js';
 import { uuid } from './ids.js';
+import { getTenant, hasPool } from './tenants.js';
 
 export const SCOPES = ['read', 'write', 'withdraw'] as const;
 export type Scope = (typeof SCOPES)[number];
@@ -33,6 +34,14 @@ export async function createApiKey(
 ): Promise<{ id: string; key: string }> {
   if (params.expiresAt && !(params.expiresAt < new Date('9998-12-31'))) {
     throw new LedgerError('invalid_request', 'no key is valid for that long');
+  }
+  // Payouts are out of a pooled account. Without one, there is nothing to pay out of: customers
+  // approve every payment out of their own accounts themselves.
+  if (params.scopes.includes('withdraw') && !hasPool(await getTenant(db, params.tenantId))) {
+    throw new LedgerError(
+      'invalid_request',
+      'withdraw is for paying out of a pooled account, and this business has none: its customers approve their own payments',
+    );
   }
   const key = `mxl_${randomBytes(32).toString('base64url')}`;
   const id = uuid();

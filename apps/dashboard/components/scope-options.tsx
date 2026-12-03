@@ -1,8 +1,42 @@
 /**
- * What each scope of an API key lets it do, in full: what it reads, what it changes, and what it
- * sends away. The API checks the same list (packages/api/src/routes.ts).
+ * What each scope of an API key lets it do, in full, for a business whose customers hold their own
+ * accounts: what it reads, and what it asks of them. The API checks the same list
+ * (packages/api/src/routes.ts). Nothing pays out of their accounts but they themselves.
  */
-const SCOPES = [
+const OWN_SCOPES = [
+  {
+    scope: 'read',
+    summary: 'See everything, change nothing',
+    can: [
+      "Your customers' accounts, what they hold, and what arrived in them",
+      'Payments, and whether your customers approved them',
+      'Your fee account, and who pays the network fees',
+      'The webhooks that were sent, and whether they arrived',
+    ],
+    note: 'For reports, support tools and dashboards.',
+    careful: false,
+    checked: true,
+  },
+  {
+    scope: 'write',
+    summary: 'Ask your customers. Nothing moves without them',
+    can: [
+      'Ask a customer to make an account, or to add a backup device',
+      'Ask a customer to approve a payment out of their account, and call it off while it waits',
+      'Choose who pays the network fees: your fee account, or your customers',
+      'Send a webhook again',
+    ],
+    note: 'Nothing leaves an account unless its customer approves it, but a key with write can ask them for anything, in your name. Keep it on your server, never in an app or a browser.',
+    careful: false,
+    checked: true,
+  },
+] as const;
+
+/**
+ * The same, for a business with a pooled account, made before they were retired: what each scope
+ * reads, what it changes, and what it sends away.
+ */
+const POOLED_SCOPES = [
   {
     scope: 'read',
     summary: 'See everything, change nothing',
@@ -42,11 +76,11 @@ const SCOPES = [
   },
 ] as const;
 
-export function ScopeOptions() {
+export function ScopeOptions({ pooled }: { pooled: boolean }) {
   return (
     <fieldset className="grid gap-2">
       <legend className="mb-1 text-sm font-medium">Scopes: what the key may do</legend>
-      {SCOPES.map((s) => (
+      {(pooled ? POOLED_SCOPES : OWN_SCOPES).map((s) => (
         <label
           key={s.scope}
           className="flex cursor-pointer items-start gap-3 border border-line px-4 py-3 has-[:checked]:border-accent"
@@ -83,8 +117,9 @@ export function ScopeOptions() {
         </label>
       ))}
       <p className="text-sm text-soft">
-        Which to choose: a backend that signs customers up and takes deposits needs read and write.
-        One that pays out as well needs all three. A report needs read alone.
+        {pooled
+          ? 'Which to choose: a backend that signs customers up and takes deposits needs read and write. One that pays out as well needs all three. A report needs read alone.'
+          : 'Which to choose: a backend that signs customers up and asks them for payments needs read and write. A report needs read alone.'}
       </p>
     </fieldset>
   );

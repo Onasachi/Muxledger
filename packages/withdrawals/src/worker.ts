@@ -21,6 +21,8 @@ import {
   NEVER_ARRIVED,
   nothingToNotice,
   noticeGap,
+  type PooledTenant,
+  pooled,
   raiseAlert,
   recordOutcome,
   recordSigned,
@@ -28,7 +30,6 @@ import {
   requestReconciliation,
   sendingStopped,
   spentElsewhere,
-  type Tenant,
   type Withdrawal,
 } from '@muxledger/core';
 import {
@@ -68,7 +69,7 @@ export interface WithdrawalWorkerOptions {
   networkPassphrase: string;
   submitter: Submitter;
   /** The operator key of a tenant. */
-  signerFor(tenant: Tenant): Promise<Ed25519Signer>;
+  signerFor(tenant: PooledTenant): Promise<Ed25519Signer>;
   logger: Logger;
   /**
    * Ledgers a signature stays valid. This is how long a payout that fails on-chain
@@ -242,7 +243,7 @@ export class WithdrawalWorker {
 
   async #start(withdrawal: Withdrawal, signal?: AbortSignal): Promise<void> {
     const { db, logger, rpc, proofRpc = rpc } = this.#o;
-    const tenant = await getTenant(db, withdrawal.tenantId);
+    const tenant = pooled(await getTenant(db, withdrawal.tenantId));
     const stopped = await sendingStopped(db, withdrawal.id);
     if (stopped) {
       return releaseWithdrawal(db, withdrawal.id, stopped === NEVER_ARRIVED ? STOPPED_FOR : 5);
@@ -363,7 +364,7 @@ export class WithdrawalWorker {
    * token: small payouts to anyone, say, and large ones to the treasury only.
    */
   async #permission(
-    tenant: Tenant,
+    tenant: PooledTenant,
     rules: PayoutRule[],
     withdrawal: Withdrawal,
   ): Promise<{ rule: PayoutRule } | { code: string; message: string }> {
@@ -380,7 +381,7 @@ export class WithdrawalWorker {
   }
 
   async #refusedBy(
-    tenant: Tenant,
+    tenant: PooledTenant,
     rule: PayoutRule,
     withdrawal: Withdrawal,
   ): Promise<PayoutRefusal | null> {
@@ -408,7 +409,7 @@ export class WithdrawalWorker {
 
   /** Everything else that can be checked without giving out a signature. */
   async #preflight(
-    tenant: Tenant,
+    tenant: PooledTenant,
     withdrawal: Withdrawal,
   ): Promise<{ code: string; message: string } | 'defer' | null> {
     const { rpc, networkPassphrase } = this.#o;
@@ -445,7 +446,7 @@ export class WithdrawalWorker {
 
   /** Translates Stellar Asset Contract errors. */
   async #explain(
-    tenant: Tenant,
+    tenant: PooledTenant,
     withdrawal: Withdrawal,
     error: SimulationError,
   ): Promise<{ code: string; message: string } | 'defer'> {
@@ -574,7 +575,7 @@ export class WithdrawalWorker {
    */
   async #askTheChain(withdrawal: Withdrawal, attempt: Attempt): Promise<number | 'wait'> {
     const { db, logger } = this.#o;
-    const tenant = await getTenant(db, withdrawal.tenantId);
+    const tenant = pooled(await getTenant(db, withdrawal.tenantId));
     const { spent, ledger, rememberedFor } = await readNonce(
       this.#o.proofRpc ?? this.#o.rpc,
       tenant.account,
@@ -603,7 +604,7 @@ export class WithdrawalWorker {
 
   /** The chain says that a payout was made, and whoever serves the events did not. */
   async #unreported(
-    tenant: Tenant,
+    tenant: PooledTenant,
     withdrawal: Withdrawal,
     { ledger, txHash }: { ledger: number; txHash: string | null },
   ): Promise<void> {
@@ -690,7 +691,7 @@ export class WithdrawalWorker {
   /** A ledger at which the chain had not seen a payout. */
   async #unspentAt(withdrawal: Withdrawal): Promise<number | null> {
     const { db, rpc, proofRpc = rpc } = this.#o;
-    const tenant = await getTenant(db, withdrawal.tenantId);
+    const tenant = pooled(await getTenant(db, withdrawal.tenantId));
     const { spent, ledger } = await readNonce(proofRpc, tenant.account, withdrawal.nonce);
     if (!spent) return ledger;
     // Ingestion has had its chance to see it, if it has got there. Otherwise it will.
@@ -704,7 +705,7 @@ export class WithdrawalWorker {
 
   /** The chain is the source of truth for rules; they are only cached briefly. */
   async #payoutRules(
-    tenant: Tenant,
+    tenant: PooledTenant,
     token: string,
     operator: Uint8Array,
     latestLedger: number,

@@ -1,5 +1,9 @@
 # Operations
 
+> Most of this page is of pooled accounts, which are retired: their books, payouts and reconciliation. A business
+> whose customers hold their own accounts has less to watch: the signing service, its fee account (`fees.low`), and
+> the account watch in the ingestor. [Accounts customers hold](self-custody.md) says what they need.
+
 ## Watch
 
 Metrics are at `/metrics` on `METRICS_PORT`, prefixed `muxledger_`. Rules for Prometheus are in

@@ -540,8 +540,8 @@ describe('the database', () => {
     const pruned: Partial<Record<RoleName, string[]>> = {
       app: ['unlisted_tokens', 'ignored_events', 'access_requests'],
       ingestor: ['ignored_events'],
-      // Of a business it makes (there are none yet), and challenges that ran out long ago.
-      onboarding: ['unlisted_tokens', 'sign_in_challenges'],
+      // Challenges that ran out long ago.
+      onboarding: ['sign_in_challenges'],
     };
     for (const role of roles) {
       for (const table of tables) {
@@ -574,7 +574,8 @@ describe('the database', () => {
       await denied(role, 'INSERT INTO api_keys DEFAULT VALUES');
       await denied(role, `UPDATE api_keys SET scopes = '{withdraw}'`);
       await denied(role, 'UPDATE api_keys SET revoked_at = NULL');
-      await denied(role, 'INSERT INTO tenants DEFAULT VALUES');
+      // Onboarding makes businesses, without a pooled account: onboarding.test.ts says what else.
+      if (role !== 'onboarding') await denied(role, 'INSERT INTO tenants DEFAULT VALUES');
       await denied(role, `UPDATE tenants SET webhook_url = 'https://evil.example/'`);
       await denied(role, `UPDATE tenants SET operator_key_ref = 'local:X'`);
       await denied(role, 'UPDATE tenants SET pause_on_alert = false');

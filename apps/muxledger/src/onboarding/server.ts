@@ -276,14 +276,18 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
       if (!name) throw new LedgerError('invalid_request', 'a business needs a name');
       const made = await options.makeBusiness(request.developer, name);
       request.log.info({ tenant: made.tenantId }, 'business made');
-      return reply
-        .status(201)
-        .send({ ...presentBusiness(made), ...(await details(made.tenantId)) });
+      return reply.status(201).send({
+        ...presentBusiness(made),
+        ...(await details(made.tenantId, made.account !== null)),
+      });
     },
   );
 
-  /** Its assets, and the payout key that the server keeps for it. */
-  const details = async (tenantId: string) => {
+  /**
+   * Its assets, and, for a business made before pooled accounts were retired, what may be paid out
+   * of its pooled account and the payout key that the server keeps for it.
+   */
+  const details = async (tenantId: string, pooledAccount: boolean) => {
     const { rows: assets } = await db.query<{
       code: string;
       issuer: string | null;
@@ -299,7 +303,7 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
     const configured = new Map(options.assets.map((a) => [a.contract, a.limits]));
     return {
       assets: assets.map((a) => {
-        const limits = configured.get(a.contract_c);
+        const limits = pooledAccount ? configured.get(a.contract_c) : undefined;
         return {
           code: a.code,
           issuer: a.issuer,
@@ -323,7 +327,7 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
     const business = (await businessesOf(db, request.developer.id)).find((b) => b.tenantId === id)!;
     return {
       ...presentBusiness(business),
-      ...(await details(id)),
+      ...(await details(id, business.account !== null)),
       webhook_url: (await businessWebhook(db, request.developer.id, id)).url,
     };
   });
@@ -414,9 +418,14 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
     { schema: { params: OfBusiness } },
     async (request) => {
       const expiresAt = new Date(Date.now() + DASHBOARD_KEY_HOURS * 3_600_000);
+      // Payouts, of a business that has a pooled account: one made before they were retired.
+      await assertRuns(db, request.developer.id, request.params.id);
+      const business = (await businessesOf(db, request.developer.id)).find(
+        (b) => b.tenantId === request.params.id,
+      )!;
       const { key } = await createBusinessKey(db, request.developer.id, request.params.id, {
         name: DASHBOARD_KEY_NAME,
-        scopes: ['read', 'write', 'withdraw'],
+        scopes: business.account === null ? ['read', 'write'] : ['read', 'write', 'withdraw'],
         expiresAt,
       });
       return { key, expires_at: expiresAt.toISOString() };

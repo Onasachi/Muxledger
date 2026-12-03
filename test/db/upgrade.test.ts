@@ -22,6 +22,7 @@ import {
   markDelivered,
   migrate,
   owedBy,
+  pooled,
   ROLES,
   recordReconciliation,
   redeliver,
@@ -368,7 +369,7 @@ it('a database from before comes through all migrations with everything it had',
   expect(await db.tx((tx) => bookEvent(tx, acme, usdc!, landed))).toEqual(['settled']);
 
   // Those that had not been signed can be.
-  const books = new Books(db, acme, usdc!);
+  const books = new Books(db, pooled(acme), usdc!);
   books.ledger = 950;
   await run(`UPDATE ingest_cursor SET ledger_seq = 950 WHERE tenant_id = $1`, tenant);
   await books.compared(950);

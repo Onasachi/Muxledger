@@ -21,6 +21,7 @@ import {
   nonceKeyOf,
   noticeGap,
   PROVEN_WITHIN,
+  pooled,
   requestWithdrawal,
   restoreCustomer,
   rewindCursor,
@@ -839,7 +840,7 @@ describe('a business that a database has lost', () => {
         openingLedger: 1_000,
       }),
     );
-    const again = new Books(after.db, await getTenant(after.db, tenant.id), asset);
+    const again = new Books(after.db, pooled(await getTenant(after.db, tenant.id)), asset);
     again.ledger = b.ledger;
     expect(await again.ingest([deposit])).toEqual(['suspense']);
     await after.db.tx((tx) =>

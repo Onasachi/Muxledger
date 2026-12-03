@@ -4,6 +4,7 @@ import type { Queryable, Tx } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
 import { accountId, post } from './ledger.js';
+import { getTenant, hasPool } from './tenants.js';
 
 export interface Asset {
   id: string;
@@ -63,11 +64,22 @@ export async function createAsset(
 ): Promise<Asset> {
   const { tenantId } = params;
   const id = uuid();
+  // Of a pooled account there are books to open, and ingestion that follows it. A business whose
+  // customers hold their own accounts has neither: what they hold is in their accounts.
+  const pool = hasPool(await getTenant(tx, tenantId));
+  if (!pool && params.openingBalance !== 0n) {
+    throw new LedgerError(
+      'invalid_request',
+      'its customers hold their own accounts: there is no pooled balance to open with',
+    );
+  }
   // Ingestion waits until the asset is there, or is done before.
-  await tx.query(
-    `SELECT 1 FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main' FOR UPDATE`,
-    [tenantId],
-  );
+  if (pool) {
+    await tx.query(
+      `SELECT 1 FROM ingest_cursor WHERE tenant_id = $1 AND stream = 'main' FOR UPDATE`,
+      [tenantId],
+    );
+  }
   const { rows } = await tx.query<AssetRow>(
     `INSERT INTO assets (id, tenant_id, contract_c, code, issuer, decimals, opening_ledger)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${COLUMNS}`,
@@ -82,14 +94,36 @@ export async function createAsset(
     ],
   );
 
-  const world = await accountId(tx, { tenantId, assetId: id, kind: 'world' });
-  const suspense = await accountId(tx, { tenantId, assetId: id, kind: 'suspense' });
+  if (pool) await openBooks(tx, id, params);
+  await audit(tx, tenantId, {
+    actor: params.actor ?? 'system',
+    action: 'asset.added',
+    target: id,
+    detail: {
+      code: params.code,
+      contract: params.contract,
+      opening_balance: params.openingBalance.toString(),
+      opening_ledger: params.openingLedger,
+    },
+  });
+  return fromRow(rows[0]!);
+}
+
+/** The books of an asset in a pooled account: what it holds from the start, and where it is read. */
+async function openBooks(
+  tx: Tx,
+  assetId: string,
+  params: { tenantId: string; contract: string; openingBalance: bigint; openingLedger: number },
+): Promise<void> {
+  const { tenantId } = params;
+  const world = await accountId(tx, { tenantId, assetId, kind: 'world' });
+  const suspense = await accountId(tx, { tenantId, assetId, kind: 'suspense' });
   if (params.openingBalance > 0n) {
     await post(tx, {
       tenantId,
       reason: 'opening',
       refType: 'asset',
-      refId: id,
+      refId: assetId,
       ledgerSeq: params.openingLedger,
       legs: [
         { account: world, amount: -params.openingBalance },
@@ -105,24 +139,12 @@ export async function createAsset(
       WHERE tenant_id = $1 AND stream = 'main'
         AND (ledger_seq > $3
              OR NOT EXISTS (SELECT 1 FROM assets WHERE tenant_id = $1 AND id <> $4))`,
-    [tenantId, endOfLedgerCursor(params.openingLedger), params.openingLedger, id],
+    [tenantId, endOfLedgerCursor(params.openingLedger), params.openingLedger, assetId],
   );
   await tx.query('DELETE FROM unlisted_tokens WHERE tenant_id = $1 AND token_c = $2', [
     tenantId,
     params.contract,
   ]);
-  await audit(tx, tenantId, {
-    actor: params.actor ?? 'system',
-    action: 'asset.added',
-    target: id,
-    detail: {
-      code: params.code,
-      contract: params.contract,
-      opening_balance: params.openingBalance.toString(),
-      opening_ledger: params.openingLedger,
-    },
-  });
-  return fromRow(rows[0]!);
 }
 
 export async function listAssets(db: Queryable, tenantId: string): Promise<Asset[]> {

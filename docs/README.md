@@ -1,72 +1,72 @@
 # Introduction
 
-MuxLedger gives every customer of a business their own Stellar deposit address, knows whose money is whose, and pays it
-out safely. It is the back end that a business runs (or has run for it) to hold USDC, XLM and other Stellar assets for
-its customers: it hands out addresses, watches the chain, keeps the books, pays out, and checks all the time that the
-books and the chain agree.
+MuxLedger lets the customers of an app hold their money themselves, on Stellar, while the app still builds payments
+in. Each customer makes an account of their own, with a passkey or their own Stellar wallet, and only they can move
+what is in it. The app's server asks for payments; the customer approves each one on MuxLedger's signing page.
 
 > **Beta, on Testnet.** MuxLedger has not been audited and does not run on Mainnet yet. See
 > [what is left before Mainnet](security.md#before-mainnet).
 
 ## Why it exists
 
-An app that holds money for its customers on Stellar has had three ways to tell their deposits apart:
+An app that holds its customers' money is a custodian: it carries the risk of losing it, the duties that come with
+it, and its customers have to trust it. On Stellar, a customer can hold an account themselves, but an app that wants
+to take payments, pay fees for them and know what arrived has had to build all of that around them.
 
-| Way                     | The trouble                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| An account per customer | Reserves and trustlines for every one of them, and sweeping the money together |
-| One account and a memo  | People forget the memo, and a contract call cannot carry one                   |
-| `M...` muxed addresses  | They exist for classic accounts (`G...`), not for smart accounts               |
-
-Protocol 30 lets a contract address carry a 64-bit ID: a `W...` address. The network puts the ID into the event of the
-payment and leaves the rest to you: handing out IDs, reading every event exactly once, keeping balances, and never
-paying out twice. MuxLedger does that.
+MuxLedger does that part. A passkey is enough to make an account, no seed phrase and no wallet to install; a customer
+who has a wallet can use it instead. The app never touches a key.
 
 ## How it works, in short
 
-![How the money moves: customers pay their W address, the pooled account receives it, MuxLedger books it and pays out](images/architecture.png)
+- Each customer makes **an account of their own** on MuxLedger's signing page: a smart account (`C...`) that only
+  their **passkeys** sign for, or their own **wallet** account (`G...`).
+- **Only they can move what is in it.** No key of the app, of MuxLedger, or of whoever pays the fees can sign for it.
+- Anybody can **pay into** it. MuxLedger tells the app what arrived, and reads what each customer holds from the
+  network.
+- When money is to leave, the app **asks**: the customer sees exactly what, how much and to whom on the signing page,
+  and approves or declines.
+- A customer with a passkey adds a **backup device**, so that losing a phone does not lose their money.
+- The app's **fee account** pays the network fees, or its customers pay their own: the app chooses.
 
-- The business has **one smart account** on Stellar (`C...`), the _pool_. All customers' money is in there.
-- Every customer gets **an address of their own** (`W...`): the pool's address with the customer's number in it.
-  Whatever is sent there arrives in the pool, and the network reports the number along with it. No memo.
-- MuxLedger reads that and **credits the right customer**, a second or two after the network has accepted the payment.
-- Customers **pay each other** inside the books: instantly, for free.
-- When a customer wants their money, the business asks MuxLedger to **pay out** to any Stellar address. Limits on the
-  chain say how much can leave at most, even if the server is stolen.
-- All the time, the books are **compared with the chain**. If they differ, payouts stop until a person has looked.
-
-[How it works](architecture.md) explains each part, and why a payout cannot be made twice.
+[Accounts customers hold](self-custody.md) has every call, link and webhook.
 
 ## Who does what
 
-| Who          | Has                                                 | Does                                                       |
-| ------------ | --------------------------------------------------- | ---------------------------------------------------------- |
-| **Customer** | A login at the business's app, and a `W...` address | Deposits, pays others, asks for payouts, all in that app   |
-| **Business** | An API key and a webhook secret, on its own server  | Calls the API, shows balances, decides who may withdraw    |
-| **Owners**   | Admin keys, offline; for instance any 2 of 3        | Set limits, change keys, move money in an emergency        |
-| **Guardian** | A key that can do one thing                         | Freeze the pool                                            |
-| **Operator** | The MuxLedger server, and its key in a KMS or Vault | Keeps it running. The key can pay out, within limits, only |
+| Who          | Has                                                                     | Does                                                                    |
+| ------------ | ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **Customer** | An account on Stellar, and the passkey or wallet that signs for it      | Makes the account, approves payments, adds a backup device              |
+| **Business** | An API key and a webhook secret, on its own server; a fee account       | Asks customers for accounts and payments; shows what they hold          |
+| **Operator** | The MuxLedger server, the signing page, the sealed keys of fee accounts | Keeps it running, pays fees, keeps accounts alive. Moves nobody's money |
 
 You, as a developer, are usually building the business's side: a few calls from its server, and a webhook handler.
 
 ## Words
 
-| Word               | Meaning                                                                                              |
-| ------------------ | ---------------------------------------------------------------------------------------------------- |
-| **Pooled account** | The smart account (`C...`) that holds everybody's money; the pool, for short                         |
-| **`W...` address** | A customer's deposit address: the pool plus their number. It is not a wallet and has no key          |
-| **Ledger, books**  | The database that says how much of the pool belongs to whom                                          |
-| **Available**      | What a customer can spend: their balance without what is **held** for payouts under way              |
-| **Suspense**       | Money that arrived and belongs to nobody yet, for instance because it was sent to the `C...` address |
-| **Smallest unit**  | Amounts are whole numbers. Stellar assets have 7 decimals: `"250000000"` is 25 USDC                  |
+| Word                | Meaning                                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------------------- |
+| **Passkey account** | A smart account (`C...`) that only the customer's passkeys sign for                                |
+| **Wallet account**  | The customer's own Stellar account (`G...`), connected from their wallet                           |
+| **Signing page**    | Where customers make their account, approve payments and add backup devices                        |
+| **Link**            | A one-time link to the signing page, for one customer and one thing                                |
+| **Payment**         | What the business asks a customer to pay out of their account. Nothing moves until they approve it |
+| **Fee account**     | The business's XLM account that pays network fees. It has no say over any customer's account       |
+| **Smallest unit**   | Amounts are whole numbers. Stellar assets have 7 decimals: `"250000000"` is 25 USDC                |
+
+## Pooled accounts (retired)
+
+Until December 2026, a business kept all its customers' money in one smart account of its own, the _pooled account_,
+and gave each customer a `W...` deposit address into it. Businesses made now have none; those that have one keep it,
+and it works as it did. [Pooled accounts (retired)](pooled.md) describes it, with its [quickstart](quickstart.md),
+[architecture](architecture.md) and guides.
 
 ## Where to go next
 
-| If you want to                             | Read                              |
-| ------------------------------------------ | --------------------------------- |
-| Make a deposit and a payout in ten minutes | [Quickstart](quickstart.md)       |
-| Build it into an app                       | [Guides](guides/README.md)        |
-| Look up a method or an endpoint            | [SDK](sdk.md), [REST API](api.md) |
-| Run MuxLedger yourself                     | [Self-hosting](self-hosting.md)   |
-| Know what can go wrong, and who is trusted | [Security](security.md)           |
-| Work on the code                           | [Contributing](contributing.md)   |
+| If you want to                                    | Read                                             |
+| ------------------------------------------------- | ------------------------------------------------ |
+| Have customers make accounts and approve payments | [Accounts customers hold](self-custody.md)       |
+| Make a business of your own                       | [Your own business](guides/your-own-business.md) |
+| Look up a method or an endpoint                   | [SDK](sdk.md), [REST API](api.md)                |
+| Hear about what happens                           | [Webhooks](guides/webhooks.md)                   |
+| Run MuxLedger yourself                            | [Self-hosting](self-hosting.md)                  |
+| Know what can go wrong, and who is trusted        | [Security](security.md)                          |
+| Work on the code                                  | [Contributing](contributing.md)                  |

@@ -18,7 +18,17 @@ export const metadata: Metadata = { title: 'Business' };
 const DASHBOARD_KEY = 'Dashboard session';
 
 /** The events that most integrations handle; docs/api.md lists them all. */
-const EVENTS = [
+const OWN_EVENTS = [
+  ['account.ready', 'A customer made their account on the signing page.'],
+  ['deposit.received', "Money arrived in a customer's account."],
+  ['payment.confirmed', 'A payment that a customer approved landed on Stellar.'],
+  ['payment.declined', 'A customer declined a payment that you asked for.'],
+  ['payment.failed', "A payment will not happen. The money stays in the customer's account."],
+  ['fees.low', 'Your fee account is running out of XLM, and needs more to pay network fees.'],
+] as const;
+
+/** Of a business with a pooled account, made before they were retired. */
+const POOLED_EVENTS = [
   ['deposit.credited', "A deposit arrived, and was credited to a customer's balance."],
   ['deposit.suspense', 'A deposit arrived that belongs to no customer yet. It waits in suspense.'],
   ['withdrawal.confirmed', 'A payout landed on Stellar.'],
@@ -59,7 +69,8 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
     (k) => k.name !== DASHBOARD_KEY || live(k, now),
   );
   const ownKeys = keys.filter((k) => k.name !== DASHBOARD_KEY && live(k, now));
-  const accountUrl = explorerUrl(Networks.TESTNET, 'contract', business.account);
+  const pool = business.account;
+  const accountUrl = pool && explorerUrl(Networks.TESTNET, 'contract', pool);
   const api = publicApiUrl();
   const hidden = <input type="hidden" name="business" value={id} />;
 
@@ -82,9 +93,9 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
             <Badge tone="plain">Testnet</Badge>
           </div>
           <p className="mt-2 text-soft">
-            One pooled account on Stellar holds the money of all the customers of this business.
-            MuxLedger keeps the books: each customer's balance, every deposit, every transfer and
-            every payout.
+            {pool
+              ? "One pooled account on Stellar holds the money of all the customers of this business. MuxLedger keeps the books: each customer's balance, every deposit, every transfer and every payout."
+              : 'Its customers hold their own accounts on Stellar, and only they can move what is in them. Your backend asks them, on the signing page, and MuxLedger tells your server what happens.'}
           </p>
           <p className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm text-soft">
             <span className="inline-flex items-center gap-2">
@@ -98,7 +109,9 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
             {hidden}
           </ActionForm>
           <p className="max-w-60 text-sm text-soft md:text-right">
-            Its customers, deposits, payouts and reconciliation.
+            {pool
+              ? 'Its customers, deposits, payouts and reconciliation.'
+              : "Its customers' accounts, their payments, and its fees."}
           </p>
         </div>
       </header>
@@ -116,131 +129,222 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
             },
             {
               title: 'Add a webhook',
-              text: 'Your server hears about deposits and payouts as they happen.',
+              text: `Your server hears about deposits and ${pool ? 'payouts' : 'payments'} as they happen.`,
               done: Boolean(business.webhook_url),
             },
-            {
-              title: 'Take a deposit, make a payout',
-              text: (
-                <>
-                  Create a customer, send Testnet XLM or USDC to their deposit address, and pay it
-                  out. The{' '}
-                  <a className="link" href={docsUrl('quickstart')} target="_blank" rel="noreferrer">
-                    Quickstart
-                  </a>{' '}
-                  shows each call.
-                </>
-              ),
-              done: false,
-            },
+            pool === null
+              ? {
+                  title: 'Ask a customer to make an account',
+                  text: (
+                    <>
+                      Your backend asks for one, and sends your customer the link. They make it with
+                      a passkey, or connect their own Stellar wallet. The{' '}
+                      <a
+                        className="link"
+                        href={docsUrl('self-custody')}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        guide
+                      </a>{' '}
+                      shows each call.
+                    </>
+                  ),
+                  done: false,
+                }
+              : {
+                  title: 'Take a deposit, make a payout',
+                  text: (
+                    <>
+                      Create a customer, send Testnet XLM or USDC to their deposit address, and pay
+                      it out. The{' '}
+                      <a
+                        className="link"
+                        href={docsUrl('quickstart')}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Quickstart
+                      </a>{' '}
+                      shows each call.
+                    </>
+                  ),
+                  done: false,
+                },
           ]}
         />
       </section>
 
-      <Panel
-        id="account"
-        title="Pooled account"
-        description="A smart account on Stellar that holds the money of all your customers. Each customer gets a deposit address of their own (W…) that pays into it; MuxLedger's books say whose money is whose. Your wallet owns the account."
-      >
-        <Facts>
-          <Fact
-            label="Account address"
-            help="The contract on Stellar that holds the funds. Anybody can see its balance and its transactions."
+      {pool ? (
+        <>
+          <Panel
+            id="account"
+            title="Pooled account"
+            description="A smart account on Stellar that holds the money of all your customers. Each customer gets a deposit address of their own (W…) that pays into it; MuxLedger's books say whose money is whose. Your wallet owns the account."
           >
-            <CopyLine text={business.account} />
-            {accountUrl && (
-              <a
-                className="link mt-1 block text-sm"
-                href={accountUrl}
-                target="_blank"
-                rel="noreferrer"
+            <Facts>
+              <Fact
+                label="Account address"
+                help="The contract on Stellar that holds the funds. Anybody can see its balance and its transactions."
               >
-                View it on Stellar Expert
-              </a>
-            )}
-          </Fact>
-          <Fact
-            label="Owner"
-            tag={<Badge tone="good">your wallet</Badge>}
-            help="Only this wallet can change the rules of the account: which keys may sign payouts, the payout limits, the guardian. MuxLedger cannot, and neither can an API key."
-          >
-            <Mono text={developer.address} />
-          </Fact>
-          <Fact
-            label="Guardian"
-            tag={<Badge tone="good">your wallet</Badge>}
-            help="Can freeze the account in an emergency, for example if a key was stolen. While it is frozen, no money leaves it, until the owner unfreezes it."
-          >
-            <Mono text={developer.address} />
-          </Fact>
-          <Fact
-            label="Payout key"
-            tag={<Badge tone="plain">held by MuxLedger</Badge>}
-            help="Signs the payouts that your API keys ask for. The account accepts its signature only for payouts within the limits below, and it cannot change any rule. It belongs to this business alone, and your wallet can take it out of the account at any time."
-          >
-            {business.payout_key ? <Mono text={business.payout_key} /> : 'None'}
-          </Fact>
-        </Facts>
-      </Panel>
+                <CopyLine text={pool} />
+                {accountUrl && (
+                  <a
+                    className="link mt-1 block text-sm"
+                    href={accountUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    View it on Stellar Expert
+                  </a>
+                )}
+              </Fact>
+              <Fact
+                label="Owner"
+                tag={<Badge tone="good">your wallet</Badge>}
+                help="Only this wallet can change the rules of the account: which keys may sign payouts, the payout limits, the guardian. MuxLedger cannot, and neither can an API key."
+              >
+                <Mono text={developer.address} />
+              </Fact>
+              <Fact
+                label="Guardian"
+                tag={<Badge tone="good">your wallet</Badge>}
+                help="Can freeze the account in an emergency, for example if a key was stolen. While it is frozen, no money leaves it, until the owner unfreezes it."
+              >
+                <Mono text={developer.address} />
+              </Fact>
+              <Fact
+                label="Payout key"
+                tag={<Badge tone="plain">held by MuxLedger</Badge>}
+                help="Signs the payouts that your API keys ask for. The account accepts its signature only for payouts within the limits below, and it cannot change any rule. It belongs to this business alone, and your wallet can take it out of the account at any time."
+              >
+                {business.payout_key ? <Mono text={business.payout_key} /> : 'None'}
+              </Fact>
+            </Facts>
+          </Panel>
 
-      <Panel
-        id="limits"
-        title="Assets and payout limits"
-        description="The assets that this account accepts, and the most that may leave it. The account enforces the limits on Stellar itself: a payout above them fails, whoever asks for it, even with a stolen key."
-        footer="Changing a limit takes a signature of your wallet, as the owner. The dashboard cannot ask for one yet."
-      >
-        <Table
-          rows={business.assets}
-          rowKey={(a) => a.contract}
-          empty="No assets."
-          columns={[
-            {
-              head: 'Asset',
-              cell: (a) => (
-                <div className="grid gap-0.5">
-                  <span className="font-medium">{a.code}</span>
-                  {!a.issuer && <span className="text-sm text-soft">Stellar's own currency</span>}
-                </div>
-              ),
-            },
-            {
-              head: 'Issued by',
-              cell: (a) =>
-                a.issuer ? <Mono text={a.issuer} /> : <span className="text-soft">—</span>,
-            },
-            {
-              head: 'Largest payout',
-              align: 'right',
-              cell: (a) =>
-                a.payout_limits ? (
-                  <span className="font-mono">
-                    {formatAmount(a.payout_limits.per_payout, 7)} {a.code}
-                  </span>
-                ) : (
-                  '—'
-                ),
-            },
-            {
-              head: 'Most in all',
-              align: 'right',
-              cell: (a) =>
-                a.payout_limits ? (
-                  <span className="font-mono">
-                    {formatAmount(a.payout_limits.per_window, 7)} {a.code}
-                    <span className="block text-sm text-soft">
-                      in any {period(a.payout_limits.window_seconds)}
-                    </span>
-                  </span>
-                ) : (
-                  '—'
-                ),
-            },
-          ]}
-        />
-        <p className="mt-3 text-sm text-soft">
-          Other assets sent to the account stay there, recorded, but are credited to nobody.
-        </p>
-      </Panel>
+          <Panel
+            id="limits"
+            title="Assets and payout limits"
+            description="The assets that this account accepts, and the most that may leave it. The account enforces the limits on Stellar itself: a payout above them fails, whoever asks for it, even with a stolen key."
+            footer="Changing a limit takes a signature of your wallet, as the owner. The dashboard cannot ask for one yet."
+          >
+            <Table
+              rows={business.assets}
+              rowKey={(a) => a.contract}
+              empty="No assets."
+              columns={[
+                {
+                  head: 'Asset',
+                  cell: (a) => (
+                    <div className="grid gap-0.5">
+                      <span className="font-medium">{a.code}</span>
+                      {!a.issuer && (
+                        <span className="text-sm text-soft">Stellar's own currency</span>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  head: 'Issued by',
+                  cell: (a) =>
+                    a.issuer ? <Mono text={a.issuer} /> : <span className="text-soft">—</span>,
+                },
+                {
+                  head: 'Largest payout',
+                  align: 'right',
+                  cell: (a) =>
+                    a.payout_limits ? (
+                      <span className="font-mono">
+                        {formatAmount(a.payout_limits.per_payout, 7)} {a.code}
+                      </span>
+                    ) : (
+                      '—'
+                    ),
+                },
+                {
+                  head: 'Most in all',
+                  align: 'right',
+                  cell: (a) =>
+                    a.payout_limits ? (
+                      <span className="font-mono">
+                        {formatAmount(a.payout_limits.per_window, 7)} {a.code}
+                        <span className="block text-sm text-soft">
+                          in any {period(a.payout_limits.window_seconds)}
+                        </span>
+                      </span>
+                    ) : (
+                      '—'
+                    ),
+                },
+              ]}
+            />
+            <p className="mt-3 text-sm text-soft">
+              Other assets sent to the account stay there, recorded, but are credited to nobody.
+            </p>
+          </Panel>
+        </>
+      ) : (
+        <>
+          <Panel
+            id="accounts"
+            title="Your customers' accounts"
+            description="Each customer makes an account of their own on the signing page: with a passkey, as a smart account that only their passkeys sign for, or by connecting their own Stellar wallet. Anybody can pay into it."
+          >
+            <Facts>
+              <Fact
+                label="Who can move the money"
+                tag={<Badge tone="good">your customer alone</Badge>}
+                help="Every payment out of a customer's account is one that they approved on the signing page. Your API keys can ask; they cannot take. Neither can MuxLedger."
+              >
+                <span className="text-sm">The customer whose account it is</span>
+              </Fact>
+              <Fact
+                label="If a customer loses their device"
+                help="A customer with a passkey adds a backup device, on the signing page. Your backend asks for the link; nobody else can add one."
+              >
+                <span className="text-sm">Their backup device</span>
+              </Fact>
+              <Fact
+                label="Network fees"
+                help="Every transaction on Stellar pays a small fee, in XLM. Your fee account pays it, or your customers pay their own: you choose on the Fees page of the dashboard."
+              >
+                <span className="text-sm">Your fee account, or your customers</span>
+              </Fact>
+            </Facts>
+          </Panel>
+
+          <Panel
+            id="assets"
+            title="Assets"
+            description="What your customers' accounts can hold and pay with here. MuxLedger tells your server when one of these arrives in an account."
+          >
+            <Table
+              rows={business.assets}
+              rowKey={(a) => a.contract}
+              empty="No assets."
+              columns={[
+                {
+                  head: 'Asset',
+                  cell: (a) => (
+                    <div className="grid gap-0.5">
+                      <span className="font-medium">{a.code}</span>
+                      {!a.issuer && (
+                        <span className="text-sm text-soft">Stellar's own currency</span>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  head: 'Issued by',
+                  cell: (a) =>
+                    a.issuer ? <Mono text={a.issuer} /> : <span className="text-soft">—</span>,
+                },
+              ]}
+            />
+          </Panel>
+        </>
+      )}
 
       <Panel
         id="keys"
@@ -332,7 +436,7 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
                 What uses the key, so that you know which one to revoke.
               </span>
             </label>
-            <ScopeOptions />
+            <ScopeOptions pooled={pool !== null} />
             <label className="grid gap-1.5 text-sm font-medium" htmlFor="expires_in_days">
               Expires after, in days (optional)
               <input
@@ -401,7 +505,7 @@ export default async function BusinessPage({ params }: { params: Promise<{ id: s
             help="What your server hears about. There are a few more, rarer ones."
           >
             <ul className="grid gap-1.5">
-              {EVENTS.map(([event, meaning]) => (
+              {(pool ? POOLED_EVENTS : OWN_EVENTS).map(([event, meaning]) => (
                 <li
                   key={event}
                   className="grid gap-0.5 sm:grid-cols-[13rem_minmax(0,1fr)] sm:gap-4"

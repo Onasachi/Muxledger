@@ -1,3 +1,4 @@
+import { MuxLedgerError } from '@muxledger/sdk';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { Refresh } from '@/components/refresh';
@@ -15,11 +16,157 @@ import {
   TxLink,
 } from '@/components/ui';
 import { api, assets, status } from '@/lib/api';
-import { ago, shorten } from '@/lib/format';
+import { ago, formatAmount, shorten } from '@/lib/format';
 
 export const metadata: Metadata = { title: 'Overview' };
 
 export default async function Overview() {
+  const { tenant } = await status();
+  return tenant.account ? <PooledOverview /> : <OwnOverview />;
+}
+
+/** Of a business whose customers hold their own accounts: what is in them is theirs alone. */
+async function OwnOverview() {
+  const mux = await api();
+  // Without a signing page, this server offers no such accounts (503); a fee account is made
+  // within a minute of the business (404 until then).
+  const none = (error: unknown) => {
+    if (error instanceof MuxLedgerError && (error.status === 503 || error.status === 404)) {
+      return null;
+    }
+    throw error;
+  };
+  const [state, list, accounts, payments, fees] = await Promise.all([
+    status(),
+    assets(),
+    mux.accounts.list({ limit: 100 }).catch(none),
+    mux.payments.list({ limit: 50 }).catch(none),
+    mux.feeAccount.get().catch(none),
+  ]);
+  const ready = accounts?.data.filter((a) => a.status === 'ready').length ?? 0;
+  const waiting = payments?.data.filter((p) => p.status === 'waiting').length ?? 0;
+  const polled = state.ingestion.polled_at;
+  const quiet = polled === null || Date.now() - Date.parse(polled) > 120_000;
+  const decimalsOf = (contract: string) =>
+    list.find((a) => a.asset_contract === contract)?.decimals ?? 0;
+
+  return (
+    <Page
+      title="Overview"
+      intro="Your customers hold their own accounts, and only they can move what is in them. You ask for a payment; they approve or decline it on the signing page."
+    >
+      <Refresh seconds={10} />
+
+      {accounts === null && (
+        <Banner tone="warn" title="This server offers no such accounts">
+          It has no signing page (SIGNING_PAGE_URL). See docs/self-custody.md.
+        </Banner>
+      )}
+
+      <Figures>
+        <Figure
+          label="Customer accounts"
+          note={
+            <Link className="link" href="/accounts">
+              {ready} ready
+            </Link>
+          }
+        >
+          {accounts?.data.length ?? 0}
+          {accounts?.next_cursor ? '+' : ''}
+        </Figure>
+        <Figure
+          label="Waiting for customers"
+          note={payments?.next_cursor ? 'of the latest 50 payments' : 'payments to approve'}
+        >
+          {waiting}
+        </Figure>
+        <Figure
+          label="Fee account"
+          note={
+            fees === null
+              ? 'being made'
+              : fees.paid_by === 'customer'
+                ? 'your customers pay their own fees'
+                : 'pays your customers’ network fees'
+          }
+        >
+          {fees === null ? '–' : `${formatAmount(fees.balance, 7)} XLM`}
+        </Figure>
+        <Figure label="Deposits" note={`ledger ${state.ingestion.ledger.toLocaleString('en-US')}`}>
+          {quiet ? (
+            <Badge tone="warn">not read since {polled ? ago(polled) : 'ever'}</Badge>
+          ) : (
+            <Badge tone="good">live</Badge>
+          )}
+        </Figure>
+      </Figures>
+
+      <Section title="Latest payments">
+        <Table
+          rows={payments?.data.slice(0, 8) ?? []}
+          rowKey={(p) => p.payment_id}
+          empty="None yet. Ask for one on the page of an account."
+          columns={[
+            { head: 'Asked', cell: (p) => ago(p.created_at) },
+            {
+              head: 'From',
+              cell: (p) => (
+                <Link className="link" href={`/accounts/${p.account_id}`}>
+                  {p.external_ref}
+                </Link>
+              ),
+            },
+            {
+              head: 'Amount',
+              align: 'right',
+              cell: (p) => (
+                <Amount units={p.amount} decimals={decimalsOf(p.asset_contract)} asset={p.asset} />
+              ),
+            },
+            { head: 'Status', cell: (p) => <Status value={p.status} /> },
+            {
+              head: 'Transaction',
+              cell: (p) =>
+                p.tx_hash ? (
+                  <TxLink hash={p.tx_hash} passphrase={state.network_passphrase} />
+                ) : (
+                  <span className="text-soft">–</span>
+                ),
+            },
+          ]}
+        />
+      </Section>
+
+      <Section title="What your customers can hold">
+        <Table
+          rows={list}
+          rowKey={(a) => a.asset_id}
+          empty="No assets are listed yet."
+          columns={[
+            {
+              head: 'Asset',
+              cell: (a) => (
+                <>
+                  <span className="font-semibold">{a.asset}</span>{' '}
+                  {!a.enabled && <Badge tone="warn">disabled</Badge>}
+                </>
+              ),
+            },
+            {
+              head: 'Issuer',
+              cell: (a) => (a.issuer ? <Mono text={a.issuer} /> : 'native'),
+            },
+            { head: 'Contract', cell: (a) => <Mono text={a.asset_contract} /> },
+          ]}
+        />
+      </Section>
+    </Page>
+  );
+}
+
+/** Of a business with a pooled account, made before they were retired. */
+async function PooledOverview() {
   const mux = await api();
   const [state, list, reconciliation, recent, unlisted, ignored] = await Promise.all([
     status(),

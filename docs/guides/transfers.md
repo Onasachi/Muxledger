@@ -1,5 +1,9 @@
 # Transfers
 
+> **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
+> A business made now has none: its customers hold their own accounts ([Accounts customers hold](../self-custody.md)).
+> [What changed](../pooled.md).
+
 A transfer moves money from one customer to another inside the books: instantly, for free, and without a transaction on
 the chain. It is how customers pay each other, how a shop is paid, how a game pays out a prize, or how a salary is booked.
 

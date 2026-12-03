@@ -3,13 +3,14 @@ import type { Metadata } from 'next';
 import { ActionForm } from '@/components/action-form';
 import { Refresh } from '@/components/refresh';
 import { Amount, Banner, Mono, Page, Section, Status, Table } from '@/components/ui';
-import { api, assets } from '@/lib/api';
+import { api, assets, pooledOnly } from '@/lib/api';
 import { formatTime } from '@/lib/format';
 import { reconcileNow } from '../actions';
 
 export const metadata: Metadata = { title: 'Reconciliation' };
 
 export default async function Reconciliation() {
+  await pooledOnly();
   const mux = await api();
   const [latest, history, mismatches, list] = await Promise.all([
     mux.reconciliation.latest(),

@@ -9,6 +9,7 @@ import {
   createAsset,
   createBusinessKey,
   createCustomer,
+  createCustomerAccount,
   createInvitation,
   createTenant,
   type Database,
@@ -17,6 +18,7 @@ import {
   developerActor,
   finishSignIn,
   forgetAccessRequest,
+  hasPool,
   listAccessRequests,
   listInvitations,
   openOperatorKey,
@@ -68,22 +70,14 @@ async function newDeveloper(): Promise<Developer> {
   return (await signIn(Keypair.random(), code)).developer;
 }
 
-/** What the onboarding service does: one transaction, as its own role. */
+/**
+ * What the onboarding service does: one transaction, as its own role. Its customers hold their own
+ * accounts: no pooled account, no payout key.
+ */
 async function hostedBusiness(developer: Developer, name = 'Shop'): Promise<Tenant> {
-  const operator = Keypair.random();
   const actor = developerActor(developer.id);
   return onboarding.tx(async (tx) => {
-    const { ref } = await storeOperatorKey(tx, sealBox, {
-      publicKey: operator.publicKey(),
-      secret: operator.secret(),
-    });
-    const tenant = await createTenant(tx, {
-      name,
-      account: contract(),
-      operatorKeyRef: ref,
-      startLedger: 1_000,
-      actor,
-    });
+    const tenant = await createTenant(tx, { name, startLedger: 1_000, actor });
     for (const code of ['XLM', 'USDC']) {
       await createAsset(tx, {
         tenantId: tenant.id,
@@ -96,6 +90,28 @@ async function hostedBusiness(developer: Developer, name = 'Shop'): Promise<Tena
         actor,
       });
     }
+    await addMembership(tx, developer.id, tenant.id);
+    return tenant;
+  });
+}
+
+/**
+ * A business that onboarding made before pooled accounts were retired, with one and a payout key
+ * sealed for it: there are such, and they keep working. (Onboarding cannot make one now.)
+ */
+async function formerBusiness(developer: Developer, name = 'Former shop'): Promise<Tenant> {
+  const operator = Keypair.random();
+  return db.tx(async (tx) => {
+    const { ref } = await storeOperatorKey(tx, sealBox, {
+      publicKey: operator.publicKey(),
+      secret: operator.secret(),
+    });
+    const tenant = await createTenant(tx, {
+      name,
+      account: contract(),
+      operatorKeyRef: ref,
+      startLedger: 1_000,
+    });
     await addMembership(tx, developer.id, tenant.id);
     return tenant;
   });
@@ -207,9 +223,16 @@ describe('businesses made for developers', () => {
     expect((await businessesOf(onboarding, ada.id)).map((b) => b.name)).toEqual(['Ada shop']);
     expect(await businessesOf(onboarding, bola.id)).toEqual([]);
 
+    // Nothing is paid out of a pooled account that it has not: its customers approve payments.
+    await expect(
+      createBusinessKey(onboarding, ada.id, shop.id, {
+        name: 'payouts',
+        scopes: ['read', 'withdraw'],
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
     const { key } = await createBusinessKey(onboarding, ada.id, shop.id, {
       name: 'backend',
-      scopes: ['read', 'write', 'withdraw'],
+      scopes: ['read', 'write'],
     });
     expect(await authenticate(as('api'), key)).toMatchObject({ tenantId: shop.id });
     const keys = await businessKeys(onboarding, ada.id, shop.id);
@@ -260,9 +283,9 @@ describe('businesses made for developers', () => {
     ).toBe('42501');
   });
 
-  it('seals the payout key, so that onboarding cannot read it back and payouts can', async () => {
+  it('kept the payout keys of businesses made before sealed: payouts open them, onboarding cannot', async () => {
     const ada = await newDeveloper();
-    const shop = await hostedBusiness(ada);
+    const shop = await formerBusiness(ada);
     const id = shop.operatorKeyRef!.replace(/^sealed:/, '');
     expect(await code(onboarding.query('SELECT sealed FROM operator_keys'))).toBe('42501');
     const opened = await openOperatorKey(as('withdrawals'), sealBox, id);
@@ -272,8 +295,8 @@ describe('businesses made for developers', () => {
     ).rejects.toThrow();
   });
 
-  it('signs payouts of a business made here with its own key, but not on Mainnet', async () => {
-    const shop = await hostedBusiness(await newDeveloper());
+  it('signs payouts of a business made here before with its own key, but not on Mainnet', async () => {
+    const shop = await formerBusiness(await newDeveloper());
     const ref = shop.operatorKeyRef!;
     const env = { OPERATOR_SEAL_KEY: '22'.repeat(32) };
     const signer = await resolveSigner(ref, Networks.TESTNET, env, as('withdrawals'));
@@ -325,6 +348,7 @@ describe('businesses made for developers', () => {
     const ada = await newDeveloper();
     const other = await byHand();
     const shop = await hostedBusiness(ada);
+    const former = await formerBusiness(ada);
     const denied = (sql: string, values: unknown[] = []) =>
       code(onboarding.tx((tx) => tx.query(sql, values)));
 
@@ -354,7 +378,7 @@ describe('businesses made for developers', () => {
     ).toBe('42501');
     expect(
       await denied(`UPDATE ingest_cursor SET ledger_seq = ledger_seq + 1000 WHERE tenant_id = $1`, [
-        shop.id,
+        former.id,
       ]),
     ).toBe('42501');
     expect(
@@ -394,7 +418,7 @@ describe('businesses made for developers', () => {
           createTenant(tx, {
             name: 'Sneaky',
             account: contract(),
-            operatorKeyRef: shop.operatorKeyRef!,
+            operatorKeyRef: former.operatorKeyRef!,
             startLedger: 1_000,
             actor: developerActor(ada.id),
           }),
@@ -446,7 +470,7 @@ describe('businesses made for developers', () => {
 
   it('does not take a business that somebody runs for one that it is making', async () => {
     const ada = await newDeveloper();
-    const shop = await hostedBusiness(ada);
+    const shop = await formerBusiness(ada);
     // Setting its webhook writes its row in this transaction: that does not make it new.
     const after = (sql: string, values: unknown[]) =>
       code(
@@ -481,26 +505,50 @@ describe('businesses made for developers', () => {
     ).toBe('done'); // (what it says is about a business that it runs: that, it may say)
   });
 
-  it('gives each business a payout key of its own, and webhooks over https only', async () => {
+  it('makes businesses without a pooled account or a payout key, and webhooks over https only', async () => {
     const ada = await newDeveloper();
     const shop = await hostedBusiness(ada);
-    const twice = onboarding.tx(async (tx) => {
-      const operator = Keypair.random();
-      const { ref } = await storeOperatorKey(tx, sealBox, {
-        publicKey: operator.publicKey(),
-        secret: operator.secret(),
-      });
-      for (const name of ['One', 'Two']) {
-        await createTenant(tx, {
-          name,
-          account: contract(),
-          operatorKeyRef: ref,
-          startLedger: 1_000,
-          actor: developerActor(ada.id),
-        });
-      }
-    });
-    expect(await code(twice)).toBe('23505');
+    expect(shop).toMatchObject({ account: null, operatorKeyRef: null });
+    expect(hasPool(shop)).toBe(false);
+    // Nothing of a pooled account: no deposit IDs, nothing to read.
+    for (const table of ['deposit_id_counters', 'ingest_cursor']) {
+      const { rowCount } = await owner.query(`SELECT 1 FROM ${table} WHERE tenant_id = $1`, [
+        shop.id,
+      ]);
+      expect(rowCount, table).toBe(0);
+    }
+    // A pooled account, or a payout key, onboarding makes no more.
+    const operator = Keypair.random();
+    expect(
+      await code(
+        storeOperatorKey(onboarding, sealBox, {
+          publicKey: operator.publicKey(),
+          secret: operator.secret(),
+        }),
+      ),
+    ).toBe('42501');
+    expect(
+      await code(
+        onboarding.tx((tx) =>
+          createTenant(tx, {
+            name: 'Pooled',
+            account: contract(),
+            startLedger: 1_000,
+            actor: developerActor(ada.id),
+          }),
+        ),
+      ),
+    ).toBe('42501');
+    // Nor does anybody give a business a payout key without a pooled account to pay out of.
+    expect(
+      await code(
+        owner.query(
+          `INSERT INTO tenants (id, name, operator_key_ref, nonce_key)
+           VALUES (gen_random_uuid(), 'Keyed', 'local:X', $1)`,
+          [randomBytes(32)],
+        ),
+      ),
+    ).toBe('23514');
     for (const url of ['http://ada.example/hooks', 'ftp://ada.example', 'https://a@b.example/']) {
       expect(
         await code(setBusinessWebhook(onboarding, webhookBox, ada.id, shop.id, { url })),
@@ -566,8 +614,12 @@ describe('businesses made for developers', () => {
     });
     const found = await authenticate(as('api'), key);
     expect(found).toMatchObject({ tenantId: shop.id, scopes: ['read', 'write'] });
-    const customer = await as('api').tx((tx) => createCustomer(tx, shop.id, 'order-1'));
-    expect(customer.address).toMatch(/^W/);
+    // Accounts that its customers hold, and no pooled customers.
+    const account = await as('api').tx((tx) => createCustomerAccount(tx, shop.id, 'order-1'));
+    expect(account).toMatchObject({ externalRef: 'order-1', kind: null });
+    expect(await code(as('api').tx((tx) => createCustomer(tx, shop.id, 'order-1')))).toBe(
+      'no_pooled_account',
+    );
   });
 });
 

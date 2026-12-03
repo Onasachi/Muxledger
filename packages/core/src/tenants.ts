@@ -11,8 +11,11 @@ import { enqueue } from './outbox.js';
 export interface Tenant {
   id: string;
   name: string;
-  /** Pooled smart account. */
-  account: string;
+  /**
+   * Pooled smart account: of a business made before it was retired. Null for one whose customers
+   * hold their own accounts, which is every business made since.
+   */
+  account: string | null;
   operatorKeyRef: string | null;
   webhookUrl: string | null;
   pauseOnAlert: boolean;
@@ -27,7 +30,7 @@ const COLUMNS = `id, name, account_c, operator_key_ref, webhook_url, pause_on_al
 interface TenantRow {
   id: string;
   name: string;
-  account_c: string;
+  account_c: string | null;
   operator_key_ref: string | null;
   webhook_url: string | null;
   pause_on_alert: boolean;
@@ -55,7 +58,8 @@ export async function createTenant(
   tx: Tx,
   params: {
     name: string;
-    account: string;
+    /** A pooled account, as businesses had before it was retired; none, for one made now. */
+    account?: string | null;
     operatorKeyRef?: string;
     startLedger: number;
     /** Those it had, if this database has lost it. */
@@ -64,8 +68,15 @@ export async function createTenant(
     actor?: Actor;
   },
 ): Promise<Tenant> {
-  if (!isContract(params.account)) {
+  const account = params.account ?? null;
+  if (account !== null && !isContract(account)) {
     throw new LedgerError('invalid_request', 'account must be a C... contract address');
+  }
+  if (account === null && params.operatorKeyRef) {
+    throw new LedgerError(
+      'invalid_request',
+      'without a pooled account there is nothing to pay out',
+    );
   }
   const { nonceKey = randomBytes(NONCE_KEY_BYTES) } = params;
   if (nonceKey.length !== NONCE_KEY_BYTES) {
@@ -75,20 +86,29 @@ export async function createTenant(
   if (!isUuid(id)) throw new LedgerError('invalid_request', 'not the ID of a business');
   const { rowCount: taken } = await tx.query('SELECT 1 FROM tenants WHERE id = $1', [id]);
   if (taken) throw new LedgerError('invalid_request', 'there is a business with this ID');
-  const { rows } = await tx.query<TenantRow>(
-    `INSERT INTO tenants (id, name, account_c, operator_key_ref, nonce_key)
-     VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
-    [id, params.name, params.account, params.operatorKeyRef ?? null, nonceKey],
-  );
+  // Without a pooled account, its columns are not named at all: onboarding may not write them.
+  const { rows } =
+    account === null
+      ? await tx.query<TenantRow>(
+          `INSERT INTO tenants (id, name, nonce_key) VALUES ($1, $2, $3) RETURNING ${COLUMNS}`,
+          [id, params.name, nonceKey],
+        )
+      : await tx.query<TenantRow>(
+          `INSERT INTO tenants (id, name, account_c, operator_key_ref, nonce_key)
+           VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
+          [id, params.name, account, params.operatorKeyRef ?? null, nonceKey],
+        );
   await audit(tx, id, {
     actor: params.actor ?? 'system',
     action: 'tenant.created',
     detail: {
-      account: params.account,
+      account,
       nonce_key: params.nonceKey ? 'given' : 'new',
       ...(params.id !== undefined && { id: 'given' }),
     },
   });
+  // What only a pooled account needs: deposit IDs, and the reading of what moves it.
+  if (account === null) return fromRow(rows[0]!);
   await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
   for (const stream of ['main', 'unlisted']) {
     // If it was there before, something may have been signed that this database does not know of.
@@ -360,4 +380,22 @@ export async function raiseAlert(
   }
   const data = { ...alert.data, withdrawals_paused: paused };
   await enqueue(tx, tenantId, alert.type, data, alert.subject);
+}
+
+/** A business that has a pooled account (made before it was retired), with it. */
+export type PooledTenant = Tenant & { account: string };
+
+export function hasPool(tenant: Tenant): tenant is PooledTenant {
+  return tenant.account !== null;
+}
+
+/** For what only a pooled account does: refused for a business whose customers hold their own. */
+export function pooled(tenant: Tenant): PooledTenant {
+  if (!hasPool(tenant)) {
+    throw new LedgerError(
+      'no_pooled_account',
+      'this business has no pooled account: its customers hold their own (/v1/accounts)',
+    );
+  }
+  return tenant;
 }

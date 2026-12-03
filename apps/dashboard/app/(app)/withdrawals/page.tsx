@@ -3,7 +3,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { ActionForm } from '@/components/action-form';
 import { Amount, Mono, Page, Pager, Section, Status, Table, TxLink } from '@/components/ui';
-import { api, decimals, status } from '@/lib/api';
+import { api, decimals, pooledOnly, status } from '@/lib/api';
 import { formatTime } from '@/lib/format';
 import { pauseWithdrawals, resumeWithdrawals } from '../actions';
 
@@ -16,6 +16,7 @@ export default async function Withdrawals({
 }: {
   searchParams: Promise<{ status?: string; cursor?: string }>;
 }) {
+  await pooledOnly();
   const { status: filter = 'all', cursor } = await searchParams;
   const mux = await api();
   const known = FILTERS.includes(filter as never) && filter !== 'all';

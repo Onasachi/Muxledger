@@ -18,6 +18,8 @@ import {
   isBacked,
   ledgerTotalAt,
   type PoolEvent,
+  type PooledTenant,
+  pooled,
   type Queryable,
   recordReconciliation,
   requestWithdrawal,
@@ -65,18 +67,20 @@ export class Books {
 
   constructor(
     readonly db: Database,
-    readonly tenant: Tenant,
+    readonly tenant: PooledTenant,
     readonly asset: Asset,
   ) {}
 
   static async create(db: Database, options: { openingBalance?: bigint } = {}): Promise<Books> {
     const issuer = accountAddress();
     return db.tx(async (tx) => {
-      const tenant = await createTenant(tx, {
-        name: 'Acme',
-        account: contractId(),
-        startLedger: 1_000,
-      });
+      const tenant = pooled(
+        await createTenant(tx, {
+          name: 'Acme',
+          account: contractId(),
+          startLedger: 1_000,
+        }),
+      );
       const asset = await createAsset(tx, {
         tenantId: tenant.id,
         contract: contractId(),

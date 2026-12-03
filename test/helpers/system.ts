@@ -423,7 +423,7 @@ export class System {
             signerFor:
               signerFor ??
               (async (tenant) => {
-                const signer = this.signers.get(tenant.account);
+                const signer = this.signers.get(tenant.account!);
                 if (!signer) throw new Error('no signer');
                 return signer;
               }),

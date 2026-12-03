@@ -176,7 +176,8 @@ export interface Delivery {
 }
 
 export interface Status {
-  tenant: { tenant_id: string; name: string; account: string };
+  /** `account`: the pooled account, of a business made before it was retired; null otherwise. */
+  tenant: { tenant_id: string; name: string; account: string | null };
   network_passphrase: string;
   withdrawals: PauseState;
   ingestion: {

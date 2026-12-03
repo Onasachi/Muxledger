@@ -1,5 +1,9 @@
 # Customers and balances
 
+> **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
+> A business made now has none: its customers hold their own accounts ([Accounts customers hold](../self-custody.md)).
+> [What changed](../pooled.md).
+
 A customer is someone who uses your app, as MuxLedger knows them: an ID, your reference for them, and a `W...` address.
 
 ## Create one when someone signs up

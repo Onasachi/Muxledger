@@ -5,7 +5,7 @@ import { Panel } from '@/components/console';
 import { Badge, Mono, Table } from '@/components/ui';
 import { docsUrl } from '@/lib/docs';
 import { formatTime } from '@/lib/format';
-import { asDeveloper } from '@/lib/onboarding';
+import { asDeveloper, type Business } from '@/lib/onboarding';
 import { createBusiness } from './actions';
 
 export const metadata: Metadata = { title: 'Your businesses' };
@@ -13,26 +13,26 @@ export const metadata: Metadata = { title: 'Your businesses' };
 /** What there is to know before the first call. */
 const CONCEPTS = [
   [
-    'Pooled account',
-    'One account on Stellar holds the money of all the customers of a business. Your wallet owns it, and only your wallet can change its rules.',
+    'Accounts your customers hold',
+    'Each customer makes an account of their own on Stellar: with a passkey on the signing page, or by connecting their own wallet. Only they can move what is in it. Not you, and not MuxLedger.',
   ],
   [
-    'Customers',
-    'Your backend makes a customer for each of your users. Each gets a deposit address of their own (W…) that pays into the pooled account, and never changes.',
+    'Asking, not taking',
+    "Your backend asks for a payment out of a customer's account. The customer approves or declines it on the signing page. Nothing leaves without them.",
   ],
   [
-    'Books',
-    "MuxLedger credits every deposit to its customer's balance, moves balances between customers when you say so, and checks its books against Stellar all the time.",
+    'Deposits and balances',
+    "Anybody can pay into a customer's account. MuxLedger tells your server what arrived, and reads what each customer holds from Stellar itself.",
   ],
   [
-    'Payouts',
-    "Your backend asks for a payout from a customer's balance. MuxLedger signs it with the payout key of the business, and the pooled account checks it against its limits before any money leaves.",
+    'Network fees',
+    'Each business has a fee account that pays its customers’ network fees, in XLM. Or your customers pay their own: you choose.',
   ],
   [
     'API keys and scopes',
-    'Your backend calls the API with a key. Its scopes say what it may do: read, write (the books), withdraw (send money out).',
+    'Your backend calls the API with a key. Its scopes say what it may do: read, or write (ask your customers for accounts and payments).',
   ],
-  ['Webhooks', 'Your server hears about every deposit and every payout as it happens.'],
+  ['Webhooks', 'Your server hears about every new account, deposit and payment as it happens.'],
 ] as const;
 
 export default async function Businesses() {
@@ -48,15 +48,15 @@ export default async function Businesses() {
           <Badge tone="plain">Testnet</Badge>
         </div>
         <p className="mt-2 max-w-2xl text-soft">
-          A business is a pooled account on Stellar Testnet, with its own customers, API keys and
-          webhooks. Your wallet owns each one, and MuxLedger keeps its books.
+          A business is your app on Stellar Testnet: its customers, API keys and webhooks. Its
+          customers hold their own accounts. MuxLedger never holds their money, and neither do you.
         </p>
       </header>
 
       <Table
         rows={data}
         rowKey={(b) => b.id}
-        empty="None yet. Make your first one below: it takes about a minute."
+        empty="None yet. Make your first one below."
         columns={[
           {
             head: 'Name',
@@ -66,14 +66,27 @@ export default async function Businesses() {
               </Link>
             ),
           },
-          { head: 'Pooled account', cell: (b) => <Mono text={b.account} /> },
+          // Of businesses made before pooled accounts were retired.
+          ...(data.some((b) => b.account)
+            ? [
+                {
+                  head: 'Pooled account',
+                  cell: (b: Business) =>
+                    b.account ? (
+                      <Mono text={b.account} />
+                    ) : (
+                      <span className="text-soft">none: customers hold their own</span>
+                    ),
+                },
+              ]
+            : []),
           { head: 'Made', cell: (b) => formatTime(b.created_at) },
           {
             head: '',
             align: 'right',
             cell: (b) => (
               <Link className="link text-sm" href={`/businesses/${b.id}`}>
-                Keys, webhooks and limits →
+                Keys and webhooks →
               </Link>
             ),
           },
@@ -83,18 +96,15 @@ export default async function Businesses() {
       <Panel
         id="make"
         title="Make a business"
-        description="About a minute, and nothing to pay: MuxLedger pays the fees on Testnet."
+        description="Nothing to pay: on Testnet, your fee account is funded for you."
       >
         <ol className="grid max-w-prose list-decimal gap-1.5 pl-5 text-sm text-soft">
           <li>
-            A pooled account is deployed on Stellar Testnet. Your wallet is its owner, and its
-            guardian.
+            The business is made, with a fee account of its own that pays the network fees of what
+            your customers do. You can leave those to your customers instead.
           </li>
-          <li>
-            MuxLedger makes a payout key for this business alone. The account accepts its signature
-            only for payouts within limits that the account itself enforces.
-          </li>
-          <li>From then on, the account accepts XLM and USDC, and your backend can use it.</li>
+          <li>Your backend gets an API key, and asks your customers to make their accounts.</li>
+          <li>Their accounts take XLM and USDC, and only they can move what is in them.</li>
         </ol>
         <ActionForm
           action={createBusiness}
@@ -122,16 +132,16 @@ export default async function Businesses() {
       <Panel
         id="concepts"
         title="How MuxLedger works"
-        description="Virtual accounts for Stellar: one account on the chain for a business, and an account in the books for each of its customers."
+        description="Accounts on Stellar that your customers hold themselves, and an API for your backend to ask them for payments."
         footer={
           <>
             More in the{' '}
-            <a className="link" href={docsUrl('architecture')} target="_blank" rel="noreferrer">
-              architecture
+            <a className="link" href={docsUrl('self-custody')} target="_blank" rel="noreferrer">
+              guide to accounts that customers hold
             </a>{' '}
             and the{' '}
-            <a className="link" href={docsUrl('quickstart')} target="_blank" rel="noreferrer">
-              Quickstart
+            <a className="link" href={docsUrl('api')} target="_blank" rel="noreferrer">
+              API reference
             </a>
             .
           </>

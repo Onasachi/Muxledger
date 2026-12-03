@@ -2,6 +2,10 @@
 
 # Architecture
 
+> **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
+> A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
+> [What changed](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md).
+
 ```
                  Business backend                        Dashboard, pay page
                    |         ^                                   |

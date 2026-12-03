@@ -24,7 +24,8 @@ export class OnboardingError extends Error {
 export interface Business {
   id: string;
   name: string;
-  account: string;
+  /** Its pooled account, of a business made before they were retired; null since. */
+  account: string | null;
   created_at: string;
 }
 
@@ -154,9 +155,7 @@ export async function asDeveloper() {
   return {
     address: developer.address,
     businesses: as<{ data: Business[] }>('GET', '/v1/businesses'),
-    // Deploying an account takes a few ledgers.
-    createBusiness: (name: string) =>
-      as<BusinessDetails>('POST', '/v1/businesses', 120_000)({ name }),
+    createBusiness: (name: string) => as<BusinessDetails>('POST', '/v1/businesses')({ name }),
     business: (id: string) => as<BusinessDetails>('GET', business(id))(),
     keys: (id: string) => as<{ data: Key[] }>('GET', `${business(id)}/keys`)(),
     createKey: (id: string, body: { name: string; scopes: string[]; expires_in_days?: number }) =>

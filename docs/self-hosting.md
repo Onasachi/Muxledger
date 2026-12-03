@@ -3,14 +3,17 @@
 ## What you need
 
 - Docker with Compose, on one machine to begin with.
-- A Stellar RPC on Protocol 30. For Mainnet, accounts at two providers.
-- A key in AWS KMS (spec `ECC_NIST_EDWARDS25519`) or in Vault/OpenBao transit (type `ed25519`).
-- The public keys of your admins (`G...`), at least two, better three. The secret keys stay with
-  them.
-- Something that pays network fees: a funded account, or an OpenZeppelin Relayer.
+- A Stellar RPC. Accounts that customers hold run on test networks only, for now.
+- A domain of its own for the signing page, with HTTPS: `https://sign.example.com`. Customers' passkeys belong to
+  it, so it never changes once a customer has used it.
+- A funded Stellar account for the sponsor key, which deploys the contracts that accounts use and keeps them from
+  being archived. On Testnet, friendbot funds it.
 
-Try everything on Testnet first. Nothing below differs on Mainnet except the values. From an empty server to a
-running one with HTTPS, in short: [On one server](vps.md). Without a server of one's own: [On Render](render.md).
+A business with a pooled account, made before December 2026, needs more: see
+[A business with a pooled account](#a-business-with-a-pooled-account-retired).
+
+Try everything on Testnet first. From an empty server to a running one with HTTPS, in short:
+[On one server](vps.md). Without a server of one's own: [On Render](render.md).
 
 ## 1. Configure
 
@@ -20,14 +23,16 @@ sh deploy/setup.sh
 
 This writes `deploy/.env` with fresh secrets; set the network and what else you need. Back up
 `MUXLEDGER_ENCRYPTION_KEY` separately from the database: without it, webhook secrets cannot be read and
-have to be set again.
+have to be set again. For the signing page and its service, set `SIGN_TOKEN`, `SIGN_SPONSOR_SECRET_KEY`,
+`SIGN_SEAL_KEY` and `SIGNING_PAGE_URL` as [Accounts customers hold](self-custody.md#run-it) says, and back up
+`SIGN_SEAL_KEY` apart from the database too: it seals the keys of the fee accounts.
 
 Every variable can be given as `NAME_FILE=/path` instead, for Docker or Kubernetes secrets.
 
 ## 2. Start
 
 ```sh
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml --profile sign up -d --build
 alias muxledger='docker compose -f deploy/docker-compose.yml run --rm cli'
 muxledger doctor
 ```
@@ -48,13 +53,91 @@ Each service gets what it needs and no more:
 | `cli`         | All of this together, and settings                                                  | What the commands need                     | Postgres, RPC             |
 | `dashboard`   | None                                                                                | `DASHBOARD_SECRET`                         | `api`                     |
 | `pay`         | None                                                                                | None                                       | `api`, RPC                |
+| `sign`        | What customers did on the signing page: their accounts, devices and payments        | `SIGN_SPONSOR_SECRET_KEY`, `SIGN_SEAL_KEY` | Postgres, RPC             |
+| `sign-page`   | None                                                                                | `SIGN_TOKEN`                               | `sign`                    |
 
 Postgres has no way out of its network. No service can change or remove an entry of the ledger, or
 switch off the triggers that keep it: it does not have the rights. Whoever takes over the one that reads
 the chain can invent deposits, but the reconciler compares every event with what it reads itself, and
 nothing is paid before. So give the two different providers: `STELLAR_RPC_URL` and `RECONCILE_RPC_URL`.
 
-## 3. Create the operator key
+## 3. Create a business
+
+```sh
+muxledger tenant create --name "Acme"
+muxledger asset add Acme native
+muxledger asset add Acme USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5
+muxledger key create Acme --name backend --scopes read,write
+muxledger webhook set Acme --url https://acme.example/hooks/muxledger
+muxledger doctor
+```
+
+That is the USDC of Testnet. The API key and the webhook secret are shown once. Within a minute, the signing service
+makes the business's fee account, which pays the network fees of what its customers do: `GET /v1/fee-account` says
+its address. On Testnet it gets 10,000 XLM by itself; elsewhere, send it XLM. Its customers make their own accounts
+on the signing page: [Accounts customers hold](self-custody.md).
+
+## 4. Put something in front
+
+API and dashboard listen on loopback. Terminate TLS in a reverse proxy:
+
+```
+api.muxledger.internal {
+    reverse_proxy 127.0.0.1:8080
+}
+muxledger.internal {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+The proxy must pass the original `Host` header, as Caddy does (nginx: `proxy_set_header Host
+$host`); the dashboard refuses forms whose `Origin` is another host. Set `TRUST_PROXY=1` (one proxy), so that
+rate limits see the caller's address. The session cookie requires https;
+`DASHBOARD_INSECURE_COOKIE=true` is for trying things out on your own machine. People sign in to the
+dashboard with an API key, and can do what its scopes allow.
+
+Expose nothing to the internet that does not have to be. The signing page is for customers: it runs on its own,
+on its own domain (`SIGNING_PAGE_URL`), served by `sign-page` on `SIGN_PAGE_BIND`. The pay page of pooled accounts
+runs on its own as well: `docker compose -f deploy/docker-compose.yml --profile pay up -d`, with `PUBLIC_PAY=true`,
+on `PAY_BIND`. Limit its rate in the proxy: every payment costs a few calls to your RPC.
+
+## 5. Try it
+
+```sh
+curl -s http://127.0.0.1:8080/v1/accounts \
+  -H "authorization: Bearer $KEY" -H 'idempotency-key: first' \
+  -H 'content-type: application/json' -d '{"external_ref":"user_1"}'
+```
+
+Open the `set_up.url` in the answer, and make the account with a passkey. Then pay its address. On Testnet, with
+the Stellar CLI:
+
+```sh
+stellar contract invoke --network testnet --source alice --id <token contract> -- \
+  transfer --from alice --to C... --amount 10000000
+```
+
+## Running more than one
+
+Every service can run twice. One ingestor works and the others stand by; workers share the queue.
+The API is stateless, apart from its rate limits, which each process counts for itself. Postgres is the
+one thing that must not fail: use replication, and synchronous commit. A promoted replica that lost
+transactions has forgotten something; see [operations.md](operations.md#the-database-was-restored).
+
+Connect to Postgres directly, not through a pooler that shares sessions between transactions: locks
+and notifications belong to a session. Each process needs up to `DATABASE_POOL_SIZE` connections, and a
+handful more for those.
+
+## A business with a pooled account (retired)
+
+Before December 2026, a business kept its customers' money in a pooled account of its own
+([Pooled accounts](pooled.md)). To keep running one, or to make one again after a database was lost
+([operations.md](operations.md#the-database-was-restored)), it needs, besides the above: an operator key in AWS KMS
+(spec `ECC_NIST_EDWARDS25519`) or in Vault/OpenBao transit (type `ed25519`); the public keys of its admins (`G...`),
+at least two, better three, whose secret keys stay with them; and something that pays the fees of payouts: a funded
+account, or an OpenZeppelin Relayer. For Mainnet, accounts at two RPC providers.
+
+### Create the operator key
 
 In Vault or OpenBao:
 
@@ -81,7 +164,7 @@ muxledger operator show vault:transit/muxledger-operator     # or aws-kms:<key i
 | `aws-kms:<key id or ARN>` | Default AWS credential chain. Permissions: `kms:GetPublicKey`, `kms:Sign`.                                                                                                                     |
 | `local:<ENV_VAR>`         | A seed in the environment. Development only; refused on Mainnet.                                                                                                                               |
 
-## 4. Deploy the pooled account
+### Deploy the pooled account
 
 ```sh
 muxledger account deploy \
@@ -109,7 +192,7 @@ decides who can move the money.
 On Testnet contracts are archived after about a week, unless somebody asks for more:
 `muxledger account extend CACCOUNT...`.
 
-## 5. Create the tenant
+### Create the tenant
 
 ```sh
 muxledger tenant create --name "Acme" --account CACCOUNT... --operator-key vault:transit/muxledger-operator
@@ -133,56 +216,6 @@ added, that amount is booked to suspense as an opening balance; attribute it wit
 | `none`      | No payouts                                                                                                                                                                                     |
 
 After changing `deploy/.env`, apply it with `docker compose -f deploy/docker-compose.yml up -d`.
-
-## 6. Put something in front
-
-API and dashboard listen on loopback. Terminate TLS in a reverse proxy:
-
-```
-api.muxledger.internal {
-    reverse_proxy 127.0.0.1:8080
-}
-muxledger.internal {
-    reverse_proxy 127.0.0.1:3000
-}
-```
-
-The proxy must pass the original `Host` header, as Caddy does (nginx: `proxy_set_header Host
-$host`); the dashboard refuses forms whose `Origin` is another host. Set `TRUST_PROXY=1` (one proxy), so that
-rate limits see the caller's address. The session cookie requires https;
-`DASHBOARD_INSECURE_COOKIE=true` is for trying things out on your own machine. People sign in to the
-dashboard with an API key, and can do what its scopes allow.
-
-Expose nothing to the internet that does not have to be. The pay page is the only thing for strangers,
-so it runs on its own: `docker compose -f deploy/docker-compose.yml --profile pay up -d`, with
-`PUBLIC_PAY=true`, on `PAY_BIND`. Limit its rate in the proxy: every payment costs a few calls to your
-RPC.
-
-## 7. Try it
-
-```sh
-curl -s http://127.0.0.1:8080/v1/customers \
-  -H "authorization: Bearer $KEY" -H 'idempotency-key: first' \
-  -H 'content-type: application/json' -d '{"external_ref":"user_1"}'
-```
-
-Pay the `address_w` in the answer. On Testnet, with the Stellar CLI:
-
-```sh
-stellar contract invoke --network testnet --source alice --id <token contract> -- \
-  transfer --from alice --to W... --amount 10000000
-```
-
-## Running more than one
-
-Every service can run twice. One ingestor works and the others stand by; workers share the queue.
-The API is stateless, apart from its rate limits, which each process counts for itself. Postgres is the
-one thing that must not fail: use replication, and synchronous commit. A promoted replica that lost
-transactions has forgotten something; see [operations.md](operations.md#the-database-was-restored).
-
-Connect to Postgres directly, not through a pooler that shares sessions between transactions: locks
-and notifications belong to a session. Each process needs up to `DATABASE_POOL_SIZE` connections, and a
-handful more for those.
 
 ## Without Docker
 

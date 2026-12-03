@@ -76,7 +76,7 @@ export class FakeRpc {
 
   /** For the pool of a tenant that has nothing yet. */
   static of(books: { tenant: Tenant; asset: { contract: string } }): FakeRpc {
-    return new FakeRpc(books.tenant.account, books.asset.contract);
+    return new FakeRpc(books.tenant.account!, books.asset.contract);
   }
 
   readonly client = new RpcClient({

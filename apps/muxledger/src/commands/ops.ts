@@ -14,6 +14,7 @@ import {
   getBookedEvent,
   getCursor,
   getWithdrawal,
+  hasPool,
   latestReconciliations,
   listAssets,
   listBookings,
@@ -24,8 +25,10 @@ import {
   listWithdrawals,
   MAX_APART,
   noticeGap,
+  type PooledTenant,
   parseAmount,
   pinNetwork,
+  pooled,
   reinstateEvent,
   resolveAsset,
   rewindCursor,
@@ -33,7 +36,6 @@ import {
   migrate as runMigrations,
   spentBy,
   spentElsewhere,
-  type Tenant,
   voidEvent,
   type Withdrawal,
 } from '@muxledger/core';
@@ -234,7 +236,7 @@ async function chainTip(): Promise<number> {
  * nobody may know that any more.
  */
 async function lookUp(
-  tenant: Tenant,
+  tenant: PooledTenant,
   booked: BookedEvent,
 ): Promise<'same' | 'other' | 'unknown_nonces' | 'nothing'> {
   const { rpc } = await connect('reconcile');
@@ -307,7 +309,7 @@ export const eventVoid: Command = async (argv) => {
   const { reason } = options;
   const eventId = args['event-id'];
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const booked = await getBookedEvent(db, tenant.id, eventId, direction);
     if (!booked) throw new UsageError('no such event');
     const notes: string[] = [];
@@ -330,7 +332,7 @@ export const eventVoid: Command = async (argv) => {
 /** Undoes the booking of an event that the chain does not have. */
 async function undo(
   db: Database,
-  tenant: Tenant,
+  tenant: PooledTenant,
   booked: BookedEvent,
   reason: string,
   notes: string[] = [],
@@ -385,7 +387,7 @@ export const eventVoidAll: Command = async (argv) => {
   const { rpc, networkPassphrase } = await connect('reconcile');
   const archive = await archiveSource();
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const asset = await resolveAsset(db, tenant.id, options.asset);
     const reconciler = new Reconciler({
       db,
@@ -440,7 +442,7 @@ export const eventReinstate: Command = async (argv) => {
   const direction = parseDirection(options.direction);
   const eventId = args['event-id'];
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const bookings = await listBookings(db, tenant.id, eventId, direction);
     if (bookings.length === 0) throw new UsageError('no such event');
     // It may have been undone more than once, and only one of them was right. (The last, says
@@ -472,7 +474,7 @@ export const eventReinstateAll: Command = async (argv) => {
   const { options, args } = parse(argv, { asset: {}, reason: {} }, ['tenant']);
   const { reason } = options;
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const asset = await resolveAsset(db, tenant.id, options.asset);
     let reinstated = 0;
     let earliest = Number.POSITIVE_INFINITY;
@@ -509,7 +511,7 @@ export const eventSettle: Command = async (argv) => {
   const eventId = args['event-id'];
   const { reason } = options;
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const booked = await getBookedEvent(db, tenant.id, eventId, 'out');
     if (!booked) throw new UsageError('no such event');
     const found = options.unverified === 'yes' ? 'same' : await lookUp(tenant, booked);
@@ -577,7 +579,7 @@ export const withdrawalFail: Command = async (argv) => {
   ]);
   const { reason, despite } = options;
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
     const { rpc } = await connect('reconcile');
     await cancel(db, rpc, tenant, withdrawal, reason, despite);
@@ -589,7 +591,7 @@ export const withdrawalFail: Command = async (argv) => {
 async function cancel(
   db: Database,
   rpc: RpcClient,
-  tenant: Tenant,
+  tenant: PooledTenant,
   withdrawal: Withdrawal,
   reason: string,
   despite: string[] = [],
@@ -662,7 +664,7 @@ export const withdrawalFailAll: Command = async (argv) => {
   const since = new Date(options.since);
   if (Number.isNaN(since.getTime())) throw new UsageError('--since must be a time');
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const asked: Withdrawal[] = [];
     for (let before: string | undefined; ; ) {
       const page = await listWithdrawals(db, tenant.id, {
@@ -721,7 +723,7 @@ export const withdrawalUnpaid: Command = async (argv) => {
   ]);
   const { reason, despite } = options;
   await withDatabase(async (db) => {
-    const tenant = await findTenant(db, args.tenant);
+    const tenant = pooled(await findTenant(db, args.tenant));
     const withdrawal = await getWithdrawal(db, tenant.id, args['withdrawal-id']);
     const { rpc } = await connect('reconcile');
     const { spent } = await readNonce(rpc, tenant.account, withdrawal.nonce);
@@ -899,6 +901,11 @@ export const doctor: Command = async (argv) => {
       return 'reachable, pinned to this network';
     });
     for (const tenant of await listTenants(db).catch(() => [])) {
+      if (!hasPool(tenant)) {
+        // Its customers hold their own accounts: nothing of it is pooled, booked or paid out here.
+        print(`tenant ${tenant.name} (no pooled account: its customers hold their own)`);
+        continue;
+      }
       print(`tenant ${tenant.name} (${tenant.account})`);
       await report('ingestion', async () => {
         const cursor = await getCursor(db, tenant.id, 'main');

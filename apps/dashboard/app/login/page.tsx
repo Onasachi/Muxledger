@@ -24,8 +24,8 @@ export default async function Login() {
         <section className="mt-6">
           <h2 className="label mb-2">With a Stellar wallet</h2>
           <p className="mb-4 text-sm text-soft">
-            Your wallet signs a message, not a transaction. Your key stays in your wallet, and your
-            wallet owns the pooled accounts that you make here.
+            Your wallet signs a message, not a transaction. Your key stays in your wallet, and
+            nothing here can move what is in it.
           </p>
           <WalletSignIn challenge={walletChallenge} signIn={walletSignIn} />
           <p className="mt-4 text-sm text-soft">

@@ -22,13 +22,7 @@ Run
   doctor                              check configuration, network, keys and limits
 
 Set up a business
-  operator show <reference>           address of an operator key, and proof that it signs
-  account deploy --admin G.. --admin G.. --threshold 2 --operator G..
-                 --payout ASSET=${account.DESCRIBE_LIMITS} [--guardian G..]
-  account show <account>              who can move money, and whose code decides it
-  account freeze <account> --key-env NAME   as a guardian: only admins can act from then on
-  account extend <account> [--days 120]     keep its contracts from being archived
-  tenant create --name N --account C.. [--operator-key REF] [--id ID --nonce-key HEX]
+  tenant create --name N              one whose customers hold their own accounts
   tenant list
   tenant update <tenant> [--name N] [--operator-key REF] [--pause-on-alert on|off]
   asset add <tenant> <native|CODE:ISSUER> [--as-of LEDGER] [--despite-payouts yes]
@@ -38,6 +32,16 @@ Set up a business
   key list <tenant> | key revoke <tenant> <key-id>
   webhook set <tenant> --url URL | webhook rotate <tenant>
   encryption rotate                   seal secrets again, with the first key that is configured
+
+Pooled accounts: retired, and kept working for the businesses that have one
+  tenant create --name N --account C.. [--operator-key REF] [--id ID --nonce-key HEX]
+                                      make such a business again, after a database was lost
+  operator show <reference>           address of an operator key, and proof that it signs
+  account deploy --admin G.. --admin G.. --threshold 2 --operator G..
+                 --payout ASSET=${account.DESCRIBE_LIMITS} [--guardian G..]
+  account show <account>              who can move money, and whose code decides it
+  account freeze <account> --key-env NAME   as a guardian: only admins can act from then on
+  account extend <account> [--days 120]     keep its contracts from being archived
 
 Operate
   verify [--against DIGEST]...        re-derive every balance; check that nothing was rewritten

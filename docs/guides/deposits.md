@@ -1,5 +1,9 @@
 # Deposits
 
+> **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
+> A business made now has none: its customers hold their own accounts ([Accounts customers hold](../self-custody.md)).
+> [What changed](../pooled.md).
+
 A deposit is a payment to a customer's `W...` address. You do not start it, and you do not confirm it: the customer pays,
 MuxLedger notices, credits them, and tells you.
 

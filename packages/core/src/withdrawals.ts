@@ -9,7 +9,7 @@ import { isUuid, uuid } from './ids.js';
 import { accountId, lockAvailable, post } from './ledger.js';
 import { enqueue } from './outbox.js';
 import { repay } from './repayments.js';
-import { getTenant } from './tenants.js';
+import { getTenant, pooled } from './tenants.js';
 import { cut } from './text.js';
 import { insufficient } from './transfers.js';
 
@@ -119,7 +119,7 @@ export async function requestWithdrawal(
     idempotencyKey: string;
   },
 ): Promise<Withdrawal> {
-  const tenant = await getTenant(tx, tenantId);
+  const tenant = pooled(await getTenant(tx, tenantId));
   // First of all, whatever else there is to say: whoever repeats a request wants to know this.
   const nonce = await freeNonce(tx, tenantId, params.idempotencyKey);
   const paid = await spentBy(tx, tenantId, nonce, { terms: params });

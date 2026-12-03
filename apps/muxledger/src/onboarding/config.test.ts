@@ -12,7 +12,6 @@ const env = {
   WEBHOOK_ALLOW_PRIVATE_NETWORKS: 'false',
   ONBOARDING_TOKEN: 't'.repeat(32),
   ONBOARDING_SESSION_SECRET: 's'.repeat(32),
-  OPERATOR_SEAL_KEY: '11'.repeat(32),
   DEPLOYER_SECRET_KEY: deployer,
 };
 const load = (changes: Record<string, string | undefined>) => {
@@ -52,9 +51,6 @@ describe('the configuration of onboarding', () => {
     ['one secret twice', { ONBOARDING_SESSION_SECRET: 't'.repeat(32) }, 'differ'],
     ['no deployer', { DEPLOYER_SECRET_KEY: undefined }, 'DEPLOYER_SECRET_KEY'],
     ['a deployer that is no key', { DEPLOYER_SECRET_KEY: 'SABC' }, 'DEPLOYER_SECRET_KEY'],
-    ['no seal key', { OPERATOR_SEAL_KEY: undefined }, 'OPERATOR_SEAL_KEY'],
-    ['a seal key that is no key', { OPERATOR_SEAL_KEY: 'nope' }, 'OPERATOR_SEAL_KEY'],
-    ['the webhook key as seal key', { OPERATOR_SEAL_KEY: '00'.repeat(32) }, 'differ'],
     ['an admin that is no wallet', { ONBOARDING_ADMINS: 'GABC' }, 'ONBOARDING_ADMINS'],
     [
       'a secret key as admin',

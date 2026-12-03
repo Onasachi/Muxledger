@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { ActionForm } from '@/components/action-form';
 import { Mono, Page, Pager, Section, Status, Table } from '@/components/ui';
-import { api } from '@/lib/api';
+import { api, pooledOnly } from '@/lib/api';
 import { formatTime } from '@/lib/format';
 import { createCustomer } from '../actions';
 
@@ -13,6 +13,7 @@ export default async function Customers({
 }: {
   searchParams: Promise<{ q?: string; cursor?: string }>;
 }) {
+  await pooledOnly();
   const { q = '', cursor } = await searchParams;
   const mux = await api();
   const page = await mux.customers.list({

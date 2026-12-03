@@ -4,7 +4,7 @@ import { type Actor, audit } from './audit.js';
 import { pgCode, pgConstraint, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
-import { getTenant } from './tenants.js';
+import { getTenant, pooled } from './tenants.js';
 
 export interface Customer {
   id: string;
@@ -59,6 +59,8 @@ export async function createCustomer(
   tenantId: string,
   externalRef: string,
 ): Promise<Customer> {
+  // Customers of a pooled account, which a business made since they were retired has not.
+  pooled(await getTenant(tx, tenantId));
   await assertNewRef(tx, tenantId, externalRef);
   // The row lock serialises allocation; a rollback gives the number back.
   const { rows } = await tx.query<{ number: string }>(
