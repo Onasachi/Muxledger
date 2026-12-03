@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   authenticate,
   createInvitation,
@@ -23,6 +23,8 @@ const TOKEN = 't'.repeat(40);
 const SESSION_SECRET = 's'.repeat(40);
 const webhookBox = new SecretBox('11'.repeat(32));
 const sealBox = new SecretBox('22'.repeat(32));
+/** Reads and decides requests for an invitation. */
+const adminWallet = Keypair.random();
 const assets = hostedAssets(
   `native=1000000000/10000000000,USDC:${TESTNET_USDC_ISSUER}=1000000000/10000000000`,
   Networks.TESTNET,
@@ -61,6 +63,7 @@ beforeEach(async () => {
     makeBusiness,
     assets,
     maxKeys: 3,
+    admins: [adminWallet.publicKey()],
   });
 });
 afterEach(async () => {
@@ -344,5 +347,93 @@ describe('the onboarding server', () => {
     }
     expect(statuses.slice(0, 10).every((s) => s === 200)).toBe(true);
     expect(statuses[10]).toBe(429);
+  });
+
+  it('takes requests for a code from anybody, and answers each the same', async () => {
+    const ask = (body: object, ip = '203.0.113.20') =>
+      call('POST', '/v1/access-requests', { body, ip });
+    const request = { name: 'Ada', email: 'ada@example.com', project: 'Payouts for a game' };
+    expect(await ask(request)).toEqual({ status: 202, body: { received: true } });
+    // Again, as somebody who asked before or as somebody else: the same answer.
+    expect(await ask({ ...request, email: 'ADA@example.com' })).toEqual({
+      status: 202,
+      body: { received: true },
+    });
+    // (Refused ones count too, so each comes from an address of its own.)
+    for (const [i, body] of [
+      { ...request, email: 'nobody' },
+      { ...request, project: '' },
+      { ...request, name: 'x'.repeat(101) },
+      { ...request, address: 'GABC' },
+      { name: 'Ada', email: 'ada@example.com' },
+    ].entries()) {
+      expect((await ask(body, `203.0.113.${40 + i}`)).status, JSON.stringify(body)).toBe(400);
+    }
+    // Five an hour from one address.
+    const statuses: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      statuses.push(
+        (await ask({ ...request, email: `dev${i}@example.com` }, '198.51.100.30')).status,
+      );
+    }
+    expect(statuses).toEqual([202, 202, 202, 202, 202, 429]);
+    // Nobody signed in to say so.
+    expect((await call('POST', '/v1/access-requests', { token: null, body: request })).status).toBe(
+      401,
+    );
+  });
+
+  it('shows requests to its admins only, who approve or decline them', async () => {
+    await call('POST', '/v1/access-requests', {
+      body: { name: 'Ada', email: 'ada@example.com', project: 'Payouts for a game' },
+    });
+    await call('POST', '/v1/access-requests', {
+      body: { name: 'Eve', email: 'eve@example.com', project: 'Spam' },
+    });
+    const somebody = await developer();
+    const { code } = await createInvitation(db, { uses: 1, days: 1 });
+    const admin = await signIn(adminWallet, code);
+    expect(admin.body).toMatchObject({ created: true, admin: true });
+    expect((await call('GET', '/v1/me', { session: somebody.session })).body.admin).toBe(false);
+    expect((await call('GET', '/v1/me', { session: admin.body.session })).body.admin).toBe(true);
+
+    // To anybody else, there is nothing here.
+    for (const [method, path] of [
+      ['GET', '/v1/admin/access-requests'],
+      ['POST', `/v1/admin/access-requests/${randomUUID()}/approve`],
+      ['POST', `/v1/admin/access-requests/${randomUUID()}/decline`],
+    ] as const) {
+      expect((await call(method, path, { session: somebody.session })).status).toBe(404);
+      expect((await call(method, path)).status).toBe(401);
+    }
+
+    const open = await call('GET', '/v1/admin/access-requests', { session: admin.body.session });
+    expect(open.body.data.map((r: { name: string }) => r.name)).toEqual(['Ada', 'Eve']);
+    const [ada, eve] = open.body.data as { id: string }[];
+    const approved = await call('POST', `/v1/admin/access-requests/${ada!.id}/approve`, {
+      session: admin.body.session,
+    });
+    expect(approved.body).toMatchObject({ decision: 'approved', email: 'ada@example.com' });
+    expect(approved.body.code).toMatch(/^MUX-/);
+    const declined = await call('POST', `/v1/admin/access-requests/${eve!.id}/decline`, {
+      session: admin.body.session,
+    });
+    expect(declined.body).toMatchObject({ decision: 'declined' });
+    expect(declined.body.code).toBeUndefined();
+    const again = await call('POST', `/v1/admin/access-requests/${ada!.id}/decline`, {
+      session: admin.body.session,
+    });
+    expect(again.status).toBe(400);
+    const decided = await call('GET', '/v1/admin/access-requests?status=decided', {
+      session: admin.body.session,
+    });
+    expect(decided.body.data.map((r: { name: string }) => r.name).sort()).toEqual(['Ada', 'Eve']);
+    expect(
+      (await call('GET', '/v1/admin/access-requests', { session: admin.body.session })).body.data,
+    ).toEqual([]);
+
+    // Ada signs in with her code, once.
+    const ada2 = await signIn(Keypair.random(), approved.body.code);
+    expect(ada2.body).toMatchObject({ created: true, admin: false });
   });
 });

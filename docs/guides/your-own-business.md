@@ -7,7 +7,8 @@ runs the server.
 ## Sign in
 
 1. Add Varial (called Freighter until October 2026) to your browser. Any account of it will do; it needs no funds.
-2. Open the dashboard. The first time, type your invitation code. Then choose **Sign in with Varial (Freighter)**.
+2. Open the dashboard. The first time, type your invitation code (none yet? **Ask for one** on the sign-in page).
+   Then choose **Sign in with Varial (Freighter)**.
 3. Your wallet shows a message: _Sign in to the MuxLedger dashboard_, your account, and a one-time code. Signing it
    sends no transaction and costs nothing. The signature is good for five minutes, and once.
 

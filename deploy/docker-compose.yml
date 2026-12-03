@@ -228,6 +228,11 @@ services:
       # Sign-in with a wallet, when onboarding runs: http://onboarding:8090
       ONBOARDING_URL: ${ONBOARDING_URL:-}
       ONBOARDING_TOKEN: ${ONBOARDING_TOKEN:-}
+      # on, off, or localhost: then only through an SSH tunnel, and everybody else uses a wallet
+      DASHBOARD_KEY_SIGN_IN: ${DASHBOARD_KEY_SIGN_IN:-on}
+      # What developers are told: the API as the internet sees it, and the docs site, if any.
+      MUXLEDGER_PUBLIC_URL: ${MUXLEDGER_PUBLIC_URL:-}
+      DASHBOARD_DOCS_URL: ${DASHBOARD_DOCS_URL:-}
     ports: ["${DASHBOARD_BIND:-127.0.0.1:3000}:3000"]
     networks: [front]
 
@@ -261,6 +266,7 @@ services:
       DEPLOYER_SECRET_KEY: ${DEPLOYER_SECRET_KEY:-}
       ONBOARDING_ASSETS: ${ONBOARDING_ASSETS:-}
       ONBOARDING_MAX_BUSINESSES: ${ONBOARDING_MAX_BUSINESSES:-3}
+      ONBOARDING_ADMINS: ${ONBOARDING_ADMINS:-}
     networks: [data, front, out]
     depends_on: *after-migration
     healthcheck:

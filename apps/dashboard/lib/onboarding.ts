@@ -103,7 +103,27 @@ export const signIn = (body: { nonce: string; signature: string; invitation: str
     expires_at: string;
     developer: { id: string; address: string };
     created: boolean;
+    admin: boolean;
   }>('POST', '/v1/sign-in', { body });
+
+/** From the public form: somebody asks for an invitation code. */
+export const requestAccess = (body: {
+  name: string;
+  email: string;
+  project: string;
+  address: string | null;
+}) => call<{ received: true }>('POST', '/v1/access-requests', { body });
+
+export interface AccessRequest {
+  id: string;
+  name: string;
+  email: string;
+  project: string;
+  address: string | null;
+  created_at: string;
+  decision: 'approved' | 'declined' | null;
+  decided_at: string | null;
+}
 
 /**
  * Onboarding, as the developer who is signed in. Without one, or once onboarding no longer knows
@@ -147,6 +167,16 @@ export async function asDeveloper() {
       as<{ key: string; expires_at: string }>('POST', `${business(id)}/dashboard-key`)(),
     setWebhook: (id: string, url: string | null) =>
       as<{ url: string | null; secret: string }>('PUT', `${business(id)}/webhook`)({ url }),
+    accessRequests: (decided = false) =>
+      as<{ data: AccessRequest[] }>(
+        'GET',
+        `/v1/admin/access-requests${decided ? '?status=decided' : ''}`,
+      )(),
+    decideRequest: (id: string, approve: boolean) =>
+      as<AccessRequest & { code?: string; code_expires_at?: string }>(
+        'POST',
+        `/v1/admin/access-requests/${encodeURIComponent(id)}/${approve ? 'approve' : 'decline'}`,
+      )({}),
     rotateWebhook: (id: string) =>
       as<{ secret: string }>('POST', `${business(id)}/webhook/rotate`)({}),
   };

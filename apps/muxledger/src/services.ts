@@ -329,6 +329,7 @@ const onboarding: Service = async (ctx, signal) => {
     sessionSecret: own.sessionSecret,
     webhookBox: own.webhookBox,
     assets: own.assets,
+    admins: own.admins,
     makeBusiness: businessMaker({
       db,
       rpc,

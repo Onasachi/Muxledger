@@ -55,10 +55,24 @@ describe('the configuration of onboarding', () => {
     ['no seal key', { OPERATOR_SEAL_KEY: undefined }, 'OPERATOR_SEAL_KEY'],
     ['a seal key that is no key', { OPERATOR_SEAL_KEY: 'nope' }, 'OPERATOR_SEAL_KEY'],
     ['the webhook key as seal key', { OPERATOR_SEAL_KEY: '00'.repeat(32) }, 'differ'],
+    ['an admin that is no wallet', { ONBOARDING_ADMINS: 'GABC' }, 'ONBOARDING_ADMINS'],
+    [
+      'a secret key as admin',
+      { ONBOARDING_ADMINS: Keypair.random().secret() },
+      'ONBOARDING_ADMINS',
+    ],
     ['no webhook key', { MUXLEDGER_ENCRYPTION_KEY: undefined }, 'MUXLEDGER_ENCRYPTION_KEY'],
   ])('refuses %s', (_, changes, message) => {
     expect(() => load(changes)).toThrow(ConfigError);
     expect(() => load(changes)).toThrow(message);
+  });
+});
+
+describe('the admins of onboarding', () => {
+  it('are nobody, unless named', () => {
+    expect(load({}).admins).toEqual([]);
+    const [one, two] = [Keypair.random().publicKey(), Keypair.random().publicKey()];
+    expect(load({ ONBOARDING_ADMINS: ` ${one} ,${two},` }).admins).toEqual([one, two]);
   });
 });
 

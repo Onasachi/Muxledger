@@ -1,6 +1,6 @@
 import { SecretBox } from '@muxledger/core';
 import { assetContractId, parseAsset } from '@muxledger/stellar';
-import { Keypair, Networks } from '@stellar/stellar-sdk';
+import { Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
 import { type Config, ConfigError, type Env, integer, read, required } from '../config.js';
 import type { HostedAsset } from './business.js';
 
@@ -25,6 +25,8 @@ export interface OnboardingConfig {
   deployer: Keypair;
   assets: HostedAsset[];
   maxBusinesses: number;
+  /** Wallets that read and decide requests for an invitation. */
+  admins: string[];
 }
 
 /**
@@ -82,7 +84,22 @@ export function loadOnboardingConfig(config: Config, env: Env = process.env): On
       config.networkPassphrase,
     ),
     maxBusinesses: integer(env, 'ONBOARDING_MAX_BUSINESSES', 3, 1, 1_000),
+    admins: admins(read(env, 'ONBOARDING_ADMINS') ?? ''),
   };
+}
+
+/** `G...` addresses, separated by commas. */
+function admins(text: string): string[] {
+  const all = text
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const address of all) {
+    if (!StrKey.isValidEd25519PublicKey(address)) {
+      throw new ConfigError('ONBOARDING_ADMINS is a list of G... addresses, separated by commas');
+    }
+  }
+  return all;
 }
 
 function box(name: string, keys: string): SecretBox {

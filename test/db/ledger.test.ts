@@ -538,7 +538,7 @@ describe('the database', () => {
     ).rows.map((r) => r.name);
     expect(tables.length).toBeGreaterThanOrEqual(20);
     const pruned: Partial<Record<RoleName, string[]>> = {
-      app: ['unlisted_tokens', 'ignored_events'],
+      app: ['unlisted_tokens', 'ignored_events', 'access_requests'],
       ingestor: ['ignored_events'],
       // Of a business it makes (there are none yet), and challenges that ran out long ago.
       onboarding: ['unlisted_tokens', 'sign_in_challenges'],

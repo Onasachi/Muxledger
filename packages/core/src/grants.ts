@@ -129,6 +129,9 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (used_at) ON sign_in_challenges',
     'EXECUTE ON FUNCTION hosted_set_webhook(uuid, uuid, boolean, text, bytea, integer)',
     'EXECUTE ON FUNCTION hosted_revoke_api_key(uuid, uuid, uuid)',
+    // Requests for an invitation: decided here too, and deleted for whoever wants theirs gone.
+    'INSERT, DELETE ON access_requests',
+    'UPDATE (decision, decided_at, decided_by, invitation_id) ON access_requests',
   ],
   api: [
     START,
@@ -212,6 +215,12 @@ const GRANTS: Record<Role, string[]> = {
     'SELECT (tenant_id, token_c) ON unlisted_tokens',
     ALL_SEQUENCES,
     'INSERT ON developers, sign_in_challenges, memberships, operator_keys',
+    // Requests from the public form, and the invitations its admins make for them (for one
+    // developer each, for a month at most: the database says so).
+    'SELECT ON access_requests',
+    'INSERT (id, name, email, project, address) ON access_requests',
+    'UPDATE (decision, decided_at, decided_by, invitation_id) ON access_requests',
+    'INSERT (id, code_hash, note, uses_left, expires_at) ON invitations',
     'INSERT (tenant_id) ON deposit_id_counters',
     'INSERT (tenant_id, stream, cursor, ledger_seq, latest_ledger, advanced_at, ' +
       'unnoticed_by_signer, unnoticed_by_comparer) ON ingest_cursor',

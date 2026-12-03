@@ -5,8 +5,10 @@ import { redirect } from 'next/navigation';
 import { type ActionState, client } from '@/lib/api';
 import * as onboarding from '@/lib/onboarding';
 import { endSession, startDeveloperSession, startSession } from '@/lib/session';
+import { keySignInAllowed } from '@/lib/sign-in';
 
 export async function signIn(_: ActionState, form: FormData): Promise<ActionState> {
+  if (!(await keySignInAllowed())) return { error: 'Here, you sign in with a wallet.' };
   const key = String(form.get('api_key') ?? '').trim();
   if (!/^mxl_[\w-]{20,100}$/.test(key)) return { error: 'That is not a MuxLedger API key.' };
   try {
@@ -59,6 +61,7 @@ export async function walletSignIn(input: {
     await startDeveloperSession({
       session: done.session,
       address: done.developer.address,
+      admin: done.admin,
       expiresAt: new Date(done.expires_at),
     });
   } catch (error) {

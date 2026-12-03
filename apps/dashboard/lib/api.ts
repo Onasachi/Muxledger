@@ -2,7 +2,8 @@ import 'server-only';
 import { type Customer, MuxLedger, MuxLedgerError } from '@muxledger/sdk';
 import { redirect, unstable_rethrow } from 'next/navigation';
 import { cache } from 'react';
-import { developerSession, sessionKey } from './session';
+import { currentSession } from './session';
+import { keySignInAllowed } from './sign-in';
 
 export function apiUrl(): string {
   const url = process.env['MUXLEDGER_API_URL'];
@@ -16,10 +17,14 @@ export function client(apiKey: string): MuxLedger {
 
 /** The API as the signed-in user. Redirects to the sign-in page if there is none. */
 export const api = cache(async (): Promise<MuxLedger> => {
-  const key = await sessionKey();
+  const session = await currentSession();
+  // A key that a developer was given for one of their businesses, or one that signed in itself,
+  // where keys may.
+  if (session?.apiKey && (session.developer || (await keySignInAllowed()))) {
+    return client(session.apiKey);
+  }
   // Whoever signed in with a wallet picks one of their businesses first.
-  if (!key) redirect((await developerSession()) ? '/businesses' : '/login');
-  return client(key);
+  redirect(session?.developer ? '/businesses' : '/login');
 });
 
 /** Tenant status; also the check that the session's key still works. */

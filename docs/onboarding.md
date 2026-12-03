@@ -57,6 +57,8 @@ holds for every webhook of the deployment.
    | `WEBHOOK_ALLOW_PRIVATE_NETWORKS` | true                 | Must be `false`                                                                                |
    | `ONBOARDING_ASSETS`              | XLM and Testnet USDC | `ASSET=maxPerPayout/maxPerWindow[/seconds]`, separated by commas, in the smallest unit         |
    | `ONBOARDING_MAX_BUSINESSES`      | 3                    | Per developer                                                                                  |
+   | `ONBOARDING_ADMINS`              |                      | Wallets (`G...`) that read and decide requests for a code, separated by commas                 |
+   | `DASHBOARD_KEY_SIGN_IN`          | on                   | `localhost`: API keys sign in only through an SSH tunnel; everybody else uses a wallet         |
    | `ONBOARDING_PORT`                | 8090                 | Keep it off the internet                                                                       |
 
    Without `OPERATOR_SEAL_KEY`, payouts of these businesses stop: keep it where you keep your backups, and
@@ -79,6 +81,25 @@ holds for every webhook of the deployment.
    muxledger invite create --uses 20 --days 14 --note "first developers"
    muxledger invite list
    ```
+
+## Requests for a code
+
+The sign-in page links to a form where developers ask for a code: their name, email address, what they build, and
+the wallet they mean to use, if they like. Nobody is told whether somebody asked before, and each email address has
+one request waiting at most. Each address on the internet can send five an hour.
+
+Whoever's wallet is in `ONBOARDING_ADMINS` sees **Requests for a code** in the dashboard. **Approve** makes a code
+for that one developer, for two weeks, and offers an email with it, ready to send from your own mail program.
+**Decline** says nothing to anybody. At the command line, the same:
+
+```sh
+muxledger invite requests                       # who waits
+muxledger invite approve <request> --days 14    # the code, shown once, and where to send it
+muxledger invite decline <request>
+muxledger invite forget <request>               # for whoever wants their request deleted
+```
+
+Invitations that onboarding makes are for one developer and a month at most: the database refuses any other.
 
 ## What stops abuse
 

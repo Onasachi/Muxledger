@@ -80,6 +80,8 @@ Admin operations (m-of-n, signed offline)
 Onboarding (developers who sign in to the dashboard with a wallet)
   invite create --uses N --days D [--note T]   a code that lets N developers sign up
   invite list
+  invite requests [--decided yes]     who asked for a code on the dashboard
+  invite approve <request> [--days D] | invite decline <request> | invite forget <request>
 
 Operator key references: aws-kms:<key>, vault:<mount>/<key>, local:<ENV_VAR>, sealed:<id>`;
 
@@ -131,6 +133,10 @@ const COMMANDS: Record<string, Command> = {
   'admin submit': account.adminSubmit,
   'invite create': onboarding.inviteCreate,
   'invite list': onboarding.inviteList,
+  'invite requests': onboarding.inviteRequests,
+  'invite approve': onboarding.inviteApprove,
+  'invite decline': onboarding.inviteDecline,
+  'invite forget': onboarding.inviteForget,
 };
 
 async function serve(argv: string[]): Promise<void> {

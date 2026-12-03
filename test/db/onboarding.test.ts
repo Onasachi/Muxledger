@@ -13,11 +13,15 @@ import {
   createTenant,
   type Database,
   type Developer,
+  decideAccessRequest,
   developerActor,
   finishSignIn,
+  forgetAccessRequest,
+  listAccessRequests,
   listInvitations,
   openOperatorKey,
   pruneChallenges,
+  requestAccess,
   revokeBusinessKey,
   SecretBox,
   setBusinessWebhook,
@@ -564,5 +568,111 @@ describe('businesses made for developers', () => {
     expect(found).toMatchObject({ tenantId: shop.id, scopes: ['read', 'write'] });
     const customer = await as('api').tx((tx) => createCustomer(tx, shop.id, 'order-1'));
     expect(customer.address).toMatch(/^W/);
+  });
+});
+
+describe('requests for an invitation', () => {
+  const ask = (email = 'ada@example.com', extra: { address?: string } = {}) =>
+    requestAccess(onboarding, { name: 'Ada', email, project: 'Payouts for a game', ...extra });
+
+  it('are kept once per address while they wait, and decided once', async () => {
+    await ask();
+    await ask('ADA@example.com'); // the same, asking again
+    const open = await listAccessRequests(onboarding);
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ name: 'Ada', email: 'ada@example.com', decision: null });
+
+    const admin = await newDeveloper();
+    const approved = await decideAccessRequest(onboarding, {
+      id: open[0]!.id,
+      approve: true,
+      actor: developerActor(admin.id),
+    });
+    expect(approved.code).toMatch(/^MUX(-[A-Z2-9]{4}){4}$/);
+    expect(approved.request).toMatchObject({
+      decision: 'approved',
+      decidedBy: developerActor(admin.id),
+    });
+    await expect(
+      decideAccessRequest(onboarding, { id: open[0]!.id, approve: false, actor: 'x' }),
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(await listAccessRequests(onboarding)).toEqual([]);
+    expect((await listAccessRequests(onboarding, { decided: true })).map((r) => r.id)).toEqual([
+      open[0]!.id,
+    ]);
+
+    // The code lets one wallet in, once.
+    const wallet = Keypair.random();
+    expect((await signIn(wallet, approved.code)).created).toBe(true);
+    await expect(signIn(Keypair.random(), approved.code)).rejects.toMatchObject({
+      code: 'invitation_invalid',
+    });
+
+    // Asking again, after a decision, is a new request.
+    await ask();
+    const again = await listAccessRequests(onboarding);
+    expect(again).toHaveLength(1);
+    const declined = await decideAccessRequest(onboarding, {
+      id: again[0]!.id,
+      approve: false,
+      actor: developerActor(admin.id),
+    });
+    expect(declined).toMatchObject({ code: null, request: { decision: 'declined' } });
+  });
+
+  it('refuse what is not a request', async () => {
+    for (const params of [
+      { name: '', email: 'a@b.co', project: 'x' },
+      { name: 'x'.repeat(101), email: 'a@b.co', project: 'x' },
+      { name: 'A', email: 'not an address', project: 'x' },
+      { name: 'A', email: 'a@b', project: 'x' },
+      { name: 'A', email: 'a@b.co', project: '  ' },
+      { name: 'A', email: 'a@b.co', project: 'x'.repeat(1_001) },
+      { name: 'A', email: 'a@b.co', project: 'x', address: 'GABC' },
+    ]) {
+      await expect(requestAccess(onboarding, params), JSON.stringify(params)).rejects.toMatchObject(
+        {
+          code: 'invalid_request',
+        },
+      );
+    }
+    await expect(
+      decideAccessRequest(onboarding, { id: 'nope', approve: true, actor: 'x' }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    await ask('ada@example.com', { address: Keypair.random().publicKey() });
+    expect((await listAccessRequests(onboarding))[0]!.address).toMatch(/^G/);
+  });
+
+  it('are kept from onboarding but for what it is for', async () => {
+    await ask();
+    const [request] = await listAccessRequests(onboarding);
+    for (const sql of [
+      'DELETE FROM access_requests',
+      `UPDATE access_requests SET email = 'eve@example.com'`,
+      'TRUNCATE access_requests',
+    ]) {
+      expect(await code(onboarding.query(sql)), sql).toBe('42501');
+    }
+    // Invitations that it makes: for one developer, for a month at most.
+    const invite = (uses: number, days: number) =>
+      code(
+        onboarding.query(
+          `INSERT INTO invitations (id, code_hash, uses_left, expires_at)
+           VALUES (gen_random_uuid(), sha256(gen_random_uuid()::text::bytea), $1,
+                   now() + make_interval(days => $2))`,
+          [uses, days],
+        ),
+      );
+    expect(await invite(1, 14)).toBe('done');
+    expect(await invite(2, 14)).toBe('42501');
+    expect(await invite(1, 60)).toBe('42501');
+    // What was asked stays as it was asked; whoever runs the server can delete it.
+    for (const who of [db, owner]) {
+      expect(await code(who.query(`UPDATE access_requests SET email = 'eve@example.com'`))).toBe(
+        who === db ? '42501' : '23000',
+      );
+    }
+    expect(await forgetAccessRequest(db, request!.id)).toBe(true);
+    expect(await listAccessRequests(db)).toEqual([]);
   });
 });

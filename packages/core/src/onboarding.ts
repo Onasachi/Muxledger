@@ -1,8 +1,9 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { verifySignedMessage } from '@muxledger/stellar';
 import { createApiKey, listApiKeys, type Scope } from './api-keys.js';
+import type { Actor } from './audit.js';
 import { type SecretBox, sha256 } from './crypto.js';
-import type { Queryable } from './db.js';
+import type { Database, Queryable } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid, uuid } from './ids.js';
 import { secretContext } from './tenants.js';
@@ -340,4 +341,151 @@ export async function setBusinessWebhook(
     params.overlapHours ?? 24,
   ]);
   return `whsec_${secret.toString('base64url')}`;
+}
+
+// ---------------------------------------------------------------- requests for an invitation
+
+export interface AccessRequest {
+  id: string;
+  name: string;
+  email: string;
+  project: string;
+  /** The wallet that they mean to sign in with, if they said. */
+  address: string | null;
+  createdAt: Date;
+  decision: 'approved' | 'declined' | null;
+  decidedAt: Date | null;
+  decidedBy: string | null;
+}
+
+const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+/** At most this many wait at once: the form is public. */
+const MOST_OPEN_REQUESTS = 1_000;
+
+interface AccessRequestRow {
+  id: string;
+  name: string;
+  email: string;
+  project: string;
+  address: string | null;
+  created_at: Date;
+  decision: 'approved' | 'declined' | null;
+  decided_at: Date | null;
+  decided_by: string | null;
+}
+
+const REQUEST_COLUMNS =
+  'id, name, email, project, address, created_at, decision, decided_at, decided_by';
+
+const fromRequestRow = (r: AccessRequestRow): AccessRequest => ({
+  id: r.id,
+  name: r.name,
+  email: r.email,
+  project: r.project,
+  address: r.address,
+  createdAt: r.created_at,
+  decision: r.decision,
+  decidedAt: r.decided_at,
+  decidedBy: r.decided_by,
+});
+
+/**
+ * A developer asks for an invitation. Asking again while the first request waits changes
+ * nothing, and the answer is the same either way: it says nothing about who asked before.
+ */
+export async function requestAccess(
+  db: Queryable,
+  params: { name: string; email: string; project: string; address?: string | null },
+): Promise<void> {
+  const name = params.name.trim();
+  const email = params.email.trim();
+  const project = params.project.trim();
+  const address = params.address?.trim() || null;
+  if (name.length < 1 || name.length > 100) {
+    throw new LedgerError('invalid_request', 'a name has 1 to 100 characters');
+  }
+  if (email.length > 254 || !EMAIL.test(email)) {
+    throw new LedgerError('invalid_request', 'that is not an email address');
+  }
+  if (project.length < 1 || project.length > 1_000) {
+    throw new LedgerError('invalid_request', 'say in up to 1,000 characters what you are building');
+  }
+  if (address !== null && !ADDRESS.test(address)) {
+    throw new LedgerError('invalid_request', 'a Stellar account address starts with G');
+  }
+  const { rows } = await db.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM access_requests WHERE decision IS NULL',
+  );
+  if (rows[0]!.n >= MOST_OPEN_REQUESTS) {
+    throw new LedgerError('limit_reached', 'many requests are waiting; try again in a few days');
+  }
+  await db.query(
+    `INSERT INTO access_requests (id, name, email, project, address) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (lower(email)) WHERE decision IS NULL DO NOTHING`,
+    [uuid(), name, email, project, address],
+  );
+}
+
+/** Those that wait, oldest first; or those that were decided, newest first. */
+export async function listAccessRequests(
+  db: Queryable,
+  options: { decided?: boolean; limit?: number } = {},
+): Promise<AccessRequest[]> {
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+  const { rows } = await db.query<AccessRequestRow>(
+    options.decided
+      ? `SELECT ${REQUEST_COLUMNS} FROM access_requests WHERE decision IS NOT NULL
+          ORDER BY decided_at DESC LIMIT $1`
+      : `SELECT ${REQUEST_COLUMNS} FROM access_requests WHERE decision IS NULL
+          ORDER BY created_at LIMIT $1`,
+    [limit],
+  );
+  return rows.map(fromRequestRow);
+}
+
+/**
+ * Approves a request, with an invitation for one developer (its code is shown this once), or
+ * declines it. Each is decided once.
+ */
+export async function decideAccessRequest(
+  db: Database,
+  params: { id: string; approve: boolean; actor: Actor; days?: number },
+): Promise<{ request: AccessRequest; code: string | null; expiresAt: Date | null }> {
+  if (!isUuid(params.id)) throw new LedgerError('not_found', 'no such request');
+  return db.tx(async (tx) => {
+    const { rows } = await tx.query<AccessRequestRow>(
+      `SELECT ${REQUEST_COLUMNS} FROM access_requests WHERE id = $1 FOR UPDATE`,
+      [params.id],
+    );
+    const row = rows[0];
+    if (!row) throw new LedgerError('not_found', 'no such request');
+    if (row.decision) {
+      throw new LedgerError('invalid_request', `this request was ${row.decision} already`);
+    }
+    const invitation = params.approve
+      ? await createInvitation(tx, {
+          uses: 1,
+          days: params.days ?? 14,
+          note: `asked for by ${row.name}`.slice(0, 120),
+        })
+      : null;
+    const { rows: decided } = await tx.query<AccessRequestRow>(
+      `UPDATE access_requests
+          SET decision = $2, decided_at = now(), decided_by = $3, invitation_id = $4
+        WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+      [params.id, params.approve ? 'approved' : 'declined', params.actor, invitation?.id ?? null],
+    );
+    return {
+      request: fromRequestRow(decided[0]!),
+      code: invitation?.code ?? null,
+      expiresAt: invitation?.expiresAt ?? null,
+    };
+  });
+}
+
+/** For whoever wants their request gone. At the command line. */
+export async function forgetAccessRequest(db: Queryable, id: string): Promise<boolean> {
+  if (!isUuid(id)) return false;
+  const { rowCount } = await db.query('DELETE FROM access_requests WHERE id = $1', [id]);
+  return (rowCount ?? 0) > 0;
 }

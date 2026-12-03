@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import rateLimit from '@fastify/rate-limit';
 import { type TypeBoxTypeProvider, TypeBoxValidatorCompiler } from '@fastify/type-provider-typebox';
 import {
+  type AccessRequest,
   assertRuns,
   type Business,
   businessesOf,
@@ -11,11 +12,15 @@ import {
   createBusinessKey,
   type Database,
   type Developer,
+  decideAccessRequest,
+  developerActor,
   ERROR_STATUS,
   finishSignIn,
   getDeveloper,
   LedgerError,
+  listAccessRequests,
   pruneChallenges,
+  requestAccess,
   revokeBusinessKey,
   type SecretBox,
   setBusinessWebhook,
@@ -49,6 +54,8 @@ export interface OnboardingOptions {
   maxKeys?: number;
   /** Requests per minute from one address of whoever uses the dashboard. */
   rateLimitPerMinute?: number;
+  /** Wallets of whoever reads and decides requests for an invitation. */
+  admins?: readonly string[];
 }
 
 const SESSION_HOURS = 12;
@@ -63,6 +70,7 @@ const Overlap = Type.Optional(Type.Integer({ minimum: 0, maximum: 168 }));
 export async function buildOnboardingServer(options: OnboardingOptions) {
   const { db } = options;
   const secret = createHash('sha256').update(`onboarding:${options.sessionSecret}`).digest();
+  const admins = new Set(options.admins ?? []);
   const token = createHash('sha256').update(options.token).digest();
 
   const app = Fastify({
@@ -95,7 +103,8 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
     if (!timingSafeEqual(createHash('sha256').update(given).digest(), token)) {
       throw new LedgerError('unauthorized', 'this is for the dashboard only');
     }
-    if (!request.url.startsWith('/v1/me') && !request.url.startsWith('/v1/businesses')) return;
+    const personal = ['/v1/me', '/v1/businesses', '/v1/admin'];
+    if (!personal.some((path) => request.url.startsWith(path))) return;
     const session = request.headers['x-developer-session'];
     const id = typeof session === 'string' ? readSession(secret, session) : null;
     const developer = id ? await getDeveloper(db, id) : null;
@@ -173,11 +182,82 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
         expires_at: expiresAt.toISOString(),
         developer,
         created,
+        admin: admins.has(developer.address),
       };
     },
   );
 
-  app.get('/v1/me', async (request) => ({ developer: request.developer }));
+  app.get('/v1/me', async (request) => ({
+    developer: request.developer,
+    admin: admins.has(request.developer.address),
+  }));
+
+  // ------------------------------------------------------------ requests for an invitation
+
+  // From the public form: nobody is signed in. The answer is the same whether or not this address
+  // asked before.
+  app.post(
+    '/v1/access-requests',
+    {
+      config: { rateLimit: { max: 5, timeWindow: 3_600_000 } },
+      schema: {
+        body: Type.Object({
+          name: Type.String({ minLength: 1, maxLength: 100 }),
+          email: Type.String({ minLength: 3, maxLength: 254 }),
+          project: Type.String({ minLength: 1, maxLength: 1_000 }),
+          address: Type.Optional(Type.Union([Type.String({ maxLength: 56 }), Type.Null()])),
+        }),
+      },
+    },
+    async (request, reply) => {
+      await requestAccess(db, request.body);
+      return reply.status(202).send({ received: true });
+    },
+  );
+
+  /** Somebody who is not an admin sees nothing here. */
+  const assertAdmin = (developer: Developer) => {
+    if (!admins.has(developer.address)) throw new LedgerError('not_found', 'no such endpoint');
+  };
+
+  app.get(
+    '/v1/admin/access-requests',
+    {
+      schema: {
+        querystring: Type.Object({
+          status: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('decided')])),
+        }),
+      },
+    },
+    async (request) => {
+      assertAdmin(request.developer);
+      const decided = request.query.status === 'decided';
+      return { data: (await listAccessRequests(db, { decided })).map(presentRequest) };
+    },
+  );
+
+  for (const [path, approve] of [
+    ['approve', true],
+    ['decline', false],
+  ] as const) {
+    app.post(
+      `/v1/admin/access-requests/:id/${path}`,
+      { schema: { params: Type.Object({ id: Id }) } },
+      async (request) => {
+        assertAdmin(request.developer);
+        const decided = await decideAccessRequest(db, {
+          id: request.params.id,
+          approve,
+          actor: developerActor(request.developer.id),
+        });
+        return {
+          ...presentRequest(decided.request),
+          ...(decided.code && { code: decided.code }),
+          ...(decided.expiresAt && { code_expires_at: decided.expiresAt.toISOString() }),
+        };
+      },
+    );
+  }
 
   // ------------------------------------------------------------ businesses
 
@@ -411,6 +491,19 @@ export async function buildOnboardingServer(options: OnboardingOptions) {
 }
 
 export type OnboardingServer = Awaited<ReturnType<typeof buildOnboardingServer>>;
+
+function presentRequest(r: AccessRequest) {
+  return {
+    id: r.id,
+    name: r.name,
+    email: r.email,
+    project: r.project,
+    address: r.address,
+    created_at: r.createdAt.toISOString(),
+    decision: r.decision,
+    decided_at: r.decidedAt?.toISOString() ?? null,
+  };
+}
 
 function presentBusiness(b: Business) {
   return {

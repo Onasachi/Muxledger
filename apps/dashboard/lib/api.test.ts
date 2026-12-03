@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
-vi.mock('./session', () => ({ sessionKey: async () => 'mxl_test' }));
+/** Who is signed in, and whether API keys may sign in here. */
+const state = vi.hoisted(() => ({
+  session: null as { apiKey?: string; developer?: { session: string; address: string } } | null,
+  keysAllowed: true,
+}));
+vi.mock('./session', () => ({ currentSession: async () => state.session }));
+vi.mock('./sign-in', () => ({ keySignInAllowed: async () => state.keysAllowed }));
 vi.mock('next/navigation', () => {
   class Redirect extends Error {}
   return {
@@ -18,6 +24,8 @@ const { ActionError, attempt } = await import('./api.js');
 
 let status: () => Response;
 beforeEach(() => {
+  state.session = { apiKey: 'mxl_test' };
+  state.keysAllowed = true;
   process.env['MUXLEDGER_API_URL'] = 'http://api.invalid';
   const tenant = { tenant_id: 'tenant-b', name: 'Beta', account: 'C' };
   status = () => Response.json({ tenant });
@@ -57,6 +65,26 @@ describe('a form', () => {
   it('leads to the sign-in page when the key no longer works', async () => {
     status = () =>
       Response.json({ error: { code: 'unauthorized', message: 'x' } }, { status: 401 });
+    await expect(attempt(form('tenant-b'), async () => 'done')).rejects.toThrow('redirect /login');
+  });
+});
+
+describe('the API key of a session', () => {
+  const developer = { session: 's', address: 'G' };
+
+  it('is not used where API keys may not sign in, unless a developer was given it', async () => {
+    state.keysAllowed = false;
+    await expect(attempt(form('tenant-b'), async () => 'done')).rejects.toThrow('redirect /login');
+    state.session = { apiKey: 'mxl_test', developer };
+    expect(await attempt(form('tenant-b'), async () => 'done')).toEqual({ ok: 'done' });
+  });
+
+  it('of nobody sends a developer to their businesses, and anybody else to sign in', async () => {
+    state.session = { developer };
+    await expect(attempt(form('tenant-b'), async () => 'done')).rejects.toThrow(
+      'redirect /businesses',
+    );
+    state.session = null;
     await expect(attempt(form('tenant-b'), async () => 'done')).rejects.toThrow('redirect /login');
   });
 });

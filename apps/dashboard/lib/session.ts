@@ -43,9 +43,16 @@ function open(sealed: string): string | null {
  * Who is signed in. With an API key, that key. A developer who signed in with a wallet has their
  * session at onboarding, and an API key once they open one of their businesses.
  */
+export interface DeveloperSession {
+  session: string;
+  address: string;
+  /** Reads and decides requests for an invitation. (Onboarding checks it, every time.) */
+  admin?: boolean;
+}
+
 interface Session {
   apiKey?: string;
-  developer?: { session: string; address: string };
+  developer?: DeveloperSession;
   expires: number;
 }
 
@@ -77,10 +84,17 @@ export async function startSession(apiKey: string): Promise<void> {
 export async function startDeveloperSession(developer: {
   session: string;
   address: string;
+  admin: boolean;
   expiresAt: Date;
 }): Promise<void> {
   await write(
-    { developer: { session: developer.session, address: developer.address } },
+    {
+      developer: {
+        session: developer.session,
+        address: developer.address,
+        ...(developer.admin && { admin: true }),
+      },
+    },
     Math.min(developer.expiresAt.getTime(), Date.now() + HOURS * 3_600_000),
   );
 }
@@ -96,12 +110,12 @@ export async function endSession(): Promise<void> {
   (await cookies()).delete({ name: cookieName(), path: '/', secure: !insecure() });
 }
 
-/** The signed-in API key, if any. Expiry is enforced here, not by the browser. */
-export async function sessionKey(): Promise<string | null> {
-  return (await read())?.apiKey ?? null;
+/** Who is signed in, if anybody. Expiry is enforced here, not by the browser. */
+export async function currentSession(): Promise<Omit<Session, 'expires'> | null> {
+  return read();
 }
 
 /** The developer who signed in with a wallet, if any. */
-export async function developerSession(): Promise<{ session: string; address: string } | null> {
+export async function developerSession(): Promise<DeveloperSession | null> {
   return (await read())?.developer ?? null;
 }
