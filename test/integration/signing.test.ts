@@ -10,14 +10,24 @@ import {
 } from '@muxledger/core';
 import { AccountWatch } from '@muxledger/ingestor';
 import {
+  ADMIN_RULE_ID,
+  checkPasskeyApproval,
   keepContracts,
   RpcEventSource,
+  readContextRules,
   readContractInstance,
   readHolding,
   simulateRead,
   sleep,
 } from '@muxledger/stellar';
-import { Address, Keypair, StrKey, scValToNative, TransactionBuilder } from '@stellar/stellar-sdk';
+import {
+  Address,
+  Asset,
+  Keypair,
+  StrKey,
+  scValToNative,
+  TransactionBuilder,
+} from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { SigningDesk } from '../../apps/muxledger/src/sign/desk.js';
@@ -165,6 +175,34 @@ async function makeWithPasskey(token: string, passkey: TestPasskey) {
   });
 }
 
+/**
+ * As the signing page checks it before the passkey signs: what it would sign is the payment that
+ * the page shows, and nothing more (packages/stellar, checkPasskeyApproval).
+ */
+async function checkAsShown(token: string, approval: { challenge: string; entry: string }) {
+  const { body: view } = await page('view', { token });
+  if (view.kind !== 'payment') return;
+  const { payment, account } = view;
+  const asset =
+    payment.asset.issuer === null
+      ? Asset.native()
+      : new Asset(payment.asset.code, payment.asset.issuer);
+  const fee = payment.network_fee;
+  checkPasskeyApproval({
+    entry: approval.entry,
+    challenge: Buffer.from(approval.challenge, 'base64url'),
+    shown: {
+      kind: 'payment',
+      account: account.address,
+      token: asset.contractId(chain.networkPassphrase),
+      amount: BigInt(payment.amount),
+      destination: payment.destination,
+      fee: fee.paid_by === 'customer' && fee.amount !== null ? BigInt(fee.amount) : null,
+    },
+    networkPassphrase: chain.networkPassphrase,
+  });
+}
+
 /** Approves what is asked, with a passkey, on the signing page. */
 async function approveWith(
   token: string,
@@ -174,6 +212,7 @@ async function approveWith(
   const begun = await page('approve/begin', { token });
   expect(begun.status, JSON.stringify(begun.body)).toBe(200);
   expect(begun.body.method).toBe('passkey');
+  await checkAsShown(token, begun.body);
   const challenge = options.challenge ?? Buffer.from(begun.body.challenge, 'base64url');
   const answer = passkey.assert(challenge, options.domain);
   return page('approve/finish', {
@@ -305,6 +344,35 @@ describe('an account that a customer makes with a passkey', () => {
     });
     expect(added.status, JSON.stringify(added.body)).toBe(200);
     expect(added.body.approval.allow).toEqual([b64(phone.credentialId)]);
+    // As the page checks it: it adds the passkey just made, with the verifier that the account has.
+    const ownerRule = (await readContextRules(chain.rpc, chain.networkPassphrase, address)).find(
+      (rule) => rule.id === ADMIN_RULE_ID,
+    )!;
+    const [verifier] = ownerRule.signers.flatMap((s) =>
+      s.kind === 'external' ? [s.verifier] : [],
+    );
+    checkPasskeyApproval({
+      entry: added.body.approval.entry,
+      challenge: Buffer.from(added.body.approval.challenge, 'base64url'),
+      shown: {
+        kind: 'add_device',
+        account: address,
+        signer: { verifier: verifier!, publicKey: laptop.keyData() },
+      },
+      networkPassphrase: chain.networkPassphrase,
+    });
+    expect(() =>
+      checkPasskeyApproval({
+        entry: added.body.approval.entry,
+        challenge: Buffer.from(added.body.approval.challenge, 'base64url'),
+        shown: {
+          kind: 'add_device',
+          account: address,
+          signer: { verifier: verifier!, publicKey: new TestPasskey().keyData() },
+        },
+        networkPassphrase: chain.networkPassphrase,
+      }),
+    ).toThrow('another signer');
     // The new device cannot approve itself.
     const itself = await approveWith(backup.body.token, laptop);
     expect(itself.body.error.code).toBe('signature_invalid');

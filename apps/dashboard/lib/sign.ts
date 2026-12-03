@@ -33,8 +33,12 @@ export interface PasskeyOptions {
   exclude: string[];
 }
 
+/**
+ * What the customer signs. A passkey signs the challenge, the digest of the entry: the page checks
+ * that the entry is what it shows before it asks the passkey (lib/sign-check.ts).
+ */
 export type ApprovalOptions =
-  | { method: 'passkey'; challenge: string; rp_id: string; allow: string[] }
+  | { method: 'passkey'; challenge: string; entry: string; rp_id: string; allow: string[] }
   | { method: 'wallet'; transaction: string; network_passphrase: string; address: string };
 
 export class SignError extends Error {

@@ -1,7 +1,27 @@
-import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
-import { scValToNative, xdr } from '@stellar/stellar-sdk';
+import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
+import {
+  Address,
+  Asset,
+  Keypair,
+  Networks,
+  StrKey,
+  scValToNative,
+  xdr,
+} from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { passkeyKeyData, passkeyPublicKey, rawLowS, webAuthnSignature } from './self-custody.js';
+import {
+  addSignerCall,
+  checkPasskeyApproval,
+  ownerRules,
+  passkeyAuthorization,
+  passkeyForwardAuthorization,
+  passkeyKeyData,
+  passkeyPublicKey,
+  rawLowS,
+  type ShownApproval,
+  webAuthnSignature,
+} from './self-custody.js';
+import { authEntryDigest, type ExternalSigner, transferCall } from './smart-account.js';
 
 const ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest();
@@ -110,5 +130,159 @@ describe('a passkey signature', () => {
     expect(Buffer.from(fields.authenticator_data!)).toEqual(authenticatorData);
     expect(Buffer.from(fields.client_data!)).toEqual(clientDataJSON);
     expect(Buffer.from(fields.signature!)).toEqual(Buffer.from(rawLowS(der)));
+  });
+});
+
+describe('what the signing page checks before a passkey signs', () => {
+  const passphrase = Networks.TESTNET;
+  const contract = () => StrKey.encodeContract(randomBytes(32));
+  const account = contract();
+  const token = contract();
+  const forwarder = contract();
+  const destination = Keypair.random().publicKey();
+  const collector = Keypair.random().publicKey();
+  const xlm = Asset.native().contractId(passphrase);
+  const amount = 25_000_000n;
+  const call = transferCall({ token, from: account, to: destination, amount });
+  const payment = (fee: bigint | null): ShownApproval => ({
+    kind: 'payment',
+    account,
+    token,
+    amount,
+    destination,
+    fee,
+  });
+  type Made = { entry: xdr.SorobanAuthorizationEntry; challenge: Uint8Array };
+  const direct = (paid = call, from = account): Made =>
+    passkeyAuthorization({
+      account: from,
+      call: paid,
+      expirationLedger: 1_000,
+      networkPassphrase: passphrase,
+    });
+  const forwarded = (fee: bigint, feeToken = xlm): Made =>
+    passkeyForwardAuthorization({
+      account,
+      forwarder,
+      feeToken,
+      fee,
+      collector,
+      call,
+      expirationLedger: 1_000,
+      networkPassphrase: passphrase,
+    });
+  const check =
+    (made: Made, shown: ShownApproval, networkPassphrase = passphrase) =>
+    () =>
+      checkPasskeyApproval({
+        entry: made.entry.toXDR('base64'),
+        challenge: made.challenge,
+        shown,
+        networkPassphrase,
+      });
+  /** As whoever prepares it would: another tree, with the digest that fits it. */
+  const tampered = (made: Made, more: xdr.SorobanAuthorizedInvocation): Made => {
+    const root = made.entry.rootInvocation;
+    const entry = new xdr.SorobanAuthorizationEntry({
+      credentials: made.entry.credentials,
+      rootInvocation: new xdr.SorobanAuthorizedInvocation({
+        function: root.function,
+        subInvocations: [...root.subInvocations, more],
+      }),
+    });
+    return { entry, challenge: authEntryDigest(entry, ownerRules(entry), passphrase) };
+  };
+
+  it('lets a payment be signed that is the one shown, and pays back no more than the fee shown', () => {
+    expect(check(direct(), payment(null))).not.toThrow();
+    // The business pays the fee after all: the customer pays less than shown.
+    expect(check(direct(), payment(400_000n))).not.toThrow();
+    expect(check(forwarded(300_000n), payment(300_000n))).not.toThrow();
+    expect(check(forwarded(250_000n), payment(300_000n))).not.toThrow();
+    expect(check(forwarded(0n), payment(300_000n))).not.toThrow();
+  });
+
+  it('refuses a payment of anything else, to anybody else, or from another account', () => {
+    const paying = (changes: Partial<{ token: string; to: string; amount: bigint }>) =>
+      direct(transferCall({ token, from: account, to: destination, amount, ...changes }));
+    expect(check(paying({ amount: amount + 1n }), payment(null))).toThrow('not the payment shown');
+    expect(check(paying({ to: Keypair.random().publicKey() }), payment(null))).toThrow(
+      'not the payment shown',
+    );
+    expect(check(paying({ token: contract() }), payment(null))).toThrow('not the payment shown');
+    const theirs = contract();
+    expect(
+      check(
+        direct(transferCall({ token, from: theirs, to: destination, amount }), theirs),
+        payment(null),
+      ),
+    ).toThrow('not for the account shown');
+  });
+
+  it('refuses a fee that is more than shown, or not shown, or not in XLM', () => {
+    expect(check(forwarded(300_001n), payment(300_000n))).toThrow('more than 300000');
+    expect(check(forwarded(300_000n), payment(null))).toThrow('none is shown');
+    expect(check(forwarded(300_000n, token), payment(300_000n))).toThrow('not the payment shown');
+  });
+
+  it('refuses whatever more it would authorize, even with the digest that fits it', () => {
+    const more = (to: string) =>
+      new xdr.SorobanAuthorizedInvocation({
+        function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+          new xdr.InvokeContractArgs({
+            contractAddress: Address.fromString(token).toScAddress(),
+            functionName: 'transfer',
+            args: transferCall({ token, from: account, to, amount: 1n }).args,
+          }),
+        ),
+        subInvocations: [],
+      });
+    const thief = Keypair.random().publicKey();
+    expect(check(tampered(direct(), more(thief)), payment(null))).toThrow('not the payment shown');
+    expect(check(tampered(forwarded(300_000n), more(thief)), payment(300_000n))).toThrow(
+      'not the payment shown',
+    );
+  });
+
+  it('refuses a challenge that is not the digest of the entry, on this network', () => {
+    expect(check({ entry: direct().entry, challenge: direct().challenge }, payment(null))).toThrow(
+      'challenge',
+    );
+    expect(check(direct(), payment(null), Networks.PUBLIC)).toThrow('challenge');
+    expect(() =>
+      checkPasskeyApproval({
+        entry: 'AAAA',
+        challenge: new Uint8Array(32),
+        shown: payment(null),
+        networkPassphrase: passphrase,
+      }),
+    ).toThrow('not an authorization entry');
+  });
+
+  it('lets a backup device be added that is the passkey made, with the verifier of the account', () => {
+    const verifier = contract();
+    const keyData = passkeyKeyData({
+      publicKey: passkeyPublicKey(passkey().spki),
+      domain: 'sign.example.com',
+      credentialId: randomBytes(16),
+    });
+    const adding = (signer: ExternalSigner) => direct(addSignerCall(account, signer));
+    const shown: ShownApproval = {
+      kind: 'add_device',
+      account,
+      signer: { verifier, publicKey: keyData },
+    };
+    expect(check(adding({ verifier, publicKey: keyData }), shown)).not.toThrow();
+    // A verifier of somebody else's, which might take any signature: the account would be theirs.
+    expect(check(adding({ verifier: contract(), publicKey: keyData }), shown)).toThrow(
+      'another signer',
+    );
+    const other = passkeyKeyData({
+      publicKey: passkeyPublicKey(passkey().spki),
+      domain: 'sign.example.com',
+      credentialId: randomBytes(16),
+    });
+    expect(check(adding({ verifier, publicKey: other }), shown)).toThrow('another signer');
+    expect(check(direct(), shown)).toThrow('another signer');
   });
 });

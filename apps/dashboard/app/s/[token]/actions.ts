@@ -2,14 +2,17 @@
 
 import {
   type ApprovalOptions,
+  networkPassphrase,
   type PasskeyOptions,
   type RequestView,
   SignError,
   signCall,
 } from '@/lib/sign';
+import { checkDevice, checkPayment, type ShownPayment, verifierOnChain } from '@/lib/sign-check';
 
 // Public: whoever has the link may do what it asks. What comes from the browser is checked by the
-// signing service: signatures, and everything else.
+// signing service: signatures, and everything else. What the signing service hands over to be
+// signed is checked here, against what the page shows, before the customer is asked to sign it.
 
 export type Result<T> = ({ ok: true } & T) | { ok: false; error: string; code?: string };
 
@@ -24,6 +27,27 @@ async function guarded<T>(run: () => Promise<T>): Promise<Result<T>> {
 }
 
 const text = (value: unknown, most = 40_000) => String(value ?? '').slice(0, most);
+
+/** What the page refused to have signed, as the customer reads it. Why, the log says. */
+function refused(reason: unknown, message: string): SignError {
+  console.error('the signing page refused what it was given to sign:', String(reason));
+  return new SignError(409, 'not_as_shown', message);
+}
+
+/** The payment that the browser showed, as it hands it back. */
+function shownOf(shown: ShownPayment | null): ShownPayment | null {
+  if (!shown || typeof shown !== 'object' || !shown.asset) return null;
+  return {
+    account: text(shown.account, 56),
+    asset: {
+      code: text(shown.asset.code, 12),
+      issuer: shown.asset.issuer === null ? null : text(shown.asset.issuer, 56),
+    },
+    amount: text(shown.amount, 40),
+    destination: text(shown.destination, 69),
+    fee: shown.fee === null ? null : text(shown.fee, 40),
+  };
+}
 
 export async function view(token: string): Promise<Result<{ view: RequestView }>> {
   return guarded(async () => ({
@@ -45,16 +69,51 @@ export async function finishPasskey(
     authenticator_data: string;
     public_key: string;
   },
+  /** For a backup device: the account shown, and the domain that the browser is on. */
+  place: { account: string | null; domain: string },
 ): Promise<Result<{ view?: RequestView; approval?: ApprovalOptions }>> {
-  return guarded(async () =>
-    signCall<{ view?: RequestView; approval?: ApprovalOptions }>('/v1/passkey/finish', {
-      token: text(token, 64),
-      credential_id: text(made.credential_id),
-      client_data_json: text(made.client_data_json),
-      authenticator_data: text(made.authenticator_data),
-      public_key: text(made.public_key),
-    }),
-  );
+  return guarded(async () => {
+    const finished = await signCall<{ view?: RequestView; approval?: ApprovalOptions }>(
+      '/v1/passkey/finish',
+      {
+        token: text(token, 64),
+        credential_id: text(made.credential_id),
+        client_data_json: text(made.client_data_json),
+        authenticator_data: text(made.authenticator_data),
+        public_key: text(made.public_key),
+      },
+    );
+    if (!finished.approval) return finished;
+    // A backup device: what an existing passkey is to approve must add this one, and no other.
+    const account = text(place?.account, 56);
+    let verifier: string;
+    try {
+      verifier = await verifierOnChain(account, networkPassphrase());
+    } catch (error) {
+      console.error('the signing page cannot read the account:', String(error));
+      throw new SignError(
+        503,
+        'unavailable',
+        'This page could not read your account on the network, to check what you would approve. Nothing was signed: try again in a moment.',
+      );
+    }
+    try {
+      await checkDevice({
+        approval: finished.approval,
+        account,
+        domain: text(place?.domain, 253),
+        made: { credential_id: text(made.credential_id), public_key: text(made.public_key) },
+        verifierOf: async () => verifier,
+        networkPassphrase: networkPassphrase(),
+      });
+    } catch (error) {
+      throw refused(
+        error,
+        'What your passkey would approve is not the device that you just added, so nothing was signed. Open the link again to start over.',
+      );
+    }
+    return finished;
+  });
 }
 
 export async function beginWallet(
@@ -82,10 +141,27 @@ export async function finishWallet(
   }));
 }
 
-export async function beginApproval(token: string): Promise<Result<{ approval: ApprovalOptions }>> {
-  return guarded(async () => ({
-    approval: await signCall<ApprovalOptions>('/v1/approve/begin', { token: text(token, 64) }),
-  }));
+export async function beginApproval(
+  token: string,
+  /** The payment that the page shows, as the browser has it. */
+  shown: ShownPayment | null,
+): Promise<Result<{ approval: ApprovalOptions }>> {
+  return guarded(async () => {
+    const approval = await signCall<ApprovalOptions>('/v1/approve/begin', {
+      token: text(token, 64),
+    });
+    try {
+      const payment = shownOf(shown);
+      if (!payment) throw new Error('no payment is shown');
+      checkPayment(approval, payment, networkPassphrase());
+    } catch (error) {
+      throw refused(
+        error,
+        'What you would sign is not exactly the payment shown here (its network fee may have gone up), so nothing was signed. Reload the page, and approve again if it is right.',
+      );
+    }
+    return { approval };
+  });
 }
 
 export async function finishApproval(

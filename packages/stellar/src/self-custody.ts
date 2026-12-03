@@ -1,11 +1,13 @@
 import {
   Account,
   Address,
+  Asset,
   hash,
   Keypair,
   nativeToScVal,
   Operation,
   StrKey,
+  scValToNative,
   type Transaction,
   TransactionBuilder,
   xdr,
@@ -34,7 +36,9 @@ import {
   externalSignerScVal,
   randomNonce,
   readContextRules,
+  transferCall,
   unsignedAuthEntry,
+  v2Credentials,
 } from './smart-account.js';
 import { withHeadroom } from './submit/direct.js';
 
@@ -273,22 +277,53 @@ export function passkeyForwardAuthorization(params: {
   expirationLedger: number;
   networkPassphrase: string;
 }): { entry: xdr.SorobanAuthorizationEntry; challenge: Uint8Array } {
-  const forward = forwardCall(params);
-  const node = (call: ContractCall, sub: xdr.SorobanAuthorizedInvocation[] = []) => {
-    const func = hostFunction(call);
-    if (func.type !== 'hostFunctionTypeInvokeContract') throw new Error('unreachable');
-    return new xdr.SorobanAuthorizedInvocation({
-      function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
-        func.invokeContract,
-      ),
-      subInvocations: sub,
-    });
+  const unsigned = unsignedAuthEntry({
+    account: params.account,
+    call: forwardCall(params),
+    nonce: randomNonce(),
+    expirationLedger: params.expirationLedger,
+  });
+  const entry = new xdr.SorobanAuthorizationEntry({
+    credentials: unsigned.credentials,
+    rootInvocation: forwardInvocation(params),
+  });
+  return {
+    entry,
+    challenge: authEntryDigest(entry, ownerRules(entry), params.networkPassphrase),
   };
-  // What the forwarder calls, in the order that it calls them: the fee, then the call.
-  const children = [
+}
+
+/** What an entry authorizes for `call`, with `sub` beneath it. */
+function invocation(
+  call: ContractCall,
+  sub: xdr.SorobanAuthorizedInvocation[] = [],
+): xdr.SorobanAuthorizedInvocation {
+  const func = hostFunction(call);
+  if (func.type !== 'hostFunctionTypeInvokeContract') throw new Error('unreachable');
+  return new xdr.SorobanAuthorizedInvocation({
+    function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+      func.invokeContract,
+    ),
+    subInvocations: sub,
+  });
+}
+
+/**
+ * What a forwarded call authorizes: the forwarder's call, and beneath it what the forwarder calls,
+ * in the order that it calls them: the fee, then the call.
+ */
+export function forwardInvocation(params: {
+  account: string;
+  forwarder: string;
+  feeToken: string;
+  fee: bigint;
+  collector: string;
+  call: ContractCall;
+}): xdr.SorobanAuthorizedInvocation {
+  return invocation(forwardCall(params), [
     ...(params.fee > 0n
       ? [
-          node({
+          invocation({
             contract: params.feeToken,
             method: 'transfer',
             args: [
@@ -299,22 +334,8 @@ export function passkeyForwardAuthorization(params: {
           }),
         ]
       : []),
-    node(params.call),
-  ];
-  const unsigned = unsignedAuthEntry({
-    account: params.account,
-    call: forward,
-    nonce: randomNonce(),
-    expirationLedger: params.expirationLedger,
-  });
-  const entry = new xdr.SorobanAuthorizationEntry({
-    credentials: unsigned.credentials,
-    rootInvocation: node(forward, children),
-  });
-  return {
-    entry,
-    challenge: authEntryDigest(entry, ownerRules(entry), params.networkPassphrase),
-  };
+    invocation(params.call),
+  ]);
 }
 
 /** The forwarder's call: pay `fee` back, and make `call`. */
@@ -490,4 +511,108 @@ export async function sendSponsored(params: {
   bump.sign(sponsor);
   await params.onSigned?.(Buffer.from(bump.hash()).toString('hex'));
   return sendSigned(params.rpc, bump);
+}
+
+// ---------------------------------------------------------------- what the signing page checks
+
+/**
+ * What a customer is shown, and so all that their passkey may be asked to sign: a payment out of
+ * their account, with the network fee that they pay back if they do; or a new signer for it.
+ */
+export type ShownApproval =
+  | {
+      kind: 'payment';
+      account: string;
+      /** The contract of the asset. */
+      token: string;
+      amount: bigint;
+      destination: string;
+      /**
+       * The most that they pay back of the network fee, in stroops of XLM, as they are shown it;
+       * null when the business pays it.
+       */
+      fee: bigint | null;
+    }
+  | { kind: 'add_device'; account: string; signer: ExternalSigner };
+
+/** The forwarder, fee and collector of a forwarded call, or null if it is not one. */
+function forwardedBy(
+  node: xdr.SorobanAuthorizedInvocation,
+): { forwarder: string; fee: bigint; collector: string } | null {
+  if (node.function.type !== 'sorobanAuthorizedFunctionTypeContractFn') return null;
+  const { contractAddress, functionName, args } = node.function.contractFn;
+  if (functionName.toString() !== 'forward' || args.length !== 7) return null;
+  const [, , fee, collector] = args as [xdr.ScVal, xdr.ScVal, xdr.ScVal, xdr.ScVal];
+  if (fee.type !== 'scvI128') return null;
+  try {
+    return {
+      forwarder: Address.fromScAddress(contractAddress).toString(),
+      fee: scValToNative(fee) as bigint,
+      collector: Address.fromScVal(collector).toString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks that what a passkey is asked to sign is what its customer is shown, and nothing more:
+ * that the entry authorizes exactly that, for that account, and that the challenge is the entry's
+ * digest on this network. A passkey signs a digest, and shows nothing of what it is; this is what
+ * makes the page that shows it, and not whoever prepared the entry, the judge of what the customer
+ * approves.
+ *
+ * A payment goes straight to the token, or through a fee forwarder that pays back, in XLM and
+ * before it, no more than the fee shown. A forwarder can make no other call with the approval:
+ * each call that it makes for the account is in the entry. Throws an Error that says what differs.
+ */
+export function checkPasskeyApproval(params: {
+  /** The entry, as XDR in base64. */
+  entry: string;
+  challenge: Uint8Array;
+  shown: ShownApproval;
+  networkPassphrase: string;
+}): void {
+  const { shown, networkPassphrase } = params;
+  let entry: xdr.SorobanAuthorizationEntry;
+  try {
+    entry = xdr.SorobanAuthorizationEntry.fromXDR(params.entry, 'base64');
+  } catch {
+    throw new Error('it is not an authorization entry');
+  }
+  const account = Address.fromScAddress(v2Credentials(entry).address).toString();
+  if (account !== shown.account) throw new Error(`it is for ${account}, not for the account shown`);
+  const root = entry.rootInvocation.toXDR('base64');
+  const is = (expected: xdr.SorobanAuthorizedInvocation) => root === expected.toXDR('base64');
+  if (shown.kind === 'add_device') {
+    if (!is(invocation(addSignerCall(shown.account, shown.signer)))) {
+      throw new Error('it adds another signer than the new device');
+    }
+  } else {
+    const call = transferCall({
+      token: shown.token,
+      from: shown.account,
+      to: shown.destination,
+      amount: shown.amount,
+    });
+    if (!is(invocation(call))) {
+      const forwarded = forwardedBy(entry.rootInvocation);
+      if (!forwarded) throw new Error('it is not the payment shown');
+      if (shown.fee === null) throw new Error('it pays a network fee back, and none is shown');
+      if (forwarded.fee > shown.fee) {
+        throw new Error(`it pays back ${forwarded.fee} stroops of fee, more than ${shown.fee}`);
+      }
+      const expected = forwardInvocation({
+        account: shown.account,
+        ...forwarded,
+        feeToken: Asset.native().contractId(networkPassphrase),
+        call,
+      });
+      if (!is(expected)) throw new Error('it is not the payment shown');
+    }
+  }
+  const digest = authEntryDigest(entry, ownerRules(entry), networkPassphrase);
+  if (!Buffer.from(digest).equals(Buffer.from(params.challenge))) {
+    throw new Error('the challenge is not the digest of what it authorizes');
+  }
 }

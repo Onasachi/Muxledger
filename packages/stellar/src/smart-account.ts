@@ -242,7 +242,7 @@ export async function signAuthEntry(params: {
   );
 }
 
-function v2Credentials(entry: xdr.SorobanAuthorizationEntry): xdr.SorobanAddressCredentials {
+export function v2Credentials(entry: xdr.SorobanAuthorizationEntry): xdr.SorobanAddressCredentials {
   if (entry.credentials.type !== 'sorobanCredentialsAddressV2') {
     throw new Error(`expected address-bound credentials, got ${entry.credentials.type}`);
   }

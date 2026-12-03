@@ -114,9 +114,12 @@ export interface PasskeyOptions {
   exclude: string[];
 }
 
-/** What the customer signs, and with what. */
+/**
+ * What the customer signs, and with what. A passkey signs the challenge, which is the digest of
+ * the entry: the signing page checks that the entry is what it shows before it asks the passkey.
+ */
 export type ApprovalOptions =
-  | { method: 'passkey'; challenge: string; rp_id: string; allow: string[] }
+  | { method: 'passkey'; challenge: string; entry: string; rp_id: string; allow: string[] }
   | { method: 'wallet'; transaction: string; network_passphrase: string; address: string };
 
 export interface PasskeyMade {
@@ -662,6 +665,7 @@ export class SigningDesk {
     return {
       method: 'passkey',
       challenge: b64(challenge),
+      entry: entry.toXDR('base64'),
       rp_id: this.#o.page.domain,
       allow: open.passkeys.filter((p) => p.signerSince !== null).map((p) => b64(p.credentialId)),
     };

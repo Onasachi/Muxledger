@@ -120,9 +120,10 @@ A payment costs a fraction of an XLM in fees: about 0.03 XLM on Testnet.
 
 - **Customers trust nobody with their money.** Their account accepts no signature but theirs. The business can ask;
   it cannot take. Neither can MuxLedger, nor whoever pays the fees.
-- **Customers trust the signing page to show what they sign.** It is served by whoever runs MuxLedger. It holds no
-  key and sees only signatures, and a passkey signs only on the page's own domain: no other website can have a
-  customer sign for their account. A wallet shows what it signs as well.
+- **Customers trust the signing page to show what they sign.** It is served by whoever runs MuxLedger. It checks
+  what the signing service prepared against what it shows before any passkey signs, holds no key, and sees only
+  signatures; a passkey signs only on the page's own domain, so no other website can have a customer sign for their
+  account. A wallet shows what it signs as well.
 - **The business trusts MuxLedger to tell it what arrived**, and can check it on the network: every account is public.
 - **Whoever runs MuxLedger holds the key of each fee account.** Keep on it what fees need, and no more.
 - **The contracts decide.** A passkey account is the smart account in [`contracts/`](contracts/README.md), with a

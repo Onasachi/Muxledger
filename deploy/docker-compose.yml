@@ -304,7 +304,8 @@ services:
       retries: 4
 
   # The signing page, for customers: on a domain of its own, which their passkeys belong to, in a
-  # process of its own, with no secret but the signing service's token.
+  # process of its own, with no secret but the signing service's token. It checks what the signing
+  # service gives customers to sign against what it shows them, and reads the network for that.
   sign-page:
     <<: *dashboard
     pull_policy: never
@@ -314,8 +315,10 @@ services:
       SIGN_URL: http://sign:8091
       SIGN_TOKEN: ${SIGN_TOKEN:-}
       STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
+      STELLAR_RPC_URL: ${STELLAR_RPC_URL}
+      STELLAR_RPC_HEADERS: ${STELLAR_RPC_HEADERS:-}
     ports: ["${SIGN_PAGE_BIND:-127.0.0.1:3002}:3000"]
-    networks: [front]
+    networks: [front, out]
 
   # docker compose run --rm cli <command>
   cli:

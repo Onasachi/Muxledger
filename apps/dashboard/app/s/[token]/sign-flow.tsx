@@ -4,6 +4,7 @@ import { isConnected, requestAccess, signMessage, signTransaction } from '@stell
 import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import type { ApprovalOptions, PasskeyOptions, RequestView } from '@/lib/sign';
+import type { ShownPayment } from '@/lib/sign-check';
 import {
   askForBackup,
   beginApproval,
@@ -129,6 +130,19 @@ async function connectWallet(): Promise<string> {
   return access.address;
 }
 
+/** The payment as this page shows it: what the customer may be asked to sign, and no more. */
+function shownPayment(view: RequestView): ShownPayment | null {
+  const { payment, account } = view;
+  if (!payment || !account.address) return null;
+  return {
+    account: account.address,
+    asset: { code: payment.asset.code, issuer: payment.asset.issuer },
+    amount: payment.amount,
+    destination: payment.destination,
+    fee: payment.network_fee.paid_by === 'customer' ? payment.network_fee.amount : null,
+  };
+}
+
 function ok<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
   if (!result.ok) throw new Stop((result as unknown as { error: string }).error);
   return result as Extract<T, { ok: true }>;
@@ -177,7 +191,12 @@ export function SignFlow({
       const { options } = ok(await beginPasskey(token));
       const made = await makePasskey(options);
       setStep(view.kind === 'set_up' ? 'Making your account on the network…' : 'One more step…');
-      const finished = ok(await finishPasskey(token, made));
+      const finished = ok(
+        await finishPasskey(token, made, {
+          account: view.account.address,
+          domain: window.location.hostname,
+        }),
+      );
       if (finished.approval?.method === 'passkey') setApproval(finished.approval);
     });
 
@@ -201,7 +220,7 @@ export function SignFlow({
   const approve = (prepared: Extract<ApprovalOptions, { method: 'passkey' }> | null = null) =>
     run(async () => {
       setStep('Preparing…');
-      const options = prepared ?? ok(await beginApproval(token)).approval;
+      const options = prepared ?? ok(await beginApproval(token, shownPayment(view))).approval;
       if (options.method === 'passkey') {
         setStep('Confirm with your passkey…');
         const answer = await signWithPasskey(options);

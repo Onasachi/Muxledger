@@ -156,10 +156,19 @@ waits; it lets the signing service see through what customers did, and ask for n
 hour, on the page where an account was just made. A request only goes forward, and what was signed stays. Tested in
 `test/db/self-custody.test.ts`, and on Testnet in `test/integration/signing.test.ts`.
 
-The signing page itself is code that whoever runs MuxLedger serves: it is what customers trust. It holds no key and
-sees only signatures. It shows every payment before the customer approves it, but a passkey signs a hash of what the
-signing service prepared, and shows nothing of it: customers trust the page and the service to show them truly what
-they sign ([Security](security.md#accounts-that-customers-hold)). A wallet shows what it signs itself.
+## What the signing page checks
+
+A passkey signs a digest of what the signing service prepared, and shows nothing of it. So before it asks a passkey,
+the signing page checks, in a process of its own, that what is to be signed is exactly what it shows: the payment, from
+this account, of this asset and amount to this address, and no more than the network fee shown, paid back in XLM; for a
+backup device, the passkey that the browser has just made, for this page's domain, with the verifier that the
+account's passkeys have on the network, which it reads itself. The challenge has to be the digest of exactly that, on
+this network. A wallet's transaction is checked as well, though the wallet shows it too. Whatever differs, nothing is
+signed, and the customer is told (`checkPasskeyApproval` in `packages/stellar`, `apps/dashboard/lib/sign-check.ts`).
+
+So the signing service alone cannot change what a customer approves. The signing page itself is code that whoever runs
+MuxLedger serves: it is what customers trust ([Security](security.md#accounts-that-customers-hold)). It holds no key
+and sees only signatures.
 
 ## Run it
 
@@ -172,6 +181,7 @@ they sign ([Security](security.md#accounts-that-customers-hold)). A wallet shows
 3. `SIGNING_PAGE_URL` is a domain of its own, `https://` with no path: `https://sign.example.com`. Customers'
    passkeys belong to that domain, so it never changes once a customer has used it. Point it at the `sign-page`
    service (`SIGN_PAGE_BIND`, port 3002 by default) from your TLS proxy. The API uses the same setting to make links.
+   The page reads the network itself (`STELLAR_RPC_URL`), to check backup devices.
 4. `docker compose --profile sign up -d`. The `sign` service has no port outside: only the signing page talks to it.
 
 ## Kept from being archived
