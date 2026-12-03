@@ -1,5 +1,21 @@
 # Changes
 
+## 0.1.0-beta.2 (3 December 2026)
+
+Accounts that customers hold: each customer makes an account of their own on MuxLedger's signing page, with a passkey
+or their Stellar wallet, and approves every payment out of it there.
+
+- `mux.accounts`: `create` (the account, and the link to send the customer), `get`, `list`, `balances`, `deposits`,
+  `setUpLink`, `deviceLink`.
+- `mux.payments`: `create` (with the link to send the customer), `get`, `list`, `cancel`, `waitFor`.
+- `mux.feeAccount`: `get`, and `setPaidBy('business' | 'customer')`: who pays the network fees of what customers pay.
+- Webhook types: `account.ready`, `deposit.received`, `payment.confirmed`, `payment.failed`, `payment.declined`,
+  `device.added`, `fees.low`.
+- `status().tenant.account` is `string | null`: null for a business without a pooled account, as every business made
+  from now on is. TypeScript code that took it for a string has to say what to do without one.
+- `mux.customers`, `mux.transfers` and `mux.withdrawals` are for businesses with a pooled account, made before
+  December 2026. The API answers others `409`, `no_pooled_account`.
+
 ## 0.1.0-beta.1 (2 December 2026)
 
 The first version. For Testnet: MuxLedger has not been audited, and what is here may still change.
