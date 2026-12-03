@@ -1,5 +1,6 @@
 /** Turns ledger objects into API bodies. Big integers become strings. */
 import type {
+  AccountDeposit,
   Asset,
   AssetTotals,
   Balance,
@@ -205,4 +206,17 @@ export const payment = (r: SigningRequest, url: string | null = null) => ({
   expires_at: r.expiresAt.toISOString(),
   created_at: r.createdAt.toISOString(),
   updated_at: r.updatedAt.toISOString(),
+});
+
+export const accountDeposit = (d: AccountDeposit) => ({
+  deposit_id: d.id,
+  account_id: d.accountId,
+  asset: d.asset.issuer ? `${d.asset.code}:${d.asset.issuer}` : 'native',
+  asset_contract: d.asset.contract,
+  amount: d.amount.toString(),
+  from: d.from,
+  to_muxed_id: d.toMuxedId?.toString() ?? null,
+  tx_hash: d.txHash,
+  ledger: d.ledger,
+  closed_at: d.closedAt.toISOString(),
 });

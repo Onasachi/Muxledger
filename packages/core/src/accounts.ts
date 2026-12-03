@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { parseAddress } from '@muxledger/stellar';
 import { type Asset, resolveAsset } from './assets.js';
-import { pgCode, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
+import type { SecretBox } from './crypto.js';
+import { type Database, pgCode, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid } from './ids.js';
 import { enqueue } from './outbox.js';
@@ -838,5 +839,289 @@ export function paymentPayload(r: SigningRequest & { account?: CustomerAccount }
     status: r.status,
     tx_hash: r.txHash,
     error: r.error,
+  };
+}
+
+// ---------------------------------------------------------------- what arrives
+
+/** Something that arrived in a customer's account, as the chain said. */
+export interface AccountDeposit {
+  id: string;
+  tenantId: string;
+  accountId: string;
+  externalRef: string;
+  address: string;
+  asset: Pick<Asset, 'id' | 'code' | 'issuer' | 'contract' | 'decimals'>;
+  amount: bigint;
+  /** Null when the issuer minted it. */
+  from: string | null;
+  toMuxedId: bigint | null;
+  txHash: string;
+  ledger: number;
+  closedAt: Date;
+  eventId: string;
+}
+
+interface DepositRow {
+  id: string;
+  tenant_id: string;
+  customer_account_id: string;
+  external_ref: string;
+  address: string;
+  asset_id: string;
+  code: string;
+  issuer: string | null;
+  contract_c: string;
+  decimals: number;
+  amount: string;
+  from_addr: string | null;
+  to_muxed_id: string | null;
+  tx_hash: string;
+  ledger_seq: string;
+  closed_at: Date;
+  event_id: string;
+}
+
+const DEPOSIT = `d.id, d.tenant_id, d.customer_account_id, a.external_ref, a.address, d.asset_id,
+  s.code, s.issuer, s.contract_c, s.decimals, d.amount::text AS amount, d.from_addr,
+  d.to_muxed_id::text AS to_muxed_id, d.tx_hash, d.ledger_seq::text AS ledger_seq, d.closed_at,
+  d.event_id`;
+const FROM_DEPOSITS = `account_deposits d
+  JOIN customer_accounts a ON a.tenant_id = d.tenant_id AND a.id = d.customer_account_id
+  JOIN assets s ON s.tenant_id = d.tenant_id AND s.id = d.asset_id`;
+
+const deposit = (r: DepositRow): AccountDeposit => ({
+  id: r.id,
+  tenantId: r.tenant_id,
+  accountId: r.customer_account_id,
+  externalRef: r.external_ref,
+  address: r.address,
+  asset: {
+    id: r.asset_id,
+    code: r.code,
+    issuer: r.issuer,
+    contract: r.contract_c,
+    decimals: r.decimals,
+  },
+  amount: BigInt(r.amount),
+  from: r.from_addr,
+  toMuxedId: r.to_muxed_id === null ? null : BigInt(r.to_muxed_id),
+  txHash: r.tx_hash,
+  ledger: Number(r.ledger_seq),
+  closedAt: r.closed_at,
+  eventId: r.event_id,
+});
+
+/** Newest first. */
+export async function listAccountDeposits(
+  db: Queryable,
+  tenantId: string,
+  accountId: string,
+  params: { limit: number; before?: string },
+): Promise<AccountDeposit[]> {
+  const account = await getCustomerAccount(db, tenantId, accountId);
+  const { rows } = await db.query<DepositRow>(
+    `SELECT ${DEPOSIT} FROM ${FROM_DEPOSITS}
+      WHERE d.customer_account_id = $1
+        AND ($2::uuid IS NULL OR (d.ledger_seq, d.event_id) < (SELECT b.ledger_seq, b.event_id
+                                                              FROM account_deposits b
+                                                             WHERE b.customer_account_id = $1
+                                                               AND b.id = $2))
+      ORDER BY d.ledger_seq DESC, d.event_id DESC LIMIT $3`,
+    [account.id, params.before && isUuid(params.before) ? params.before : null, params.limit],
+  );
+  return rows.map(deposit);
+}
+
+export function depositPayload(d: AccountDeposit) {
+  return {
+    id: d.id,
+    account_id: d.accountId,
+    external_ref: d.externalRef,
+    address: d.address,
+    asset: d.asset.issuer ? `${d.asset.code}:${d.asset.issuer}` : 'native',
+    asset_contract: d.asset.contract,
+    amount: d.amount.toString(),
+    from: d.from,
+    to_muxed_id: d.toMuxedId?.toString() ?? null,
+    tx_hash: d.txHash,
+    ledger: d.ledger,
+    closed_at: d.closedAt.toISOString(),
+  };
+}
+
+/** What the chain said arrived somewhere (packages/ingestor: SeenDeposit). */
+interface Seen {
+  eventId: string;
+  contract: string;
+  to: string;
+  from: string | null;
+  amount: bigint;
+  toMuxedId: bigint | null;
+  txHash: string;
+  ledger: number;
+  closedAt: Date;
+}
+
+/**
+ * Where the watch of the chain keeps its position, and what it saw arrive in customers' accounts
+ * (packages/ingestor: AccountWatchStore). Whose account an address is, is asked when it is kept.
+ */
+export function accountWatchStore(db: Database) {
+  return {
+    async position(): Promise<{ cursor: string; ledger: number }> {
+      const { rows } = await db.query<{ cursor: string; ledger_seq: string }>(
+        'SELECT cursor, ledger_seq::text AS ledger_seq FROM account_watch WHERE id = 1',
+      );
+      return { cursor: rows[0]!.cursor, ledger: Number(rows[0]!.ledger_seq) };
+    },
+
+    async contracts(): Promise<string[]> {
+      const { rows } = await db.query<{ contract_c: string }>(
+        `SELECT DISTINCT s.contract_c FROM assets s
+          WHERE EXISTS (SELECT 1 FROM customer_accounts a
+                         WHERE a.tenant_id = s.tenant_id AND a.address IS NOT NULL)
+          ORDER BY 1`,
+      );
+      return rows.map((r) => r.contract_c);
+    },
+
+    async record(
+      from: string,
+      to: { cursor: string; ledger: number },
+      seen: Seen[],
+    ): Promise<number> {
+      return db.tx(async (tx) => {
+        const { rows: at } = await tx.query<{ cursor: string }>(
+          'SELECT cursor FROM account_watch WHERE id = 1 FOR UPDATE',
+        );
+        if (at[0]?.cursor !== from) throw new Error('somebody else moved the watch meanwhile');
+        let kept = 0;
+        if (seen.length > 0) {
+          const { rows: theirs } = await tx.query<{
+            id: string;
+            tenant_id: string;
+            address: string;
+            asset_id: string;
+            contract_c: string;
+          }>(
+            `SELECT a.id, a.tenant_id, a.address, s.id AS asset_id, s.contract_c
+               FROM customer_accounts a
+               JOIN assets s ON s.tenant_id = a.tenant_id
+              WHERE a.address = ANY($1) AND s.contract_c = ANY($2)`,
+            [[...new Set(seen.map((d) => d.to))], [...new Set(seen.map((d) => d.contract))]],
+          );
+          for (const d of seen) {
+            for (const account of theirs) {
+              if (account.address !== d.to || account.contract_c !== d.contract) continue;
+              const { rows } = await tx.query<{ id: string }>(
+                `INSERT INTO account_deposits (tenant_id, customer_account_id, asset_id, event_id,
+                                               amount, from_addr, to_muxed_id, tx_hash,
+                                               ledger_seq, closed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT (customer_account_id, event_id) DO NOTHING RETURNING id`,
+                [
+                  account.tenant_id,
+                  account.id,
+                  account.asset_id,
+                  d.eventId,
+                  d.amount.toString(),
+                  d.from,
+                  d.toMuxedId?.toString() ?? null,
+                  d.txHash,
+                  d.ledger,
+                  d.closedAt,
+                ],
+              );
+              if (!rows[0]) continue;
+              const { rows: made } = await tx.query<DepositRow>(
+                `SELECT ${DEPOSIT} FROM ${FROM_DEPOSITS} WHERE d.id = $1`,
+                [rows[0].id],
+              );
+              const kept_ = deposit(made[0]!);
+              await enqueue(
+                tx,
+                kept_.tenantId,
+                'deposit.received',
+                { deposit: depositPayload(kept_) },
+                kept_.id,
+              );
+              kept += 1;
+            }
+          }
+        }
+        await tx.query('UPDATE account_watch SET cursor = $1, ledger_seq = $2 WHERE id = 1', [
+          to.cursor,
+          to.ledger,
+        ]);
+        return kept;
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------- who pays the fees
+
+/** What a fee account's key is sealed to: its business, and nothing else. */
+const feeAccountContext = (tenantId: string) => `muxledger fee account\0${tenantId}`;
+
+/** The fee account of a business, as the API shows it: where to send XLM for fees. */
+export async function feeAccountOf(
+  db: Queryable,
+  tenantId: string,
+): Promise<{ address: string; createdAt: Date } | null> {
+  const { rows } = await db.query<{ public_key: string; created_at: Date }>(
+    'SELECT public_key, created_at FROM fee_accounts WHERE tenant_id = $1',
+    [tenantId],
+  );
+  return rows[0] ? { address: rows[0].public_key, createdAt: rows[0].created_at } : null;
+}
+
+/** Businesses that have no fee account yet. */
+export async function businessesWithoutFeeAccounts(db: Queryable): Promise<string[]> {
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT t.id FROM tenants t
+      WHERE NOT EXISTS (SELECT 1 FROM fee_accounts f WHERE f.tenant_id = t.id)
+      ORDER BY t.id`,
+  );
+  return rows.map((r) => r.id);
+}
+
+/** Keeps the key of a business's fee account, sealed. False if it has one already. */
+export async function storeFeeAccount(
+  db: Queryable,
+  box: SecretBox,
+  key: { tenantId: string; publicKey: string; secret: string },
+): Promise<boolean> {
+  if (!/^G[A-Z2-7]{55}$/.test(key.publicKey) || !/^S[A-Z2-7]{55}$/.test(key.secret)) {
+    throw new LedgerError('invalid_request', 'not a Stellar key pair');
+  }
+  const { rowCount } = await db.query(
+    `INSERT INTO fee_accounts (tenant_id, public_key, sealed) VALUES ($1, $2, $3)
+     ON CONFLICT (tenant_id) DO NOTHING`,
+    [
+      key.tenantId,
+      key.publicKey,
+      box.seal(Buffer.from(key.secret, 'utf8'), feeAccountContext(key.tenantId)),
+    ],
+  );
+  return rowCount === 1;
+}
+
+/** The key of a business's fee account, for whoever pays its customers' fees. */
+export async function openFeeAccount(
+  db: Queryable,
+  box: SecretBox,
+  tenantId: string,
+): Promise<{ publicKey: string; secret: string } | null> {
+  const { rows } = await db.query<{ public_key: string; sealed: Buffer }>(
+    'SELECT public_key, sealed FROM fee_accounts WHERE tenant_id = $1',
+    [tenantId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    publicKey: row.public_key,
+    secret: box.open(row.sealed, feeAccountContext(tenantId)).toString('utf8'),
   };
 }

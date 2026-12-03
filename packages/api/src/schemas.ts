@@ -413,3 +413,28 @@ export const Payment = Type.Object({
   created_at: Timestamp,
   updated_at: Timestamp,
 });
+
+export const AccountBalance = Type.Object({
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  issuer: Nullable(Type.String()),
+  decimals: Type.Integer(),
+  balance: Amount,
+  trustline: Type.Union([Type.Boolean(), Type.Null()], {
+    description:
+      'For a wallet account and an issued asset: whether it can hold it at all. Null otherwise.',
+  }),
+});
+
+export const AccountDeposit = Type.Object({
+  deposit_id: Uuid,
+  account_id: Uuid,
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  amount: Amount,
+  from: Nullable(Type.String({ description: 'Null when the issuer minted it.' })),
+  to_muxed_id: Nullable(Type.String()),
+  tx_hash: Type.String(),
+  ledger: Type.Integer(),
+  closed_at: Timestamp,
+});

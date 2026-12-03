@@ -1,6 +1,7 @@
 import { setMaxListeners } from 'node:events';
 import { buildServer } from '@muxledger/api';
 import {
+  accountWatchStore,
   booksDigest,
   type Database,
   ledgerSink,
@@ -11,7 +12,7 @@ import {
   type Tenant,
   unlistedSink,
 } from '@muxledger/core';
-import { Ingestor, isExpectedInterruption } from '@muxledger/ingestor';
+import { AccountWatch, Ingestor, isExpectedInterruption } from '@muxledger/ingestor';
 import { Reconciler } from '@muxledger/reconciler';
 import {
   DirectSubmitter,
@@ -127,6 +128,7 @@ const api: Service = async ({ config, db, logger }, signal) => {
     publicPay: config.publicPay,
     trustProxy: config.trustProxy,
     ...(config.signingPageUrl && { signingPageUrl: config.signingPageUrl }),
+    rpc: rpcFor(config),
     reconcileStaleMs: Math.max(900_000, 3 * config.reconcileIntervalMs),
   });
   await app.listen({ host: config.host, port: config.port });
@@ -199,6 +201,23 @@ async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
     log.info({ account: tenant.account }, 'following');
   };
 
+  // What arrives in the accounts that customers hold, for every business at once.
+  const watching = new AccountWatch({
+    source,
+    store: accountWatchStore(db),
+    latestLedger: (s) => rpc.getLatestLedger(s),
+    pollMs: Math.max(2_000, config.ingestPollMs),
+    onPoll: (r) => {
+      if (r.deposits > 0) logger.info({ deposits: r.deposits, ledger: r.ledger }, 'deposits seen');
+    },
+    onError: (error, retryInMs) => {
+      const level = isExpectedInterruption(error) ? 'warn' : 'error';
+      logger[level]({ err: error, retryInMs }, 'watching accounts interrupted');
+    },
+    onSkip: (from, to) =>
+      logger.error({ from, to }, 'ledgers skipped: what arrived in them is not reported'),
+  }).run(signal);
+
   while (!signal.aborted) {
     try {
       for (const tenant of await listTenants(db)) if (!running.has(tenant.id)) start(tenant);
@@ -207,7 +226,7 @@ async function ingestAll(ctx: Context, signal: AbortSignal): Promise<void> {
     }
     await sleep(5_000, signal).catch(() => {});
   }
-  await Promise.all(running.values());
+  await Promise.all([...running.values(), watching]);
 }
 
 export function buildSubmitter(ctx: Pick<Context, 'config' | 'db'>): Submitter {
@@ -385,6 +404,8 @@ const sign: Service = async (ctx, signal) => {
     rpc: rpcFor(config),
     networkPassphrase: config.networkPassphrase,
     sponsor: own.sponsor,
+    sealBox: own.sealBox,
+    ...(own.friendbotUrl && { fund: friendbot(own.friendbotUrl) }),
     wasm: artifacts(),
     page: own.page,
     logger,
@@ -400,6 +421,17 @@ const sign: Service = async (ctx, signal) => {
     desk.tidy().catch((error: unknown) => logger.warn({ err: error }, 'cannot tidy up'));
   const tidying = setInterval(tidy, 30_000);
   tidying.unref();
+  // Stellar archives what nobody extends: every six hours, what would go within a month.
+  const keep = () =>
+    desk.keep().then(
+      (extended) => {
+        if (extended.length > 0) logger.info({ extended }, 'kept from being archived');
+      },
+      (error: unknown) => logger.warn({ err: error }, 'cannot keep accounts from being archived'),
+    );
+  void keep();
+  const keeping = setInterval(keep, 6 * 3_600_000);
+  keeping.unref();
   await app.listen({ host: config.host, port: own.port });
   logger.info(
     { sponsor: own.sponsor.publicKey(), port: own.port, page: own.page.origins[0] },
@@ -407,8 +439,22 @@ const sign: Service = async (ctx, signal) => {
   );
   await aborted(signal);
   clearInterval(tidying);
+  clearInterval(keeping);
   await app.close();
 };
+
+/** Asks a test network's friendbot for XLM. An account that has some already is fine. */
+function friendbot(url: string) {
+  return async (address: string): Promise<void> => {
+    const response = await fetch(`${url}?addr=${encodeURIComponent(address)}`, {
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (response.ok) return;
+    const text = await response.text().catch(() => '');
+    if (/already ?exist|already funded/i.test(text)) return;
+    throw new Error(`friendbot answered HTTP ${response.status}`);
+  };
+}
 
 const REGISTRY: Record<ServiceName, Service> = {
   api,

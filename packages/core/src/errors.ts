@@ -46,6 +46,7 @@ export const ERROR_STATUS = {
   already_set_up: 409,
   not_set_up: 409,
   request_closed: 409,
+  fees_unpaid: 409,
   idempotency_key_reused: 422,
   rate_limited: 429,
   internal: 500,

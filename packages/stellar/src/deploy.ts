@@ -348,6 +348,63 @@ export async function extendContract(
   });
 }
 
+/** Entries that one transaction extends at most. */
+const KEEP_BATCH = 20;
+
+/**
+ * Extends the instance and code of each contract that has less than `below` ledgers left, to
+ * `ledgers` from now, a few at a time. Stellar archives what nobody extends: an archived contract
+ * keeps what it holds, but does nothing until it is restored. Returns the contracts it extended.
+ */
+export async function keepContracts(
+  ctx: DeployContext,
+  params: { contracts: string[]; ledgers: number; below: number },
+): Promise<string[]> {
+  const { rpc } = ctx;
+  const latest = await rpc.getLatestLedger();
+  const instanceKey = (contract: string) =>
+    xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: new Address(contract).toScAddress(),
+        key: xdr.ScVal.scvLedgerKeyContractInstance(),
+        durability: xdr.ContractDataDurability.persistent,
+      }),
+    );
+  const codeKey = (wasmHash: string) =>
+    xdr.LedgerKey.contractCode(
+      new xdr.LedgerKeyContractCode({ hash: new xdr.Hash(Buffer.from(wasmHash, 'hex')) }),
+    );
+  const due: string[] = [];
+  const keys: xdr.LedgerKey[] = [];
+  const codes = new Set<string>();
+  for (const contract of new Set(params.contracts)) {
+    const { exists, liveUntilLedger, wasmHash } = await readContractInstance(rpc, contract);
+    if (!exists || !wasmHash) continue;
+    codes.add(wasmHash);
+    if ((liveUntilLedger ?? 0) - latest >= params.below) continue;
+    due.push(contract);
+    keys.push(instanceKey(contract));
+  }
+  // The code that they run, which lives as long as somebody extends it.
+  const hashes = [...codes];
+  for (let i = 0; i < hashes.length; i += KEEP_BATCH) {
+    const batch = hashes.slice(i, i + KEEP_BATCH);
+    // (Entries come back by key, and not at all if they are gone.)
+    const { entries } = await rpc.getLedgerEntries(batch.map(codeKey));
+    for (const entry of entries) {
+      if ((entry.liveUntilLedger ?? 0) - latest < params.below) keys.push(entry.key);
+    }
+  }
+  for (let i = 0; i < keys.length; i += KEEP_BATCH) {
+    await sendAndWait({
+      ...ctx,
+      operation: Operation.extendFootprintTtl({ extendTo: params.ledgers }),
+      sorobanData: new SorobanDataBuilder().setReadOnly(keys.slice(i, i + KEEP_BATCH)).build(),
+    });
+  }
+  return due;
+}
+
 /** Where an existing account is not what was asked for. */
 async function differencesFrom(
   ctx: DeployContext,

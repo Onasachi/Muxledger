@@ -2,22 +2,27 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   addPasskey,
   askForDeviceAfterSetUp,
+  businessesWithoutFeeAccounts,
   confirmDevice,
   confirmPayment,
   type Database,
   declinePayment,
+  enqueue,
   expireSigningRequests,
   failSigningRequest,
   LedgerError,
   type OpenSigningRequest,
+  openFeeAccount,
   openSigningRequest,
   passkeysOf,
   pgConstraint,
   prepareSigningRequest,
   reopenSigningRequest,
   resubmittedSigningRequest,
+  type SecretBox,
   type SigningRequestStatus,
   setUpAccount,
+  storeFeeAccount,
   submitSigningRequest,
   submittedSigningRequests,
 } from '@muxledger/core';
@@ -33,6 +38,7 @@ import {
   deployOwnedAccount,
   deploySharedContracts,
   type ExternalSigner,
+  keepContracts,
   PasskeyError,
   type PasskeyPage,
   parseSimulation,
@@ -124,8 +130,15 @@ export interface DeskOptions {
   db: Database;
   rpc: RpcClient;
   networkPassphrase: string;
-  /** Pays for accounts and sends what customers approved. It has no say over any account. */
+  /**
+   * Deploys the verifier and policy that accounts use, and keeps accounts from being archived. It
+   * has no say over any account.
+   */
   sponsor: Keypair;
+  /** Seals the keys of businesses' fee accounts, which pay their customers' fees. */
+  sealBox: SecretBox;
+  /** Gives a new fee account its first XLM, on test networks. */
+  fund?: (address: string) => Promise<void>;
   wasm: ContractArtifacts;
   page: PasskeyPage;
   logger: FastifyBaseLogger;
@@ -133,6 +146,17 @@ export interface DeskOptions {
 
 /** How long what a customer signs can be used: about ten minutes. */
 const APPROVAL_LEDGERS = 120;
+/** Ledgers in a day, at five seconds each. */
+const DAY = 17_280;
+/** How long accounts are kept for when they are extended, and how little may be left before. */
+const KEEP_FOR = 120 * DAY;
+const EXTEND_BELOW = 30 * DAY;
+/** XLM, in stroops, that a fee account needs to pay for anything (deploying an account costs most). */
+const MIN_FEES = 20_000_000n;
+/** Below this, its business is told, once a day. */
+const LOW_FEES = 500_000_000n;
+/** What the network keeps of an account: a base reserve of 0.5 XLM, per entry and twice over. */
+const BASE_RESERVE = 5_000_000n;
 
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
 function bytes(text: string, what: string, most = 4_096): Buffer {
@@ -152,33 +176,139 @@ const closed = () => new LedgerError('request_closed', 'This request was closed 
 export class SigningDesk {
   readonly #o: DeskOptions;
   #shared: Promise<SharedContracts> | null = null;
-  #queue: Promise<unknown> = Promise.resolve();
+  readonly #queues = new Map<string, Promise<unknown>>();
+  readonly #feeAccounts = new Map<string, Promise<Keypair>>();
 
   constructor(options: DeskOptions) {
     this.#o = options;
   }
 
-  /** One thing at a time with the sponsor's key, which has one sequence number. */
-  #inTurn<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.#queue.then(fn);
-    this.#queue = run.catch(() => {});
+  /** One thing at a time with a key, which has one sequence number. */
+  #inTurn<T>(key: Keypair, fn: () => Promise<T>): Promise<T> {
+    const run = (this.#queues.get(key.publicKey()) ?? Promise.resolve()).then(fn);
+    this.#queues.set(
+      key.publicKey(),
+      run.catch(() => {}),
+    );
     return run;
   }
 
-  get #ctx() {
-    const { rpc, networkPassphrase, sponsor } = this.#o;
-    return { rpc, networkPassphrase, source: sponsor };
+  #ctx(source: Keypair = this.#o.sponsor) {
+    const { rpc, networkPassphrase } = this.#o;
+    return { rpc, networkPassphrase, source };
   }
 
   /** The verifier and policy that accounts use. (Never call this from within `#inTurn`.) */
   contracts(): Promise<SharedContracts> {
-    this.#shared ??= this.#inTurn(() => deploySharedContracts(this.#ctx, this.#o.wasm)).catch(
-      (error: unknown) => {
-        this.#shared = null;
-        throw error;
-      },
-    );
+    const sponsor = this.#o.sponsor;
+    this.#shared ??= this.#inTurn(sponsor, () =>
+      deploySharedContracts(this.#ctx(), this.#o.wasm),
+    ).catch((error: unknown) => {
+      this.#shared = null;
+      throw error;
+    });
     return this.#shared;
+  }
+
+  // ------------------------------------------------------------ who pays the fees
+
+  /** The fee account of a business: made, and on test networks funded, when it is first needed. */
+  feeAccount(tenantId: string): Promise<Keypair> {
+    let found = this.#feeAccounts.get(tenantId);
+    if (!found) {
+      found = this.#feeAccountOf(tenantId);
+      found.catch(() => this.#feeAccounts.delete(tenantId));
+      this.#feeAccounts.set(tenantId, found);
+    }
+    return found;
+  }
+
+  async #feeAccountOf(tenantId: string): Promise<Keypair> {
+    const { db, sealBox, fund, logger } = this.#o;
+    let key = await openFeeAccount(db, sealBox, tenantId);
+    if (!key) {
+      const made = Keypair.random();
+      await storeFeeAccount(db, sealBox, {
+        tenantId,
+        publicKey: made.publicKey(),
+        secret: made.secret(),
+      });
+      // (Whoever was first.)
+      key = await openFeeAccount(db, sealBox, tenantId);
+      if (key?.publicKey === made.publicKey() && fund) {
+        await fund(made.publicKey()).catch((error: unknown) =>
+          logger.warn({ err: error, tenant: tenantId }, 'cannot fund a new fee account yet'),
+        );
+      }
+    }
+    if (!key) throw new Error(`no fee account for ${tenantId}`);
+    return Keypair.fromSecret(key.secret);
+  }
+
+  /** Makes the fee accounts of businesses that have none, for them to fund. */
+  async makeFeeAccounts(): Promise<void> {
+    for (const tenantId of await businessesWithoutFeeAccounts(this.#o.db)) {
+      await this.feeAccount(tenantId);
+    }
+  }
+
+  /** XLM that an account can spend: what it has beyond what the network keeps. Null if none. */
+  async #spendable(address: string): Promise<bigint | null> {
+    const { entries } = await this.#o.rpc.getLedgerEntries([
+      xdr.LedgerKey.account(
+        new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(address).xdrAccountId() }),
+      ),
+    ]);
+    const data = entries[0]?.data;
+    if (data?.type !== 'account') return null;
+    const kept = (2n + BigInt(data.account.numSubEntries)) * BASE_RESERVE;
+    return BigInt(data.account.balance.toString()) - kept;
+  }
+
+  /**
+   * The fee account that pays for what a customer of this business does, if it can. Otherwise
+   * nothing is done, and the business is told.
+   */
+  async #payer(open: OpenSigningRequest): Promise<Keypair> {
+    const key = await this.feeAccount(open.tenantId);
+    let spendable = await this.#spendable(key.publicKey());
+    if (spendable === null && this.#o.fund) {
+      await this.#o.fund(key.publicKey()).catch(() => {});
+      spendable = await this.#spendable(key.publicKey());
+    }
+    if (spendable === null || spendable < LOW_FEES) {
+      await this.#tellLow(open.tenantId, key.publicKey(), spendable ?? 0n).catch((error: unknown) =>
+        this.#o.logger.warn({ err: error, tenant: open.tenantId }, 'cannot report low fees'),
+      );
+    }
+    if (spendable === null || spendable < MIN_FEES) {
+      throw new LedgerError(
+        'fees_unpaid',
+        `${open.businessName} cannot pay the network's fee right now, so nothing was signed. ` +
+          'Try again later.',
+      );
+    }
+    return key;
+  }
+
+  /** Tells a business that its fee account runs low: once a day. */
+  async #tellLow(tenantId: string, address: string, spendable: bigint): Promise<void> {
+    const day = new Date().toISOString().slice(0, 10);
+    const subject = `fees.low ${day}`;
+    await this.#o.db.tx(async (tx) => {
+      const { rows } = await tx.query(
+        `SELECT 1 FROM outbox WHERE event_id = event_name($1, 'fees.low', $2)`,
+        [tenantId, subject],
+      );
+      if (rows.length > 0) return;
+      await enqueue(
+        tx,
+        tenantId,
+        'fees.low',
+        { fee_account: { address, spendable: (spendable > 0n ? spendable : 0n).toString() } },
+        subject,
+      );
+    });
   }
 
   async #open(token: string): Promise<OpenSigningRequest> {
@@ -304,6 +434,7 @@ export class SigningDesk {
         throw new LedgerError('already_set_up', 'This account was made already');
       }
       const shared = await this.contracts();
+      await this.#payer(open);
       const passkeyId = await addPasskey(this.#o.db, passkey);
       if (!(await submitSigningRequest(this.#o.db, open.id, { passkeyId }))) throw closed();
       await this.#setUp(open.id, shared).catch((error: unknown) => {
@@ -328,8 +459,9 @@ export class SigningDesk {
       .update(`muxledger account\0${open.accountId}\0`)
       .update(passkey.credentialId)
       .digest();
-    const deployed = await this.#inTurn(() =>
-      deployOwnedAccount(this.#ctx, this.#o.wasm, shared, {
+    const payer = await this.feeAccount(open.tenantId);
+    const deployed = await this.#inTurn(payer, () =>
+      deployOwnedAccount(this.#ctx(payer), this.#o.wasm, shared, {
         signers: [{ verifier: shared.webAuthnVerifier, publicKey: passkey.keyData }],
         salt,
       }),
@@ -541,6 +673,7 @@ export class SigningDesk {
           networkPassphrase: this.#o.networkPassphrase,
         }),
       );
+      await this.#payer(open);
       if (await submitSigningRequest(this.#o.db, open.id, { entry: signed.toXDR() })) {
         await this.#send(open.id);
       }
@@ -593,6 +726,7 @@ export class SigningDesk {
     } catch (error) {
       throw cannotPay(error);
     }
+    await this.#payer(open);
     const submitted = await submitSigningRequest(this.#o.db, open.id, {
       entry: signed.toXDR('base64'),
       // (A backup device keeps the passkey that it adds.)
@@ -606,23 +740,24 @@ export class SigningDesk {
   async #send(id: string): Promise<void> {
     const open = await reopenSigningRequest(this.#o.db, id);
     if (open?.status !== 'submitted' || !open.entry) return;
-    const { rpc, networkPassphrase, sponsor, db } = this.#o;
+    const { rpc, networkPassphrase, db } = this.#o;
     const onSigned = (hash: string) => resubmittedSigningRequest(db, id, hash);
     let sent: string | null = null;
     try {
-      const result = await this.#inTurn(() => {
+      const payer = await this.feeAccount(open.tenantId);
+      const result = await this.#inTurn(payer, () => {
         if (open.account.kind === 'wallet') {
           const transaction = TransactionBuilder.fromXDR(
             open.entry!,
             networkPassphrase,
           ) as Transaction;
-          return sendSponsored({ rpc, networkPassphrase, sponsor, transaction, onSigned });
+          return sendSponsored({ rpc, networkPassphrase, sponsor: payer, transaction, onSigned });
         }
         const entry = xdr.SorobanAuthorizationEntry.fromXDR(open.entry!, 'base64');
         return sendAndWait({
           rpc,
           networkPassphrase,
-          source: sponsor,
+          source: payer,
           operation: Operation.invokeHostFunction({ func: invocation(entry), auth: [entry] }),
           onSigned: async (hash) => {
             sent = hash;
@@ -677,6 +812,27 @@ export class SigningDesk {
     return { token: await askForDeviceAfterSetUp(this.#o.db, await this.#open(token)) };
   }
 
+  // ------------------------------------------------------------ keeping accounts
+
+  /**
+   * Extends the passkey accounts that customers made here, and the verifier and policy that they
+   * use, that Stellar would archive within a month. An archived account keeps its money but does
+   * nothing until it is restored. Returns the contracts that it extended.
+   */
+  async keep(): Promise<string[]> {
+    const shared = await this.contracts();
+    const { rows } = await this.#o.db.query<{ address: string }>(
+      `SELECT address FROM customer_accounts WHERE kind = 'passkey' AND address IS NOT NULL`,
+    );
+    return this.#inTurn(this.#o.sponsor, () =>
+      keepContracts(this.#ctx(), {
+        contracts: [shared.webAuthnVerifier, shared.thresholdPolicy, ...rows.map((r) => r.address)],
+        ledgers: KEEP_FOR,
+        below: EXTEND_BELOW,
+      }),
+    );
+  }
+
   // ------------------------------------------------------------ seeing things through
 
   /**
@@ -686,6 +842,9 @@ export class SigningDesk {
   async tidy(): Promise<void> {
     const { db, rpc, logger } = this.#o;
     await expireSigningRequests(db);
+    await this.makeFeeAccounts().catch((error: unknown) =>
+      logger.warn({ err: error }, 'cannot make fee accounts yet'),
+    );
     for (const id of await submittedSigningRequests(db, { quietFor: 60, limit: 20 })) {
       try {
         const open = await reopenSigningRequest(db, id);

@@ -292,6 +292,8 @@ services:
       DATABASE_URL: postgres://muxledger_sign:${SIGN_DB_PASSWORD:-}@postgres:5432/muxledger
       SIGN_TOKEN: ${SIGN_TOKEN:-}
       SIGN_SPONSOR_SECRET_KEY: ${SIGN_SPONSOR_SECRET_KEY:-}
+      SIGN_SEAL_KEY: ${SIGN_SEAL_KEY:-}
+      SIGN_FRIENDBOT_URL: ${SIGN_FRIENDBOT_URL:-}
       SIGNING_PAGE_URL: ${SIGNING_PAGE_URL:-}
     networks: [data, front, out]
     depends_on: *after-migration

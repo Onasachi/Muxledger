@@ -10,6 +10,7 @@ import {
   createCustomerAccount,
   customerBalances,
   customerEntries,
+  feeAccountOf,
   findByMuxedId,
   getCursor,
   getCustomer,
@@ -22,6 +23,7 @@ import {
   idempotent,
   LedgerError,
   latestReconciliations,
+  listAccountDeposits,
   listAssets,
   listCustomerAccounts,
   listCustomers,
@@ -47,7 +49,7 @@ import {
   transfer,
   type WithdrawalStatus,
 } from '@muxledger/core';
-import { decodeMuxedContract, isMuxedContract } from '@muxledger/stellar';
+import { decodeMuxedContract, isMuxedContract, readHolding } from '@muxledger/stellar';
 import type {
   FastifyBaseLogger,
   FastifyInstance,
@@ -253,6 +255,118 @@ export function registerRoutes(app: App, options: ApiOptions): void {
     },
     async (request) =>
       present.account(await getCustomerAccount(db, request.apiKey.tenantId, request.params.id)),
+  );
+
+  app.get(
+    '/v1/fee-account',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'Where the network fees of your customers come from',
+        description:
+          'Your business pays the fees of what its customers do: making accounts, adding ' +
+          'devices, payments. Keep XLM here; on Testnet it gets some by itself. It has no say ' +
+          'over anybody’s money.',
+        tags: ['accounts'],
+        response: {
+          200: Type.Object({
+            address: Type.String(),
+            balance: Type.String({ description: 'XLM, in stroops.' }),
+            created_at: Type.String({ format: 'date-time' }),
+          }),
+          ...errors,
+        },
+      },
+    },
+    async (request) => {
+      offered();
+      const found = await feeAccountOf(db, request.apiKey.tenantId);
+      if (!found) {
+        throw new LedgerError(
+          'not_found',
+          'your fee account is made within a minute of your business: ask again soon',
+        );
+      }
+      const { rpc } = options;
+      if (!rpc) throw new LedgerError('unavailable', 'this server reads nothing from the chain');
+      const native = await readHolding(
+        rpc,
+        options.networkPassphrase,
+        { contract: '', code: 'XLM', issuer: null },
+        found.address,
+      );
+      return {
+        address: found.address,
+        balance: native.balance.toString(),
+        created_at: found.createdAt.toISOString(),
+      };
+    },
+  );
+
+  app.get(
+    '/v1/accounts/:id/balances',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'What an account that a customer holds has, as the chain says',
+        description: 'Of each asset that your business lists. Read from the network, now.',
+        tags: ['accounts'],
+        params: s.IdParams,
+        response: { 200: Type.Object({ data: Type.Array(s.AccountBalance) }), ...errors },
+      },
+    },
+    async (request) => {
+      const { tenantId } = request.apiKey;
+      const account = await getCustomerAccount(db, tenantId, request.params.id);
+      const address = account.address;
+      if (address === null) {
+        throw new LedgerError('not_set_up', 'the customer has not made this account yet');
+      }
+      const { rpc } = options;
+      if (!rpc) {
+        throw new LedgerError('unavailable', 'this server reads no balances from the chain');
+      }
+      const assets = await listAssets(db, tenantId);
+      const data = await Promise.all(
+        assets.map(async (asset) => {
+          const holding = await readHolding(rpc, options.networkPassphrase, asset, address);
+          return {
+            asset: asset.issuer ? `${asset.code}:${asset.issuer}` : 'native',
+            asset_contract: asset.contract,
+            issuer: asset.issuer,
+            decimals: asset.decimals,
+            balance: holding.balance.toString(),
+            trustline: holding.trustline,
+          };
+        }),
+      );
+      return { data };
+    },
+  );
+
+  app.get(
+    '/v1/accounts/:id/deposits',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'What arrived in an account that a customer holds, newest first',
+        description:
+          'As it was seen on the chain, from when the account was made: the same as the ' +
+          '`deposit.received` webhooks.',
+        tags: ['accounts'],
+        params: s.IdParams,
+        querystring: Type.Object({ ...s.PageQuery }),
+        response: { 200: s.page(s.AccountDeposit), ...errors },
+      },
+    },
+    async (request) => {
+      const { limit, cursor } = paging(request.query, /^[0-9a-f-]{36}$/);
+      const deposits = await listAccountDeposits(db, request.apiKey.tenantId, request.params.id, {
+        limit,
+        ...(cursor && { before: cursor }),
+      });
+      return paged(deposits, limit, present.accountDeposit, (d) => d.id);
+    },
   );
 
   app.post(

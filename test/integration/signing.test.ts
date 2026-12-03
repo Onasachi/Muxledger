@@ -1,7 +1,21 @@
 import { randomBytes } from 'node:crypto';
 import { buildServer } from '@muxledger/api';
-import { createApiKey, createAsset, createTenant, type Database } from '@muxledger/core';
-import { simulateRead } from '@muxledger/stellar';
+import {
+  accountWatchStore,
+  createApiKey,
+  createAsset,
+  createTenant,
+  type Database,
+  SecretBox,
+} from '@muxledger/core';
+import { AccountWatch } from '@muxledger/ingestor';
+import {
+  keepContracts,
+  RpcEventSource,
+  readContractInstance,
+  simulateRead,
+  sleep,
+} from '@muxledger/stellar';
 import { Address, Keypair, StrKey, scValToNative, TransactionBuilder } from '@stellar/stellar-sdk';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
@@ -24,7 +38,10 @@ const logger = pino({ level: 'silent' });
 let chain: Chain;
 let usd: TestAsset;
 let owner: Database;
+let database_: Awaited<ReturnType<typeof createDatabase>>;
+let ingestor: Database;
 let drop: () => Promise<void>;
+let sponsor: Keypair;
 let api: Awaited<ReturnType<typeof buildServer>>;
 let sign: Awaited<ReturnType<typeof buildSignServer>>;
 let key: string;
@@ -34,7 +51,9 @@ beforeAll(async () => {
   chain = await Chain.create(inject('rpcUrl'), inject('networkPassphrase'));
   usd = await chain.issueAsset('USDC');
   const database = await createDatabase(inject('databaseUrl'));
+  database_ = database;
   owner = database.owner;
+  ingestor = database.as('ingestor');
   drop = database.drop;
   const tenant = await owner.tx(async (tx) => {
     const made = await createTenant(tx, {
@@ -64,13 +83,18 @@ beforeAll(async () => {
     networkPassphrase: chain.networkPassphrase,
     logger,
     signingPageUrl: PAGE,
+    rpc: chain.rpc,
   });
+  sponsor = await chain.fundedAccount();
   const desk = new SigningDesk({
     db: database.as('sign'),
     rpc: chain.rpc,
     networkPassphrase: chain.networkPassphrase,
-    // Pays for everything, and has no say over any account.
-    sponsor: await chain.fundedAccount(),
+    // Deploys what accounts use, and has no say over any account.
+    sponsor,
+    // The business's own fee account pays for what its customers do.
+    sealBox: new SecretBox('33'.repeat(32)),
+    fund: (address) => chain.friendbot(address),
     wasm: artifacts(),
     page: { domain: SIGNING_DOMAIN, origins: [`https://${SIGNING_DOMAIN}`] },
     logger,
@@ -304,6 +328,12 @@ describe('an account that a customer makes with a passkey', () => {
       'device.added',
       'payment.confirmed',
     ]);
+
+    // The business paid for all of it, from its own fee account (Friendbot gave it 10,000 XLM).
+    const fees = await business('GET', '/v1/fee-account');
+    expect(fees.body.address).toMatch(/^G[A-Z2-7]{55}$/);
+    expect(BigInt(fees.body.balance)).toBeLessThan(100_000_000_000n);
+    expect(BigInt(fees.body.balance)).toBeGreaterThan(99_000_000_000n);
   }, 900_000);
 });
 
@@ -359,4 +389,173 @@ describe('an account that a customer connects with their wallet', () => {
     expect(await balance(shop)).toBe(50_000_000n);
     expect(await balance(wallet.publicKey())).toBe(150_000_000n);
   }, 600_000);
+});
+
+describe('what arrives in customers’ accounts', () => {
+  it('is reported once, and what they hold is what the chain says', async () => {
+    const watch = new AccountWatch({
+      source: new RpcEventSource({ rpc: chain.rpc }),
+      store: accountWatchStore(ingestor),
+      latestLedger: () => chain.rpc.getLatestLedger(),
+    });
+    const asked = await business('POST', '/v1/accounts', { external_ref: 'cy' });
+    const accountId = asked.body.account.account_id as string;
+    const made = await makeWithPasskey(tokenOf(asked.body.set_up.url), new TestPasskey());
+    const address = made.body.view.account.address as string;
+    // The watch starts from now.
+    await watch.pollOnce();
+
+    const payer = await chain.holder(usd, 100_000_000n);
+    await chain.transfer(payer, usd.contract, address, 40_000_000n);
+    let seen: { amount: string; from: string; tx_hash: string }[] = [];
+    for (let tries = 0; tries < 30 && seen.length === 0; tries++) {
+      await watch.pollOnce();
+      seen = (await business('GET', `/v1/accounts/${accountId}/deposits`)).body.data;
+      if (seen.length === 0) await sleep(2_000);
+    }
+    expect(seen).toEqual([
+      expect.objectContaining({
+        amount: '40000000',
+        from: payer.publicKey(),
+        asset_contract: usd.contract,
+      }),
+    ]);
+    // Read again, kept once.
+    await watch.pollOnce();
+    expect((await business('GET', `/v1/accounts/${accountId}/deposits`)).body.data).toHaveLength(1);
+    const { rows } = await owner.query<{ payload: { deposit: { amount: string } } }>(
+      `SELECT payload FROM outbox WHERE tenant_id = $1 AND event_type = 'deposit.received'`,
+      [tenantId],
+    );
+    expect(rows.map((r) => r.payload.deposit.amount)).toEqual(['40000000']);
+
+    // What it holds, as the chain says.
+    const held = await business('GET', `/v1/accounts/${accountId}/balances`);
+    expect(held.body.data).toEqual([
+      expect.objectContaining({
+        asset_contract: usd.contract,
+        balance: '40000000',
+        trustline: null,
+      }),
+    ]);
+    // A wallet that cannot hold the asset says so.
+    const wallet = await chain.fundedAccount();
+    const other = await business('POST', '/v1/accounts', { external_ref: 'dee' });
+    const token = tokenOf(other.body.set_up.url);
+    const begun = await page('wallet/begin', { token, address: wallet.publicKey() });
+    await page('wallet/finish', {
+      token,
+      address: wallet.publicKey(),
+      signature: Buffer.from(wallet.signMessage(begun.body.message)).toString('base64'),
+    });
+    const theirs = await business('GET', `/v1/accounts/${other.body.account.account_id}/balances`);
+    expect(theirs.body.data).toEqual([expect.objectContaining({ balance: '0', trustline: false })]);
+
+    // Kept from being archived: here, whatever it has left.
+    const before = await readContractInstance(chain.rpc, address);
+    const extended = await keepContracts(chain.context(sponsor), {
+      contracts: [address],
+      ledgers: 120 * 17_280,
+      below: 1_000 * 17_280,
+    });
+    expect(extended).toEqual([address]);
+    const after = await readContractInstance(chain.rpc, address);
+    expect(after.liveUntilLedger!).toBeGreaterThan(before.liveUntilLedger!);
+    expect(after.liveUntilLedger! - after.ledger).toBeGreaterThan(119 * 17_280);
+  }, 600_000);
+});
+
+describe('a business whose fee account is empty', () => {
+  it('cannot have anything sent for its customers, and is told', async () => {
+    const broke = await owner.tx(async (tx) => {
+      const made = await createTenant(tx, {
+        name: 'Broke',
+        account: StrKey.encodeContract(randomBytes(32)),
+        startLedger: 1,
+      });
+      await createAsset(tx, {
+        tenantId: made.id,
+        contract: usd.contract,
+        code: 'USDC',
+        issuer: usd.issuer.publicKey(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1,
+      });
+      return made;
+    });
+    const { key: brokeKey } = await createApiKey(owner, {
+      tenantId: broke.id,
+      name: 'test',
+      scopes: ['read', 'write'],
+    });
+    // A signing service that cannot fund fee accounts, as on the public network.
+    const unfunded = await buildSignServer({
+      desk: new SigningDesk({
+        db: database_.as('sign'),
+        rpc: chain.rpc,
+        networkPassphrase: chain.networkPassphrase,
+        sponsor,
+        sealBox: new SecretBox('33'.repeat(32)),
+        wasm: artifacts(),
+        page: { domain: SIGNING_DOMAIN, origins: [`https://${SIGNING_DOMAIN}`] },
+        logger,
+      }),
+      logger,
+      token: SIGN_TOKEN,
+    });
+    const call = async (path: string, body: object) => {
+      const response = await unfunded.inject({
+        method: 'POST',
+        url: `/v1/${path}`,
+        headers: { authorization: `Bearer ${SIGN_TOKEN}` },
+        payload: body,
+      });
+      return { status: response.statusCode, body: response.json() };
+    };
+    try {
+      const asked = await api.inject({
+        method: 'POST',
+        url: '/v1/accounts',
+        headers: { authorization: `Bearer ${brokeKey}`, 'idempotency-key': 'broke-1' },
+        payload: { external_ref: 'eve' },
+      });
+      const token = tokenOf(asked.json().set_up.url);
+      const begun = await call('passkey/begin', { token });
+      const made = new TestPasskey().register(Buffer.from(begun.body.challenge, 'base64url'));
+      const refused = await call('passkey/finish', {
+        token,
+        credential_id: b64(made.credentialId),
+        client_data_json: b64(made.clientDataJSON),
+        authenticator_data: b64(made.authenticatorData),
+        public_key: b64(made.publicKey),
+      });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toMatchObject({
+        code: 'fees_unpaid',
+        message: expect.stringContaining('Broke cannot pay the network'),
+      });
+      // Nothing was made, and the link still works for when it can pay.
+      expect((await call('view', { token })).body).toMatchObject({
+        status: 'waiting',
+        account: { kind: null },
+      });
+      const { rows } = await owner.query<{ payload: { fee_account: { address: string } } }>(
+        `SELECT payload FROM outbox WHERE tenant_id = $1 AND event_type = 'fees.low'`,
+        [broke.id],
+      );
+      expect(rows).toHaveLength(1);
+      const fees = await api.inject({
+        method: 'GET',
+        url: '/v1/fee-account',
+        headers: { authorization: `Bearer ${brokeKey}` },
+      });
+      expect(fees.json()).toMatchObject({
+        address: rows[0]!.payload.fee_account.address,
+        balance: '0',
+      });
+    } finally {
+      await unfunded.close();
+    }
+  }, 300_000);
 });

@@ -5,6 +5,7 @@ export * from './destination.js';
 export * from './errors.js';
 export * from './event-id.js';
 export * from './event-source.js';
+export * from './holdings.js';
 export * from './ledger-source.js';
 export * from './payment.js';
 export * from './retry.js';

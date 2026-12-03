@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  accountWatchStore,
   addPasskey,
   askForDevice,
   askForDeviceAfterSetUp,
   askForPayment,
   askToSetUp,
+  businessesWithoutFeeAccounts,
   cancelSigningRequest,
   confirmDevice,
   confirmPayment,
@@ -15,16 +17,21 @@ import {
   declinePayment,
   expireSigningRequests,
   failSigningRequest,
+  feeAccountOf,
   getCustomerAccount,
   getSigningRequest,
+  listAccountDeposits,
   listCustomerAccounts,
   listSigningRequests,
   type OpenSigningRequest,
+  openFeeAccount,
   openSigningRequest,
   passkeysOf,
   prepareSigningRequest,
   reopenSigningRequest,
+  SecretBox,
   setUpAccount,
+  storeFeeAccount,
   submitSigningRequest,
   submittedSigningRequests,
 } from '@muxledger/core';
@@ -664,5 +671,221 @@ describe('the signing service', () => {
     expect(await code(sign.tx((tx) => confirmPayment(tx, fake, 'aa'.repeat(32))))).toBe(
       'request_closed',
     );
+  });
+});
+
+describe('what arrives in customers’ accounts', () => {
+  const seen = (
+    to: string,
+    contract: string,
+    n: number,
+    over: Partial<Parameters<ReturnType<typeof accountWatchStore>['record']>[2][number]> = {},
+  ) => ({
+    eventId: `${String(n).padStart(19, '0')}-0000000000`,
+    contract,
+    to,
+    from: Keypair.random().publicKey(),
+    amount: 25_000_000n,
+    toMuxedId: null,
+    txHash: `${n}`.padStart(64, 'a'),
+    ledger: n,
+    closedAt: new Date(1_800_000_000_000 + n * 5_000),
+    ...over,
+  });
+
+  it('is kept for the business whose customer it is, once, and reported', async () => {
+    const a = await business('A');
+    const b = await business('B');
+    const watch = accountWatchStore(as('ingestor'));
+    expect(await watch.position()).toEqual({ cursor: '', ledger: 0 });
+    // Nobody holds an account yet: nothing to watch.
+    expect(await watch.contracts()).toEqual([]);
+    const { account } = await accountOf(a.tenant.id);
+    expect(await watch.contracts()).toEqual([a.usdc.contract]);
+
+    // A wallet that is the account of a customer of both businesses.
+    const wallet = Keypair.random().publicKey();
+    for (const tenant of [a.tenant.id, b.tenant.id]) {
+      const made = await api.tx((tx) => createCustomerAccount(tx, tenant, 'shared'));
+      const open = (await openSigningRequest(
+        sign,
+        (
+          await api.tx((tx) => askToSetUp(tx, tenant, made.id))
+        ).token,
+      ))!;
+      await sign.tx((tx) => setUpAccount(tx, open, { kind: 'wallet', address: wallet }));
+    }
+    expect((await watch.contracts()).sort()).toEqual([a.usdc.contract, b.usdc.contract].sort());
+
+    const start = '0000000000000000001-0000000000';
+    const position = await watch.position();
+    await watch.record(position.cursor, { cursor: start, ledger: 1 }, []);
+    const deposits = [
+      seen(account.address!, a.usdc.contract, 10, { from: null }),
+      // Of an asset that the business does not list: not its business.
+      seen(account.address!, b.usdc.contract, 11),
+      // Nobody's.
+      seen(Keypair.random().publicKey(), a.usdc.contract, 12),
+      seen(wallet, a.usdc.contract, 13),
+      seen(wallet, b.usdc.contract, 14, { toMuxedId: 42n }),
+    ];
+    const next = { cursor: '0000000000000000020-0000000000', ledger: 20 };
+    expect(await watch.record(start, next, deposits)).toBe(3);
+    expect(await watch.position()).toEqual(next);
+    // The same again, from where it was: refused, as somebody moved it.
+    await expect(watch.record(start, next, deposits)).rejects.toThrow('moved');
+    // And seen again from where it is now, kept once.
+    expect(await watch.record(next.cursor, next, deposits)).toBe(0);
+
+    const ofA = await listAccountDeposits(api, a.tenant.id, account.id, { limit: 10 });
+    expect(ofA.map((d) => [d.ledger, d.from, d.amount])).toEqual([[10, null, 25_000_000n]]);
+    const sharedA = await listCustomerAccounts(api, a.tenant.id, {
+      limit: 5,
+      externalRef: 'shared',
+    });
+    const sharedB = await listCustomerAccounts(api, b.tenant.id, {
+      limit: 5,
+      externalRef: 'shared',
+    });
+    expect(
+      (await listAccountDeposits(api, a.tenant.id, sharedA[0]!.id, { limit: 10 })).map(
+        (d) => d.ledger,
+      ),
+    ).toEqual([13]);
+    const [ofB] = await listAccountDeposits(api, b.tenant.id, sharedB[0]!.id, { limit: 10 });
+    expect(ofB).toMatchObject({ ledger: 14, toMuxedId: 42n, asset: { contract: b.usdc.contract } });
+    // Each business sees its own.
+    expect(await code(listAccountDeposits(api, b.tenant.id, account.id, { limit: 10 }))).toBe(
+      'account_not_found',
+    );
+
+    const events = (await webhooks(a.tenant.id)).filter((e) => e.event_type === 'deposit.received');
+    expect(events).toHaveLength(2);
+    expect(events[0]!.payload).toEqual({
+      deposit: {
+        id: ofA[0]!.id,
+        account_id: account.id,
+        external_ref: account.externalRef,
+        address: account.address,
+        asset: expect.stringMatching(/^USDC:G/),
+        asset_contract: a.usdc.contract,
+        amount: '25000000',
+        from: null,
+        to_muxed_id: null,
+        tx_hash: deposits[0]!.txHash,
+        ledger: 10,
+        closed_at: deposits[0]!.closedAt.toISOString(),
+      },
+    });
+  });
+
+  it('stays as it was seen, and the watch only goes forward', async () => {
+    const a = await business('A');
+    const { account } = await accountOf(a.tenant.id);
+    const watch = accountWatchStore(as('ingestor'));
+    const at = { cursor: '0000000000000000030-0000000000', ledger: 30 };
+    await watch.record('', at, [seen(account.address!, a.usdc.contract, 25)]);
+    for (const sql of ['UPDATE account_deposits SET amount = 1', 'DELETE FROM account_deposits']) {
+      expect(await message(owner.query(sql)), sql).toMatch(/cannot be (changed|deleted)/);
+    }
+    expect(
+      await message(
+        as('ingestor').query('UPDATE account_watch SET ledger_seq = 29, cursor = $1', [at.cursor]),
+      ),
+    ).toBe('the watch does not go back');
+    // Only the ingestor keeps them, and reports them.
+    for (const role of ['api', 'sign', 'withdrawals'] as const) {
+      expect(
+        await code(
+          as(role).query(
+            `INSERT INTO account_deposits (tenant_id, customer_account_id, asset_id, event_id, amount,
+                                           tx_hash, ledger_seq, closed_at)
+             VALUES ($1, $2, $3, '0000000000000000031-0000000000', 1, $4, 31, now())`,
+            [a.tenant.id, account.id, a.usdc.id, 'b'.repeat(64)],
+          ),
+        ),
+        role,
+      ).toBe('42501');
+    }
+    expect(
+      await message(
+        as('sign').query(
+          `INSERT INTO outbox (tenant_id, event_type, payload) VALUES ($1, 'deposit.received', '{}')`,
+          [a.tenant.id],
+        ),
+      ),
+    ).toBe('deposit.received cannot be reported from here');
+  });
+});
+
+describe('the fee account of a business', () => {
+  it('is one per business, sealed, and shows only its address', async () => {
+    const a = await business('A');
+    const b = await business('B');
+    const box = new SecretBox('55'.repeat(32));
+    expect((await businessesWithoutFeeAccounts(sign)).sort()).toEqual(
+      [a.tenant.id, b.tenant.id].sort(),
+    );
+    const key = Keypair.random();
+    const store = (tenantId: string, k = key) =>
+      storeFeeAccount(sign, box, { tenantId, publicKey: k.publicKey(), secret: k.secret() });
+    expect(await store(a.tenant.id)).toBe(true);
+    expect(await store(a.tenant.id, Keypair.random())).toBe(false);
+    // An address pays for one business.
+    expect(await code(store(b.tenant.id))).toBe('23505');
+    expect(await businessesWithoutFeeAccounts(sign)).toEqual([b.tenant.id]);
+    expect(await openFeeAccount(sign, box, a.tenant.id)).toEqual({
+      publicKey: key.publicKey(),
+      secret: key.secret(),
+    });
+    expect(await openFeeAccount(sign, box, b.tenant.id)).toBeNull();
+    await expect(
+      openFeeAccount(sign, new SecretBox('66'.repeat(32)), a.tenant.id),
+    ).rejects.toThrow();
+    // Sealed to its business: moved to another, it does not open.
+    await owner.query('ALTER TABLE fee_accounts DISABLE TRIGGER USER');
+    const other = Keypair.random();
+    await owner.query(
+      `INSERT INTO fee_accounts (tenant_id, public_key, sealed)
+       SELECT $1, $2, sealed FROM fee_accounts WHERE tenant_id = $3`,
+      [b.tenant.id, other.publicKey(), a.tenant.id],
+    );
+    await owner.query('ALTER TABLE fee_accounts ENABLE TRIGGER USER');
+    await expect(openFeeAccount(sign, box, b.tenant.id)).rejects.toThrow();
+
+    // The API shows where to send XLM, and nothing else.
+    expect(await feeAccountOf(api, a.tenant.id)).toMatchObject({ address: key.publicKey() });
+    expect(await code(api.query('SELECT sealed FROM fee_accounts'))).toBe('42501');
+    for (const role of [
+      'ingestor',
+      'withdrawals',
+      'webhooks',
+      'reconciler',
+      'onboarding',
+    ] as const) {
+      expect(await code(as(role).query('SELECT public_key FROM fee_accounts')), role).toBe('42501');
+    }
+    // It stays what it is.
+    expect(
+      await message(
+        owner.query(`UPDATE fee_accounts SET public_key = $1`, [Keypair.random().publicKey()]),
+      ),
+    ).toBe('fee_accounts cannot be changed like that');
+    expect(await message(owner.query('DELETE FROM fee_accounts'))).toBe(
+      'rows of fee_accounts cannot be deleted',
+    );
+  });
+
+  it('runs low, and the business is told: by the signing service alone', async () => {
+    const a = await business('A');
+    const report = (role: 'sign' | 'api') =>
+      code(
+        as(role).query(
+          `INSERT INTO outbox (tenant_id, event_type, subject, payload) VALUES ($1, 'fees.low', 'x', '{}')`,
+          [a.tenant.id],
+        ),
+      );
+    expect(await report('sign')).toBe('done');
+    expect(await report('api')).toBe('23000');
   });
 });

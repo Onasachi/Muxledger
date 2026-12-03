@@ -10,6 +10,7 @@ import {
   type Scope,
   sha256,
 } from '@muxledger/core';
+import type { RpcClient } from '@muxledger/stellar';
 import Fastify, { type FastifyBaseLogger, type FastifyError } from 'fastify';
 import { registerRoutes } from './routes.js';
 
@@ -40,6 +41,8 @@ export interface ApiOptions {
    * page. Without it, this API offers no such accounts.
    */
   signingPageUrl?: string;
+  /** Where balances of customers' own accounts are read: the chain. */
+  rpc?: RpcClient;
 }
 
 export async function buildServer(options: ApiOptions) {

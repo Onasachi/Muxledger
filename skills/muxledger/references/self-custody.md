@@ -11,13 +11,14 @@ will give way to this.
 
 ## Who holds which key
 
-| Key                       | Where it is                                                                                    | What it can do                                                                                         |
-| ------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| The customer's passkey    | On their phone, laptop or security key. It never leaves it, and the signing page never sees it | Signs for their account, with their face, fingerprint or PIN: every payment, and every device they add |
-| A backup device's passkey | On the other device                                                                            | The same, once a passkey that the account has already approved it                                      |
-| The customer's wallet key | In their wallet (Varial, called Freighter until October 2026)                                  | For a wallet account: everything, as it always could. Their wallet's own account is their account here |
-| Your API key              | On your server                                                                                 | Asks for accounts, payments and backup devices, and reads them. Moves nothing                          |
-| The sponsor key           | On the server of whoever runs MuxLedger                                                        | Pays the fees of customers' accounts and payments. It has no say over any account                      |
+| Key                       | Where it is                                                                                    | What it can do                                                                                            |
+| ------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| The customer's passkey    | On their phone, laptop or security key. It never leaves it, and the signing page never sees it | Signs for their account, with their face, fingerprint or PIN: every payment, and every device they add    |
+| A backup device's passkey | On the other device                                                                            | The same, once a passkey that the account has already approved it                                         |
+| The customer's wallet key | In their wallet (Varial, called Freighter until October 2026)                                  | For a wallet account: everything, as it always could. Their wallet's own account is their account here    |
+| Your API key              | On your server                                                                                 | Asks for accounts, payments and backup devices, and reads them. Moves nothing                             |
+| Your fee account's key    | On the server of whoever runs MuxLedger, sealed                                                | Pays the network fees of what your customers do, with the XLM that you put on it. No say over any account |
+| The sponsor key           | On the server of whoever runs MuxLedger                                                        | Deploys the verifier that accounts use, and keeps accounts from being archived. No say over any account   |
 
 A passkey account is a smart account whose only signers are the customer's passkeys: any one of them signs, and there
 is no other rule, no operator and no guardian. A passkey signer names the domain of the signing page, and the account
@@ -31,7 +32,8 @@ yours included (`contracts/webauthn-verifier`).
 2. You send the customer to the link. They choose a passkey, or connect their wallet. A passkey account is deployed
    on the network there and then; the sponsor pays for it. You get `account.ready`, with its address.
 3. Anybody can pay into the account: it is an ordinary Stellar address (`C...` for a passkey account, `G...` for a
-   wallet). Wallets that send to `C` addresses can pay a passkey account directly.
+   wallet). Wallets that send to `C` addresses can pay a passkey account directly. You get `deposit.received` for
+   what arrives, of the assets that your business lists, and `GET /v1/accounts/:id/balances` says what it holds.
 4. Your server asks for a payment out of it: `POST /v1/accounts/:id/payments`, with what, how much and where to. The
    answer has a link. The customer sees exactly that on the signing page, and approves it, or declines it. You get
    `payment.confirmed`, `payment.declined` or `payment.failed`.
@@ -45,19 +47,33 @@ MuxLedger keeps only a hash of its secret, and a repeated call (with the same `I
 Whoever has a set-up link decides who controls the account, so send it only to the customer, as you would a sign-in
 link.
 
+## Who pays the fees
+
+Your business does. It has a fee account of its own, made for it within a minute: `GET /v1/fee-account` says its
+address and how much XLM it has. Everything that your customers do on the signing page is paid from it: making a
+passkey account (about 1 XLM, most of it rent for the account's storage), adding a device, and each payment (a
+fraction of an XLM). On Testnet it gets 10,000 XLM by itself; elsewhere, you send it XLM.
+
+When it holds less than 50 XLM you get `fees.low`, once a day. When it cannot pay at all, nothing is signed: the
+customer is told that you cannot pay the network's fee right now, and the link still works for when you can. The
+fee account can pay fees, and nothing else: it has no say over any account, and what is on it is yours.
+
 ## The API
 
-| Method | Path                            | Scope |                                                                                     |
-| ------ | ------------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link  |
-| GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)            |
-| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind` and `address`              |
-| POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                       |
-| POST   | `/v1/accounts/:id/device-links` | write | A link to add a backup device to a passkey account                                  |
-| POST   | `/v1/accounts/:id/payments`     | write | `{"asset", "amount", "destination", "return_url"?, "expires_in"?}`                  |
-| GET    | `/v1/payments`                  | read  | List; filter with `account_id`                                                      |
-| GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired` |
-| POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                  |
+| Method | Path                            | Scope |                                                                                                                                    |
+| ------ | ------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link                                                 |
+| GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)                                                           |
+| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind` and `address`                                                             |
+| GET    | `/v1/accounts/:id/balances`     | read  | What it holds of each asset that you list, read from the network now. `trustline: false`: a wallet that cannot hold that asset yet |
+| GET    | `/v1/accounts/:id/deposits`     | read  | What arrived, newest first: the same as the `deposit.received` webhooks                                                            |
+| POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                                                                      |
+| POST   | `/v1/accounts/:id/device-links` | write | A link to add a backup device to a passkey account                                                                                 |
+| POST   | `/v1/accounts/:id/payments`     | write | `{"asset", "amount", "destination", "return_url"?, "expires_in"?}`                                                                 |
+| GET    | `/v1/payments`                  | read  | List; filter with `account_id`                                                                                                     |
+| GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired`                                                |
+| POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                                                                 |
+| GET    | `/v1/fee-account`               | read  | Your fee account: `address`, and `balance` in stroops of XLM                                                                       |
 
 `return_url` is where the signing page sends the customer back to: `https://`, or `http://localhost` while you build.
 Amounts are strings of digits in the asset's smallest unit, as everywhere in this API.
@@ -95,13 +111,15 @@ curl -X POST "$MUXLEDGER_URL/v1/accounts" \
 
 ### Webhooks
 
-| Type                | When                                                                  |
-| ------------------- | --------------------------------------------------------------------- |
-| `account.ready`     | The customer made their account: `account.kind` and `account.address` |
-| `payment.confirmed` | A payment that the customer approved landed: `payment.tx_hash`        |
-| `payment.failed`    | It will not happen, and nothing moved: `payment.error`                |
-| `payment.declined`  | The customer said no                                                  |
-| `device.added`      | A backup device signs for the account now: `passkeys`, how many do    |
+| Type                | When                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `account.ready`     | The customer made their account: `account.kind` and `account.address`                                      |
+| `payment.confirmed` | A payment that the customer approved landed: `payment.tx_hash`                                             |
+| `payment.failed`    | It will not happen, and nothing moved: `payment.error`                                                     |
+| `payment.declined`  | The customer said no                                                                                       |
+| `device.added`      | A backup device signs for the account now: `passkeys`, how many do                                         |
+| `deposit.received`  | Something arrived in a customer's account: `deposit.amount`, `asset`, `from` (null when minted), `tx_hash` |
+| `fees.low`          | Your fee account holds less than 50 XLM: `fee_account.address`, `spendable`                                |
 
 They are signed and retried like every webhook ([guides/webhooks.md](webhooks.md)), and each has the ID of
 the request as its subject: a repeated one has the same `id`.
@@ -128,17 +146,22 @@ sees only signatures, and every payment shows the customer what they sign before
 1. The role. Set `SIGN_DB_PASSWORD` before Postgres starts for the first time. On a database from before, run
    `deploy/postgres-roles.sh` once (its first lines say how), then `migrate`.
 2. The settings, in `deploy/.env`: `SIGN_TOKEN` (32 random bytes or more), `SIGN_SPONSOR_SECRET_KEY` (an `S...` key
-   with a few XLM, and nothing else), and `SIGNING_PAGE_URL`.
+   with some XLM, and nothing else), `SIGN_SEAL_KEY` (32 random bytes, which seal the keys of fee accounts: back it
+   up apart from the database), and `SIGNING_PAGE_URL`. On a test network, new fee accounts get XLM from its
+   friendbot (`SIGN_FRIENDBOT_URL`, `none` to turn that off).
 3. `SIGNING_PAGE_URL` is a domain of its own, `https://` with no path: `https://sign.example.com`. Customers'
    passkeys belong to that domain, so it never changes once a customer has used it. Point it at the `sign-page`
    service (`SIGN_PAGE_BIND`, port 3002 by default) from your TLS proxy. The API uses the same setting to make links.
 4. `docker compose --profile sign up -d`. The `sign` service has no port outside: only the signing page talks to it.
 
+## Kept from being archived
+
+Stellar archives what nobody pays to keep. Every six hours the signing service extends the passkey accounts made
+here, and the verifier and policy that they use, that have less than a month left, by four months; the sponsor
+key pays. An account that was archived all the same keeps its money: the next transaction restores it, at a fee.
+
 ## Not yet
 
-- Deposits into these accounts are not reported yet, and the API does not show their balances: read them on the
-  network for now. Both are next.
-- Accounts are not yet kept from being archived. An archived one still holds its money; the next transaction restores
-  it, at a fee.
-- The sponsor key of whoever runs MuxLedger pays every fee. Fee accounts of your own, that you fund, are to come.
+- What arrived before the watch first ran on a server is not reported: it starts from then.
 - Test networks only.
+- The dashboard and the SDK do not show these accounts yet.

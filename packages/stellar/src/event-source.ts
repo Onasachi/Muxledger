@@ -107,6 +107,30 @@ export function incomingEventFilters(account: string): TopicFilter[] {
   ];
 }
 
+/**
+ * Filters for what arrives at anybody, in any of `contractIds`: transfers, and what the issuer
+ * mints. The caller keeps what arrives at the addresses that it watches.
+ */
+export function depositEventFilters(contractIds: string[]): TopicFilter[] {
+  const topics = [
+    [symbol('transfer'), '*', '*', '**'],
+    [symbol('mint'), '*', '**'],
+  ];
+  if (contractIds.length === 0) throw new Error('at least one contract ID is required');
+  if (contractIds.length > MAX_FILTERS * MAX_CONTRACTS_PER_FILTER) {
+    return [{ type: 'contract', topics }];
+  }
+  const filters: TopicFilter[] = [];
+  for (let i = 0; i < contractIds.length; i += MAX_CONTRACTS_PER_FILTER) {
+    filters.push({
+      type: 'contract',
+      contractIds: contractIds.slice(i, i + MAX_CONTRACTS_PER_FILTER),
+      topics,
+    });
+  }
+  return filters;
+}
+
 export interface RpcEventSourceOptions {
   rpc: RpcClient;
   /** Events per page, up to 10000. */

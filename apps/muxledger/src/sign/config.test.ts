@@ -10,6 +10,7 @@ const env = {
   STELLAR_NETWORK_PASSPHRASE: Networks.TESTNET,
   SIGN_TOKEN: 't'.repeat(32),
   SIGN_SPONSOR_SECRET_KEY: sponsor,
+  SIGN_SEAL_KEY: '44'.repeat(32),
   SIGNING_PAGE_URL: 'https://sign.example.com',
 };
 const load = (changes: Record<string, string | undefined>) => {
@@ -23,6 +24,14 @@ describe('the configuration of the signing service', () => {
     const config = load({});
     expect(config.port).toBe(8091);
     expect(config.sponsor.secret()).toBe(sponsor);
+    // Fee accounts get their first XLM from Testnet's friendbot, unless told otherwise.
+    expect(config.friendbotUrl).toBe('https://friendbot.stellar.org');
+    expect(load({ SIGN_FRIENDBOT_URL: 'none' }).friendbotUrl).toBeNull();
+    expect(
+      load({ STELLAR_NETWORK_PASSPHRASE: 'Standalone Network ; February 2017' }).friendbotUrl,
+    ).toBeNull();
+    const sealed = config.sealBox.seal(Buffer.from('S…'), 'context');
+    expect(config.sealBox.open(sealed, 'context').toString()).toBe('S…');
     expect(config.page).toEqual({
       domain: 'sign.example.com',
       origins: ['https://sign.example.com'],
@@ -51,6 +60,8 @@ describe('the configuration of the signing service', () => {
     }
     expect(() => load({ SIGNING_PAGE_URL: undefined })).toThrow('SIGNING_PAGE_URL');
     expect(() => load({ SIGN_TOKEN: 'short' })).toThrow('SIGN_TOKEN');
+    expect(() => load({ SIGN_SEAL_KEY: undefined })).toThrow('SIGN_SEAL_KEY');
+    expect(() => load({ SIGN_SEAL_KEY: 'too short' })).toThrow('SIGN_SEAL_KEY');
     expect(() => load({ SIGN_SPONSOR_SECRET_KEY: 'G'.repeat(56) })).toThrow(
       'SIGN_SPONSOR_SECRET_KEY',
     );

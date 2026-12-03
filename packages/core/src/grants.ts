@@ -62,6 +62,8 @@ const COLUMNS = {
 
 /** Rows are added, and stay. */
 const ADD = [
+  'account_deposits',
+  'fee_accounts',
   'ledger_entries',
   'ledger_accounts',
   'transfers',
@@ -86,6 +88,7 @@ const CHANGE = [
   'customer_accounts',
   'passkeys',
   'signing_requests',
+  'account_watch',
 ];
 /** Bounded, so old rows have to go. */
 const PRUNE = ['unlisted_tokens', 'ignored_events'] as const;
@@ -159,7 +162,8 @@ const GRANTS: Record<Role, string[]> = {
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
     // Asks customers for their account, for payments and for backup devices; calls off what still
     // waits. What they do is for the signing service to see through.
-    'SELECT ON customer_accounts, passkeys, signing_requests',
+    'SELECT ON customer_accounts, passkeys, signing_requests, account_deposits',
+    'SELECT (tenant_id, public_key, created_at) ON fee_accounts',
     'INSERT (tenant_id, external_ref) ON customer_accounts',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, asset_id, amount, destination, ' +
       'return_url, expires_at) ON signing_requests',
@@ -183,6 +187,11 @@ const GRANTS: Record<Role, string[]> = {
     ...lock('ledger_accounts'),
     'DELETE ON ignored_events',
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
+    // What arrives in the accounts that customers hold, as the chain says, and how far it read.
+    'SELECT ON customer_accounts, account_deposits, account_watch',
+    'INSERT (tenant_id, customer_account_id, asset_id, event_id, amount, from_addr, ' +
+      'to_muxed_id, tx_hash, ledger_seq, closed_at) ON account_deposits',
+    'UPDATE (cursor, ledger_seq) ON account_watch',
   ],
   withdrawals: [
     START,
@@ -265,6 +274,8 @@ const GRANTS: Record<Role, string[]> = {
       'ON signing_requests',
     ...insert('outbox'),
     'SELECT (event_id) ON outbox',
+    // The fee accounts of businesses: made here, sealed, and opened to pay their customers' fees.
+    'SELECT, INSERT (tenant_id, public_key, sealed) ON fee_accounts',
   ],
   // Talks to strangers, and needs next to nothing.
   webhooks: [

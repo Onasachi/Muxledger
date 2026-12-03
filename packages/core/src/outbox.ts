@@ -14,7 +14,9 @@ export type WebhookEventType =
   | 'payment.confirmed'
   | 'payment.failed'
   | 'payment.declined'
-  | 'device.added';
+  | 'device.added'
+  | 'deposit.received'
+  | 'fees.low';
 
 export interface WebhookEvent {
   id: string;
