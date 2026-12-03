@@ -1,11 +1,13 @@
 import {
   Account,
   Address,
+  type FeeBumpTransaction,
   hash,
   type Keypair,
   Operation,
   SorobanDataBuilder,
   StrKey,
+  type Transaction,
   TransactionBuilder,
   xdr,
 } from '@stellar/stellar-sdk';
@@ -44,6 +46,8 @@ export async function sendAndWait(params: {
   /** The footprint, for operations that do not imply one. */
   sorobanData?: xdr.SorobanTransactionData;
   timeoutSeconds?: number;
+  /** Told the hash once it is signed, before anything is sent. */
+  onSigned?: (txHash: string) => Promise<void>;
 }): Promise<TxResult> {
   const { rpc, networkPassphrase, source, operation, timeoutSeconds = 60 } = params;
   const sequence = await readSequence(rpc, source);
@@ -73,7 +77,19 @@ export async function sendAndWait(params: {
     );
   }
   tx.sign(source);
+  await params.onSigned?.(Buffer.from(tx.hash()).toString('hex'));
+  return sendSigned(rpc, tx, timeoutSeconds);
+}
 
+/**
+ * Sends a transaction that is signed already, and waits for its result. Sending it again is safe:
+ * it is applied once at most.
+ */
+export async function sendSigned(
+  rpc: RpcClient,
+  tx: Transaction | FeeBumpTransaction,
+  timeoutSeconds = 60,
+): Promise<TxResult> {
   const txHash = Buffer.from(tx.hash()).toString('hex');
   for (;;) {
     const sent = await rpc.sendTransaction(tx.toXdr());

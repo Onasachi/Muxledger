@@ -29,3 +29,7 @@ role muxledger_webhooks "${WEBHOOKS_DB_PASSWORD:?}"
 if [ -n "${ONBOARDING_DB_PASSWORD:-}" ]; then
   role muxledger_onboarding "$ONBOARDING_DB_PASSWORD"
 fi
+# Only where customers make accounts that they alone control (docs/self-custody.md).
+if [ -n "${SIGN_DB_PASSWORD:-}" ]; then
+  role muxledger_sign "$SIGN_DB_PASSWORD"
+fi

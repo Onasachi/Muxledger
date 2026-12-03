@@ -1,12 +1,36 @@
-import { Address, hash, xdr } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Address,
+  hash,
+  Keypair,
+  Operation,
+  StrKey,
+  type Transaction,
+  TransactionBuilder,
+  xdr,
+} from '@stellar/stellar-sdk';
 import {
   type ContractArtifacts,
   type DeployContext,
   deployContract,
   type SharedContracts,
+  sendSigned,
+  type TxResult,
   uploadWasm,
 } from './deploy.js';
-import { type ExternalSigner, externalSignerScVal, readContextRules } from './smart-account.js';
+import type { RpcClient } from './rpc.js';
+import { type ContractCall, hostFunction, parseSimulation } from './simulate.js';
+import {
+  ADMIN_RULE_ID,
+  attachSignatures,
+  authEntryDigest,
+  type ExternalSigner,
+  externalSignerScVal,
+  randomNonce,
+  readContextRules,
+  unsignedAuthEntry,
+} from './smart-account.js';
+import { withHeadroom } from './submit/direct.js';
 
 /**
  * Accounts that only their owners control.
@@ -167,4 +191,160 @@ export async function deployOwnedAccount(
     throw new Error(`${deployed.address} is not an account of these signers alone`);
   }
   return { account: deployed.address, created: deployed.created };
+}
+
+// ---------------------------------------------------------------- what an owner approves
+
+/** Adds a signer to the owner's rule of an account: a backup device. The owner approves it. */
+export function addSignerCall(account: string, signer: ExternalSigner): ContractCall {
+  return {
+    contract: account,
+    method: 'add_signer',
+    args: [xdr.ScVal.scvU32(ADMIN_RULE_ID), externalSignerScVal(signer)],
+  };
+}
+
+/**
+ * What the owner of an account signs with a passkey, to authorize `call`: an authorization entry,
+ * and its digest, which is the challenge of the passkey. It can be used until `expirationLedger`,
+ * and once.
+ */
+export function passkeyAuthorization(params: {
+  account: string;
+  call: ContractCall;
+  expirationLedger: number;
+  networkPassphrase: string;
+}): { entry: xdr.SorobanAuthorizationEntry; challenge: Uint8Array } {
+  const entry = unsignedAuthEntry({
+    account: params.account,
+    call: params.call,
+    nonce: randomNonce(),
+    expirationLedger: params.expirationLedger,
+  });
+  return {
+    entry,
+    challenge: authEntryDigest(entry, [ADMIN_RULE_ID], params.networkPassphrase),
+  };
+}
+
+/** The entry, signed with the passkey's answer to its challenge. */
+export function attachPasskeySignature(
+  entry: xdr.SorobanAuthorizationEntry,
+  signer: ExternalSigner,
+  answer: { signature: Uint8Array; authenticatorData: Uint8Array; clientDataJSON: Uint8Array },
+  networkPassphrase: string,
+): Promise<xdr.SorobanAuthorizationEntry> {
+  return attachSignatures(
+    entry,
+    [{ signer, signature: webAuthnSignature(answer) }],
+    [ADMIN_RULE_ID],
+    networkPassphrase,
+  );
+}
+
+/**
+ * A transaction of a wallet's own account, for the wallet to sign as it is: wallets show what it
+ * does, and sign it with the account's own key. Whoever sponsors it pays its fee, in a fee bump;
+ * the account needs no XLM for that. It can be applied until `expirationLedger`, and once.
+ */
+export async function prepareWalletTransaction(params: {
+  rpc: RpcClient;
+  networkPassphrase: string;
+  account: string;
+  call: ContractCall;
+  /** How many ledgers from now it can be applied for. */
+  ledgers: number;
+}): Promise<{ transaction: Transaction; expirationLedger: number }> {
+  const { rpc, networkPassphrase, account } = params;
+  if (!StrKey.isValidEd25519PublicKey(account)) throw new Error(`${account} is not a G... account`);
+  const { entries, latestLedger } = await rpc.getLedgerEntries([
+    xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(account).xdrAccountId() }),
+    ),
+  ]);
+  const data = entries[0]?.data;
+  if (data?.type !== 'account') throw new Error(`the account ${account} does not exist`);
+  const sequence = data.account.seqNum.toString();
+  const expirationLedger = latestLedger + params.ledgers;
+  const build = (auth: xdr.SorobanAuthorizationEntry[], sorobanData?: xdr.SorobanTransactionData) =>
+    new TransactionBuilder(new Account(account, sequence), {
+      // (Its own fee is never charged: the sponsor's fee bump pays.)
+      fee: '100',
+      networkPassphrase,
+      ...(sorobanData && { sorobanData }),
+      ledgerbounds: { minLedger: 0, maxLedger: expirationLedger },
+    })
+      .addOperation(Operation.invokeHostFunction({ func: hostFunction(params.call), auth }))
+      .setTimeout(0)
+      .build();
+  const simulated = parseSimulation(await rpc.simulateTransaction(build([]).toXDR()));
+  for (const entry of simulated.auth) {
+    if (entry.credentials.type !== 'sorobanCredentialsSourceAccount') {
+      throw new Error("this call needs more than the account's own signature");
+    }
+  }
+  return { transaction: build(simulated.auth, withHeadroom(simulated)), expirationLedger };
+}
+
+/**
+ * What a wallet signed, if it is exactly the transaction that was prepared, signed by the account.
+ * Wallets hand back the whole envelope; nothing but the signature may differ.
+ */
+export function checkWalletTransaction(params: {
+  prepared: string;
+  signed: string;
+  account: string;
+  networkPassphrase: string;
+}): Transaction {
+  const prepared = TransactionBuilder.fromXDR(params.prepared, params.networkPassphrase);
+  let signed: Transaction;
+  try {
+    const parsed = TransactionBuilder.fromXDR(params.signed, params.networkPassphrase);
+    if (!('operations' in parsed)) throw new Error('a fee bump');
+    signed = parsed as Transaction;
+  } catch {
+    throw new Error('the wallet handed back something that is not a transaction');
+  }
+  if (!Buffer.from(signed.hash()).equals(Buffer.from(prepared.hash()))) {
+    throw new Error('the wallet signed another transaction than the one prepared: ask again');
+  }
+  const key = Keypair.fromPublicKey(params.account);
+  const ok = signed.signatures.some((s) => {
+    try {
+      return key.verify(signed.hash(), Buffer.from(s.signature.value));
+    } catch {
+      return false;
+    }
+  });
+  if (!ok) throw new Error('the transaction is not signed by the account');
+  return signed;
+}
+
+/**
+ * Sends what an account's wallet signed, with `sponsor` paying its fee, and waits for the result.
+ * Sending it again, in another fee bump, is safe: the account's transaction is applied once.
+ */
+export async function sendSponsored(params: {
+  rpc: RpcClient;
+  networkPassphrase: string;
+  sponsor: Keypair;
+  transaction: Transaction;
+  onSigned?: (txHash: string) => Promise<void>;
+}): Promise<TxResult> {
+  const { transaction, sponsor } = params;
+  const envelope = transaction.toEnvelope();
+  if (envelope.type !== 'envelopeTypeTx' || envelope.v1.tx.ext.type !== 'sorobanData') {
+    throw new Error('not a Soroban transaction of an account');
+  }
+  const resourceFee = BigInt(envelope.v1.tx.ext.sorobanData.resourceFee.toString());
+  const bump = TransactionBuilder.buildFeeBumpTransaction(
+    sponsor,
+    // Per operation, for both transactions: what the network asks of a Soroban call, and more.
+    (resourceFee + 20_000n).toString(),
+    transaction,
+    params.networkPassphrase,
+  );
+  bump.sign(sponsor);
+  await params.onSigned?.(Buffer.from(bump.hash()).toString('hex'));
+  return sendSigned(params.rpc, bump);
 }

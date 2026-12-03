@@ -15,6 +15,7 @@ export const ERROR_STATUS = {
   invalid_request: 400,
   invalid_amount: 400,
   invalid_destination: 400,
+  signature_invalid: 400,
   idempotency_key_required: 400,
   unauthorized: 401,
   forbidden: 403,
@@ -26,6 +27,8 @@ export const ERROR_STATUS = {
   withdrawal_not_found: 404,
   transfer_not_found: 404,
   suspense_not_found: 404,
+  account_not_found: 404,
+  request_not_found: 404,
   asset_ambiguous: 409,
   asset_disabled: 409,
   customer_exists: 409,
@@ -39,9 +42,14 @@ export const ERROR_STATUS = {
   use_internal_transfer: 409,
   muxed_ids_exhausted: 409,
   limit_reached: 409,
+  account_exists: 409,
+  already_set_up: 409,
+  not_set_up: 409,
+  request_closed: 409,
   idempotency_key_reused: 422,
   rate_limited: 429,
   internal: 500,
+  unavailable: 503,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

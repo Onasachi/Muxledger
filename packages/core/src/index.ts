@@ -1,3 +1,4 @@
+export * from './accounts.js';
 export * from './adjust.js';
 export * from './api-keys.js';
 export * from './assets.js';

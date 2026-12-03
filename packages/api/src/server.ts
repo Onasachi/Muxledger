@@ -35,6 +35,11 @@ export interface ApiOptions {
   publicPay?: boolean;
   /** Proxies whose forwarding headers are believed: how many, or their addresses. */
   trustProxy?: false | number | string;
+  /**
+   * Where customers make accounts that they alone control, and approve payments: the signing
+   * page. Without it, this API offers no such accounts.
+   */
+  signingPageUrl?: string;
 }
 
 export async function buildServer(options: ApiOptions) {

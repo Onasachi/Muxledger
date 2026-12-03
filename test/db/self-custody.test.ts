@@ -1,0 +1,668 @@
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  addPasskey,
+  askForDevice,
+  askForDeviceAfterSetUp,
+  askForPayment,
+  askToSetUp,
+  cancelSigningRequest,
+  confirmDevice,
+  confirmPayment,
+  createAsset,
+  createCustomerAccount,
+  createTenant,
+  type Database,
+  declinePayment,
+  expireSigningRequests,
+  failSigningRequest,
+  getCustomerAccount,
+  getSigningRequest,
+  listCustomerAccounts,
+  listSigningRequests,
+  type OpenSigningRequest,
+  openSigningRequest,
+  passkeysOf,
+  prepareSigningRequest,
+  reopenSigningRequest,
+  setUpAccount,
+  submitSigningRequest,
+  submittedSigningRequests,
+} from '@muxledger/core';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { createDatabase, type RoleName } from '../helpers/db.js';
+
+const contract = () => StrKey.encodeContract(randomBytes(32));
+const sha256 = (data: string) => createHash('sha256').update(data).digest();
+
+let owner: Database;
+let as: (role: RoleName) => Database;
+let drop: () => Promise<void>;
+let api: Database;
+let sign: Database;
+beforeEach(async () => {
+  ({ owner, as, drop } = await createDatabase(inject('databaseUrl')));
+  api = as('api');
+  sign = as('sign');
+});
+afterEach(async () => {
+  await drop();
+});
+
+/** A business with USDC, as the command line makes it. */
+async function business(name = 'Acme') {
+  return owner.tx(async (tx) => {
+    const tenant = await createTenant(tx, { name, account: contract(), startLedger: 1_000 });
+    const usdc = await createAsset(tx, {
+      tenantId: tenant.id,
+      contract: contract(),
+      code: 'USDC',
+      issuer: Keypair.random().publicKey(),
+      decimals: 7,
+      openingBalance: 0n,
+      openingLedger: 1_000,
+    });
+    return { tenant, usdc };
+  });
+}
+
+/** A passkey as the signing page registers it. */
+function passkey() {
+  const publicKey = Buffer.concat([Buffer.from([4]), randomBytes(64)]);
+  const credentialId = randomBytes(16);
+  const keyData = Buffer.concat([publicKey, sha256('sign.example.com'), credentialId]);
+  return { publicKey, credentialId, keyData };
+}
+
+const code = (promise: Promise<unknown>) =>
+  promise.then(
+    () => 'done',
+    (error: { code?: string; message?: string }) => error.code ?? String(error),
+  );
+const message = (promise: Promise<unknown>) =>
+  promise.then(
+    () => 'done',
+    (error: Error) => error.message,
+  );
+
+/** Asks for an account and sets it up with a passkey, as the API and the signing page do. */
+async function accountOf(tenantId: string, ref = `customer-${randomBytes(4).toString('hex')}`) {
+  const made = await api.tx((tx) => createCustomerAccount(tx, tenantId, ref));
+  const { token } = await api.tx((tx) => askToSetUp(tx, tenantId, made.id));
+  const open = (await openSigningRequest(sign, token))!;
+  const key = passkey();
+  const passkeyId = await addPasskey(sign, { tenantId, accountId: made.id, ...key });
+  const address = contract();
+  const set = await sign.tx((tx) =>
+    setUpAccount(tx, open, { kind: 'passkey', address, passkeyId }),
+  );
+  return { account: set, token, passkeyId, key };
+}
+
+const webhooks = async (tenantId: string) =>
+  (
+    await owner.query<{ event_type: string; event_id: string; payload: Record<string, unknown> }>(
+      'SELECT event_type, event_id, payload FROM outbox WHERE tenant_id = $1 ORDER BY id',
+      [tenantId],
+    )
+  ).rows;
+
+describe('an account that a customer holds', () => {
+  it('is asked for by the business, and made by the customer', async () => {
+    const { tenant } = await business();
+    const made = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'ada'));
+    expect(made).toMatchObject({ externalRef: 'ada', kind: null, address: null, setUpAt: null });
+    expect(await code(api.tx((tx) => createCustomerAccount(tx, tenant.id, 'ada')))).toBe(
+      'account_exists',
+    );
+    expect(await code(api.tx((tx) => createCustomerAccount(tx, tenant.id, ' ')))).toBe(
+      'invalid_request',
+    );
+
+    const { request, token } = await api.tx((tx) =>
+      askToSetUp(tx, tenant.id, made.id, { returnUrl: 'https://acme.example/done' }),
+    );
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(request).toMatchObject({ kind: 'set_up', status: 'waiting', accountId: made.id });
+    const days = (request.expiresAt.getTime() - request.createdAt.getTime()) / 86_400_000;
+    expect(days).toBeCloseTo(7, 3);
+    // Only the hash of the secret is kept.
+    const { rows } = await owner.query<{ token_hash: Buffer }>(
+      'SELECT token_hash FROM signing_requests WHERE id = $1',
+      [request.id],
+    );
+    expect(rows[0]!.token_hash).toEqual(sha256(token));
+
+    // The business cannot make it for the customer, nor say whose it is.
+    const address = contract();
+    for (const sql of [
+      `UPDATE customer_accounts SET kind = 'passkey', address = '${address}'`,
+      `INSERT INTO passkeys (tenant_id, customer_account_id, credential_id, public_key, key_data)
+       VALUES ('${tenant.id}', '${made.id}', '\\x01', '\\x01', '\\x01')`,
+      `UPDATE signing_requests SET status = 'confirmed'`,
+      `UPDATE signing_requests SET challenge = '\\x01'`,
+    ]) {
+      expect(await code(api.query(sql)), sql).toMatch(/^(42501|done)$/);
+    }
+    expect(await code(api.query(`UPDATE signing_requests SET status = 'confirmed'`))).toBe('42501');
+    expect((await getCustomerAccount(api, tenant.id, made.id)).kind).toBeNull();
+
+    // The customer opens the link, and makes the account with a passkey.
+    expect(await openSigningRequest(sign, 'x'.repeat(43))).toBeNull();
+    expect(await openSigningRequest(sign, `${token}x`)).toBeNull();
+    const open = (await openSigningRequest(sign, token))!;
+    expect(open).toMatchObject({
+      businessName: 'Acme',
+      kind: 'set_up',
+      status: 'waiting',
+      returnUrl: 'https://acme.example/done',
+      account: { externalRef: 'ada', kind: null },
+      passkeys: [],
+    });
+    const key = passkey();
+    const passkeyId = await addPasskey(sign, { tenantId: tenant.id, accountId: made.id, ...key });
+    expect(await code(addPasskey(sign, { tenantId: tenant.id, accountId: made.id, ...key }))).toBe(
+      'invalid_request',
+    );
+    const set = await sign.tx((tx) =>
+      setUpAccount(tx, open, { kind: 'passkey', address, passkeyId }),
+    );
+    expect(set).toMatchObject({ kind: 'passkey', address });
+    expect(set.setUpAt).toBeInstanceOf(Date);
+    const [first] = await passkeysOf(sign, made.id);
+    expect(first).toMatchObject({ id: passkeyId, credentialId: key.credentialId });
+    expect(first!.signerSince).toBeInstanceOf(Date);
+    expect(await getSigningRequest(api, tenant.id, request.id)).toMatchObject({
+      status: 'confirmed',
+      passkeyId,
+    });
+    const [ready] = await webhooks(tenant.id);
+    expect(ready).toMatchObject({
+      event_type: 'account.ready',
+      payload: { account: { id: made.id, external_ref: 'ada', kind: 'passkey', address } },
+    });
+
+    // Once.
+    expect(
+      await code(
+        sign.tx((tx) =>
+          setUpAccount(tx, open, { kind: 'wallet', address: Keypair.random().publicKey() }),
+        ),
+      ),
+    ).toBe('already_set_up');
+    expect(
+      await message(owner.query(`UPDATE customer_accounts SET address = '${contract()}'`)),
+    ).toBe('an account is set up once');
+    expect(await message(owner.query('UPDATE passkeys SET signer_since = now()'))).toBe(
+      'a passkey becomes a signer once',
+    );
+    expect(await code(api.tx((tx) => askToSetUp(tx, tenant.id, made.id)))).toBe('already_set_up');
+    expect(await message(owner.query('DELETE FROM customer_accounts'))).toBe(
+      'rows of customer_accounts cannot be deleted',
+    );
+  });
+
+  it('says what it is made of, and nothing else', async () => {
+    const { tenant } = await business();
+    const made = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'bo'));
+    const key = passkey();
+    const add = (k: Partial<typeof key>) =>
+      message(addPasskey(sign, { tenantId: tenant.id, accountId: made.id, ...key, ...k }));
+    expect(await add({ keyData: Buffer.concat([key.keyData, Buffer.from([1])]) })).toMatch(
+      'passkeys_key_data',
+    );
+    const compressed = Buffer.concat([Buffer.from([2]), randomBytes(64)]);
+    expect(
+      await add({
+        publicKey: compressed,
+        keyData: Buffer.concat([compressed, sha256('sign.example.com'), key.credentialId]),
+      }),
+    ).toMatch('passkeys_public_key_check');
+    // An account of the kind that it says.
+    const open = (await openSigningRequest(
+      sign,
+      (
+        await api.tx((tx) => askToSetUp(tx, tenant.id, made.id))
+      ).token,
+    ))!;
+    expect(
+      await message(
+        sign.tx((tx) =>
+          setUpAccount(tx, open, { kind: 'passkey', address: Keypair.random().publicKey() }),
+        ),
+      ),
+    ).toMatch('customer_accounts_set_up');
+    // Nobody makes one that is set up already.
+    const { rows } = await owner.query<{ kind: string | null }>(
+      `INSERT INTO customer_accounts (tenant_id, external_ref, kind, address, set_up_at)
+       VALUES ($1, 'carol', 'wallet', $2, now()) RETURNING kind`,
+      [tenant.id, Keypair.random().publicKey()],
+    );
+    expect(rows[0]!.kind).toBeNull();
+  });
+
+  it('belongs to its business alone', async () => {
+    const a = await business('A');
+    const b = await business('B');
+    const { account } = await accountOf(a.tenant.id);
+    expect(await code(getCustomerAccount(api, b.tenant.id, account.id))).toBe('account_not_found');
+    const { request } = await api.tx((tx) =>
+      askForPayment(tx, a.tenant.id, account.id, {
+        asset: 'USDC',
+        amount: 5n,
+        destination: Keypair.random().publicKey(),
+      }),
+    );
+    expect(await code(getSigningRequest(api, b.tenant.id, request.id))).toBe('request_not_found');
+    expect(await code(api.tx((tx) => cancelSigningRequest(tx, b.tenant.id, request.id)))).toBe(
+      'request_not_found',
+    );
+    expect(
+      await code(
+        api.tx((tx) =>
+          askForPayment(tx, b.tenant.id, account.id, {
+            asset: 'USDC',
+            amount: 5n,
+            destination: Keypair.random().publicKey(),
+          }),
+        ),
+      ),
+    ).toBe('account_not_found');
+    expect(await listCustomerAccounts(api, b.tenant.id, { limit: 10 })).toEqual([]);
+    expect(await listSigningRequests(api, b.tenant.id, { limit: 10 })).toEqual([]);
+  });
+
+  it('lists newest first, a page at a time', async () => {
+    const { tenant } = await business();
+    for (const ref of ['a', 'b', 'c']) {
+      await api.tx((tx) => createCustomerAccount(tx, tenant.id, ref));
+    }
+    const first = await listCustomerAccounts(api, tenant.id, { limit: 2 });
+    expect(first.map((x) => x.externalRef)).toEqual(['c', 'b']);
+    const next = await listCustomerAccounts(api, tenant.id, { limit: 2, before: first[1]!.id });
+    expect(next.map((x) => x.externalRef)).toEqual(['a']);
+    expect(
+      (await listCustomerAccounts(api, tenant.id, { limit: 5, externalRef: 'b' })).map(
+        (x) => x.externalRef,
+      ),
+    ).toEqual(['b']);
+    expect(await listCustomerAccounts(api, tenant.id, { limit: 5, kind: 'passkey' })).toEqual([]);
+    expect(await listCustomerAccounts(api, tenant.id, { limit: 5, kind: 'none' })).toHaveLength(3);
+  });
+});
+
+describe('a payment that a customer approves', () => {
+  it('is asked for by the business, of an account that the customer made', async () => {
+    const { tenant, usdc } = await business();
+    const made = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'not yet'));
+    const to = Keypair.random().publicKey();
+    const ask = (accountId: string, over: Record<string, unknown> = {}) =>
+      api.tx((tx) =>
+        askForPayment(tx, tenant.id, accountId, {
+          asset: 'USDC',
+          amount: 25_000_000n,
+          destination: to,
+          ...over,
+        }),
+      );
+    expect(await code(ask(made.id))).toBe('not_set_up');
+    const { account } = await accountOf(tenant.id);
+    expect(await code(ask(account.id, { asset: 'EURC' }))).toBe('asset_not_found');
+    expect(await code(ask(account.id, { amount: 0n }))).toBe('invalid_amount');
+    expect(await code(ask(account.id, { destination: 'G123' }))).toBe('invalid_destination');
+    expect(await code(ask(account.id, { destination: account.address }))).toBe(
+      'invalid_destination',
+    );
+    expect(await code(ask(account.id, { destination: usdc.contract }))).toBe('invalid_destination');
+    expect(await code(ask(account.id, { expiresIn: 59 }))).toBe('invalid_request');
+    expect(await code(ask(account.id, { expiresIn: 8 * 86_400 }))).toBe('invalid_request');
+    for (const returnUrl of [
+      'http://acme.example/',
+      'javascript:alert(1)',
+      'https://user:pw@acme.example/',
+      'https://acme.example/ x',
+      'nothing',
+    ]) {
+      expect(await code(ask(account.id, { returnUrl })), returnUrl).toBe('invalid_request');
+    }
+    for (const returnUrl of ['https://acme.example/paid?x=1', 'http://localhost:3000/paid']) {
+      expect(await code(ask(account.id, { returnUrl })), returnUrl).toBe('done');
+    }
+
+    const { request, token } = await ask(account.id);
+    expect(request).toMatchObject({
+      kind: 'payment',
+      status: 'waiting',
+      amount: 25_000_000n,
+      destination: to,
+      asset: { id: usdc.id, code: 'USDC', contract: usdc.contract, decimals: 7 },
+    });
+    expect((request.expiresAt.getTime() - request.createdAt.getTime()) / 60_000).toBeCloseTo(60, 3);
+    const open = (await openSigningRequest(sign, token))!;
+    expect(open.account.address).toBe(account.address);
+    expect(open.passkeys).toHaveLength(1);
+  });
+
+  it('goes forward, and what was signed stays', async () => {
+    const { tenant } = await business();
+    const { account, passkeyId } = await accountOf(tenant.id);
+    const to = Keypair.random().publicKey();
+    const { request, token } = await api.tx((tx) =>
+      askForPayment(tx, tenant.id, account.id, { asset: 'USDC', amount: 7n, destination: to }),
+    );
+
+    // Prepared, and prepared again while it waits.
+    expect(
+      await prepareSigningRequest(sign, request.id, {
+        challenge: randomBytes(32),
+        entry: 'first',
+        expirationLedger: 100,
+      }),
+    ).toBe(true);
+    const challenge = randomBytes(32);
+    expect(
+      await prepareSigningRequest(sign, request.id, {
+        challenge,
+        entry: 'unsigned',
+        expirationLedger: 120,
+        passkeyId,
+      }),
+    ).toBe(true);
+    // The customer signed it: that is what will be sent.
+    const hash = 'ab'.repeat(32);
+    expect(await submitSigningRequest(sign, request.id, { entry: 'signed', txHash: hash })).toBe(
+      true,
+    );
+    expect(await submitSigningRequest(sign, request.id, { entry: 'other' })).toBe(false);
+    expect(
+      await prepareSigningRequest(sign, request.id, { challenge: randomBytes(32), entry: 'again' }),
+    ).toBe(false);
+    for (const sql of [
+      `UPDATE signing_requests SET entry = 'other' WHERE id = '${request.id}'`,
+      `UPDATE signing_requests SET challenge = '\\x${'00'.repeat(32)}' WHERE id = '${request.id}'`,
+      `UPDATE signing_requests SET expiration_ledger = 999 WHERE id = '${request.id}'`,
+      `UPDATE signing_requests SET passkey_id = NULL WHERE id = '${request.id}'`,
+    ]) {
+      expect(await message(sign.query(sql)), sql).toBe('what was signed stays');
+    }
+    expect(
+      await message(
+        sign.query(`UPDATE signing_requests SET status = 'waiting' WHERE id = $1`, [request.id]),
+      ),
+    ).toBe('a request does not go from submitted to waiting');
+    expect(await code(api.tx((tx) => cancelSigningRequest(tx, tenant.id, request.id)))).toBe(
+      'request_closed',
+    );
+    expect(await submittedSigningRequests(sign, { quietFor: 0, limit: 10 })).toEqual([request.id]);
+
+    const open = (await reopenSigningRequest(sign, request.id))!;
+    expect(open).toMatchObject({
+      status: 'submitted',
+      entry: 'signed',
+      expirationLedger: 120,
+      challenge,
+      txHash: hash,
+    });
+    const landed = 'cd'.repeat(32);
+    await sign.tx((tx) => confirmPayment(tx, open, landed));
+    expect(await getSigningRequest(api, tenant.id, request.id)).toMatchObject({
+      status: 'confirmed',
+      txHash: landed,
+    });
+    expect(
+      await message(
+        sign.query(`UPDATE signing_requests SET status = 'failed' WHERE id = $1`, [request.id]),
+      ),
+    ).toBe('a request does not go from confirmed to failed');
+    const events = await webhooks(tenant.id);
+    expect(events.map((e) => e.event_type)).toEqual(['account.ready', 'payment.confirmed']);
+    expect(events[1]!.payload).toEqual({
+      payment: {
+        id: request.id,
+        account_id: account.id,
+        external_ref: account.externalRef,
+        from: account.address,
+        asset: expect.stringMatching(/^USDC:G/),
+        amount: '7',
+        destination: to,
+        status: 'confirmed',
+        tx_hash: landed,
+        error: null,
+      },
+    });
+    expect(await openSigningRequest(sign, token)).toMatchObject({ status: 'confirmed' });
+  });
+
+  it('is called off by the business, or declined by the customer, while it waits', async () => {
+    const { tenant } = await business();
+    const { account } = await accountOf(tenant.id);
+    const ask = () =>
+      api.tx((tx) =>
+        askForPayment(tx, tenant.id, account.id, {
+          asset: 'USDC',
+          amount: 1n,
+          destination: Keypair.random().publicKey(),
+        }),
+      );
+    const cancelled = await ask();
+    expect(
+      await api.tx((tx) => cancelSigningRequest(tx, tenant.id, cancelled.request.id)),
+    ).toMatchObject({ status: 'cancelled' });
+    expect(
+      await prepareSigningRequest(sign, cancelled.request.id, { challenge: randomBytes(32) }),
+    ).toBe(false);
+    expect(await submitSigningRequest(sign, cancelled.request.id, { entry: 'x' })).toBe(false);
+
+    // The signing service does not call it off, nor the API do what the customer did.
+    const other = await ask();
+    expect(
+      await message(
+        sign.query(`UPDATE signing_requests SET status = 'cancelled' WHERE id = $1`, [
+          other.request.id,
+        ]),
+      ),
+    ).toBe('that is for the other side to do');
+    for (const status of ['submitted', 'confirmed', 'declined', 'failed', 'expired']) {
+      expect(
+        await message(
+          api.query(`UPDATE signing_requests SET status = '${status}' WHERE id = $1`, [
+            other.request.id,
+          ]),
+        ),
+        status,
+      ).toBe('that is for the other side to do');
+    }
+
+    const open = (await openSigningRequest(sign, other.token))!;
+    await sign.tx((tx) => declinePayment(tx, open));
+    expect(await getSigningRequest(api, tenant.id, other.request.id)).toMatchObject({
+      status: 'declined',
+    });
+    const failing = await ask();
+    await sign.tx(async (tx) =>
+      failSigningRequest(tx, (await openSigningRequest(tx, failing.token))!, 'x'.repeat(5_000)),
+    );
+    const failed = await getSigningRequest(api, tenant.id, failing.request.id);
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toHaveLength(1_000);
+    expect((await webhooks(tenant.id)).map((e) => e.event_type)).toEqual([
+      'account.ready',
+      'payment.declined',
+      'payment.failed',
+    ]);
+  });
+
+  it('expires when its time is up', async () => {
+    const { tenant } = await business();
+    const { account } = await accountOf(tenant.id);
+    const { request, token } = await api.tx((tx) =>
+      askForPayment(tx, tenant.id, account.id, {
+        asset: 'USDC',
+        amount: 1n,
+        destination: Keypair.random().publicKey(),
+        expiresIn: 60,
+      }),
+    );
+    await owner.tx(async (tx) => {
+      await tx.query('ALTER TABLE signing_requests DISABLE TRIGGER USER');
+      await tx.query(
+        `UPDATE signing_requests SET created_at = created_at - interval '2 minutes',
+                expires_at = expires_at - interval '2 minutes' WHERE id = $1`,
+        [request.id],
+      );
+      await tx.query('ALTER TABLE signing_requests ENABLE TRIGGER USER');
+    });
+    expect((await getSigningRequest(api, tenant.id, request.id)).status).toBe('expired');
+    const open = (await openSigningRequest(sign, token))!;
+    expect(open.status).toBe('expired');
+    expect(await prepareSigningRequest(sign, request.id, { challenge: randomBytes(32) })).toBe(
+      false,
+    );
+    expect(await code(sign.tx((tx) => declinePayment(tx, open)))).toBe('request_closed');
+    expect(await code(api.tx((tx) => cancelSigningRequest(tx, tenant.id, request.id)))).toBe(
+      'request_closed',
+    );
+    expect(await expireSigningRequests(sign)).toBe(1);
+    expect(await expireSigningRequests(sign)).toBe(0);
+    const { rows } = await owner.query<{ status: string }>(
+      'SELECT status FROM signing_requests WHERE id = $1',
+      [request.id],
+    );
+    expect(rows[0]!.status).toBe('expired');
+  });
+});
+
+describe('a backup device', () => {
+  it('is added to a passkey account, once the customer approved it', async () => {
+    const { tenant } = await business();
+    const { account, token: setUpToken } = await accountOf(tenant.id);
+    const wallet = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'wallet'));
+    const opened = (await openSigningRequest(
+      sign,
+      (
+        await api.tx((tx) => askToSetUp(tx, tenant.id, wallet.id))
+      ).token,
+    ))!;
+    await sign.tx((tx) =>
+      setUpAccount(tx, opened, { kind: 'wallet', address: Keypair.random().publicKey() }),
+    );
+    expect(await code(api.tx((tx) => askForDevice(tx, tenant.id, wallet.id)))).toBe(
+      'invalid_request',
+    );
+
+    const { request, token } = await api.tx((tx) => askForDevice(tx, tenant.id, account.id));
+    expect((request.expiresAt.getTime() - request.createdAt.getTime()) / 3_600_000).toBeCloseTo(
+      24,
+      3,
+    );
+    const open = (await openSigningRequest(sign, token))!;
+    const backup = passkey();
+    const backupId = await addPasskey(sign, {
+      tenantId: tenant.id,
+      accountId: account.id,
+      ...backup,
+    });
+    expect(
+      await prepareSigningRequest(sign, request.id, {
+        challenge: randomBytes(32),
+        entry: 'add_signer',
+        expirationLedger: 50,
+        passkeyId: backupId,
+      }),
+    ).toBe(true);
+    expect(await submitSigningRequest(sign, request.id, { entry: 'signed add_signer' })).toBe(true);
+    await sign.tx(async (tx) =>
+      confirmDevice(tx, (await reopenSigningRequest(tx, open.id))!, 'ef'.repeat(32)),
+    );
+    const passkeys = await passkeysOf(sign, account.id);
+    expect(passkeys.map((p) => p.signerSince !== null)).toEqual([true, true]);
+    expect((await webhooks(tenant.id)).at(-1)).toMatchObject({
+      event_type: 'device.added',
+      payload: { account: { id: account.id }, passkeys: 2 },
+    });
+
+    // Right after the account was made, the signing page may ask for one too: for an hour.
+    const setUp = (await openSigningRequest(sign, setUpToken))!;
+    const asked = await askForDeviceAfterSetUp(sign, setUp);
+    expect(await openSigningRequest(sign, asked)).toMatchObject({
+      kind: 'add_device',
+      status: 'waiting',
+      accountId: account.id,
+    });
+    // But nothing else, and for no longer.
+    const insert = (kind: string, hours: number) =>
+      message(
+        sign.query(
+          `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash, expires_at)
+           VALUES ($1, $2, $3, $4, now() + make_interval(hours => $5))`,
+          [tenant.id, account.id, kind, randomBytes(32), hours],
+        ),
+      );
+    expect(await insert('set_up', 1)).toBe(
+      'the signing service asks for nothing but a backup device, for an hour',
+    );
+    expect(await insert('add_device', 2)).toBe(
+      'the signing service asks for nothing but a backup device, for an hour',
+    );
+    expect(
+      await message(
+        sign.query(
+          `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash, asset_id,
+                                         amount, destination, expires_at)
+           SELECT $1, $2, 'payment', $3, id, 1, $4, now() + interval '1 minute' FROM assets`,
+          [tenant.id, account.id, randomBytes(32), Keypair.random().publicKey()],
+        ),
+      ),
+    ).toMatch(/permission denied/);
+  });
+});
+
+describe('the signing service', () => {
+  it('reports what customers did, and nothing else', async () => {
+    const { tenant } = await business();
+    const report = (type: string) =>
+      message(
+        sign.query(`INSERT INTO outbox (tenant_id, event_type, payload) VALUES ($1, $2, '{}')`, [
+          tenant.id,
+          type,
+        ]),
+      );
+    for (const type of ['deposit.credited', 'withdrawal.confirmed', 'reconciliation.mismatch']) {
+      expect(await report(type), type).toBe(`${type} cannot be reported from here`);
+    }
+    expect(await report('payment.confirmed')).toBe('done');
+    // It reads nothing of the books, nor any secret.
+    for (const sql of [
+      'SELECT 1 FROM ledger_entries',
+      'SELECT 1 FROM customers',
+      'SELECT webhook_secret FROM tenants',
+      'SELECT hash FROM api_keys',
+      'SELECT sealed FROM operator_keys',
+      'SELECT payload FROM outbox',
+      'UPDATE customer_accounts SET external_ref = 1',
+    ]) {
+      expect(await code(sign.query(sql)), sql).toBe('42501');
+    }
+  });
+
+  it('can only see through what was asked', async () => {
+    const { tenant } = await business();
+    const made = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'eve'));
+    const { request } = await api.tx((tx) => askToSetUp(tx, tenant.id, made.id));
+    const fake: OpenSigningRequest = {
+      ...request,
+      businessName: 'Acme',
+      account: made,
+      passkeys: [],
+      challenge: null,
+      entry: null,
+      expirationLedger: null,
+    };
+    await sign.tx((tx) =>
+      setUpAccount(tx, fake, { kind: 'wallet', address: Keypair.random().publicKey() }),
+    );
+    expect(await code(sign.tx((tx) => confirmPayment(tx, fake, 'aa'.repeat(32))))).toBe(
+      'request_closed',
+    );
+  });
+});

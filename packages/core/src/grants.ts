@@ -8,7 +8,9 @@ import type { Database, Queryable } from './db.js';
  * one that reads the chain cannot write the proof that payouts wait for, and whoever takes
  * over the API can neither make API keys nor change where webhooks go. `muxledger_onboarding`
  * makes businesses for developers who sign in to the dashboard: it can make keys and set
- * webhooks, but only for businesses that it made, and nothing that moves money.
+ * webhooks, but only for businesses that it made, and nothing that moves money. `muxledger_sign`
+ * does what customers did on the signing page: it cannot ask anything of them, only see through
+ * what they signed.
  */
 export const ROLES = {
   app: 'muxledger_app',
@@ -18,6 +20,7 @@ export const ROLES = {
   reconciler: 'muxledger_reconciler',
   webhooks: 'muxledger_webhooks',
   onboarding: 'muxledger_onboarding',
+  sign: 'muxledger_sign',
 } as const;
 
 type Role = keyof typeof ROLES;
@@ -80,6 +83,9 @@ const CHANGE = [
   'outbox',
   'books_proofs',
   'event_audits',
+  'customer_accounts',
+  'passkeys',
+  'signing_requests',
 ];
 /** Bounded, so old rows have to go. */
 const PRUNE = ['unlisted_tokens', 'ignored_events'] as const;
@@ -151,6 +157,13 @@ const GRANTS: Record<Role, string[]> = {
     ...lock('ledger_accounts'),
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
+    // Asks customers for their account, for payments and for backup devices; calls off what still
+    // waits. What they do is for the signing service to see through.
+    'SELECT ON customer_accounts, passkeys, signing_requests',
+    'INSERT (tenant_id, external_ref) ON customer_accounts',
+    'INSERT (tenant_id, customer_account_id, kind, token_hash, asset_id, amount, destination, ' +
+      'return_url, expires_at) ON signing_requests',
+    'UPDATE (status) ON signing_requests',
   ],
   ingestor: [
     START,
@@ -234,6 +247,24 @@ const GRANTS: Record<Role, string[]> = {
     'DELETE ON unlisted_tokens, sign_in_challenges',
     'EXECUTE ON FUNCTION hosted_set_webhook(uuid, uuid, boolean, text, bytea, integer)',
     'EXECUTE ON FUNCTION hosted_revoke_api_key(uuid, uuid, uuid)',
+  ],
+  // Sees through what customers do on the signing page: sets up the account that they made, adds
+  // the devices that they approved, sends the payments that they signed, and reports it. It cannot
+  // ask them for anything (but a backup device, on the page where they just made their account),
+  // nor read a secret, nor anything of the books.
+  sign: [
+    START,
+    'SELECT (id, name) ON tenants',
+    'SELECT ON assets, customer_accounts, passkeys, signing_requests',
+    ALL_SEQUENCES,
+    'UPDATE (kind, address) ON customer_accounts',
+    'INSERT (tenant_id, customer_account_id, credential_id, public_key, key_data) ON passkeys',
+    'UPDATE (signer_since) ON passkeys',
+    'INSERT (tenant_id, customer_account_id, kind, token_hash, expires_at) ON signing_requests',
+    'UPDATE (status, passkey_id, challenge, entry, expiration_ledger, tx_hash, error) ' +
+      'ON signing_requests',
+    ...insert('outbox'),
+    'SELECT (event_id) ON outbox',
   ],
   // Talks to strangers, and needs next to nothing.
   webhooks: [

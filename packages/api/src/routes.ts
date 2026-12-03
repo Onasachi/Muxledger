@@ -1,13 +1,20 @@
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 import {
+  askForDevice,
+  askForPayment,
+  askToSetUp,
   assetTotals,
   assignSuspense,
+  cancelSigningRequest,
   createCustomer,
+  createCustomerAccount,
   customerBalances,
   customerEntries,
   findByMuxedId,
   getCursor,
   getCustomer,
+  getCustomerAccount,
+  getSigningRequest,
   getTenant,
   getTransfer,
   getWithdrawal,
@@ -16,9 +23,11 @@ import {
   LedgerError,
   latestReconciliations,
   listAssets,
+  listCustomerAccounts,
   listCustomers,
   listDeliveries,
   listIgnored,
+  listSigningRequests,
   listSuspense,
   listTenants,
   listUnlisted,
@@ -108,6 +117,316 @@ export function registerRoutes(app: App, options: ApiOptions): void {
   }
 
   const actor = (request: FastifyRequest) => `api_key:${request.apiKey.id}`;
+
+  /** The signing page, where customers do what is asked of them. */
+  const signingPage = options.signingPageUrl ? new URL(options.signingPageUrl) : null;
+  function linkTo(token: string): string {
+    return new URL(`s/${token}`, signingPage!).href;
+  }
+  function offered(): void {
+    if (!signingPage) {
+      throw new LedgerError(
+        'unavailable',
+        'this server offers no accounts that customers hold: it has no signing page',
+      );
+    }
+  }
+
+  /**
+   * Asks a customer for something, at most once per Idempotency-Key. The link is in the answer to
+   * the call that made it, and in no other: what is kept for repeating the answer has no link.
+   */
+  async function ask(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    fn: (tx: Tx) => Promise<{ body: Record<string, unknown>; token: string }>,
+    put: (body: Record<string, unknown>, url: string) => void,
+  ): Promise<never> {
+    const key = idempotencyKey(request);
+    offered();
+    let token: string | null = null;
+    const response = await idempotent(
+      db,
+      {
+        tenantId: request.apiKey.tenantId,
+        key,
+        route: `${request.method} ${request.routeOptions.url}`,
+        method: request.method,
+        path: request.url,
+        body: request.body,
+      },
+      async (tx) => {
+        const made = await fn(tx);
+        token = made.token;
+        return { status: 201, body: made.body };
+      },
+    );
+    let body = response.body as Record<string, unknown>;
+    if (response.replayed) reply.header('idempotent-replayed', 'true');
+    else if (token !== null) {
+      body = structuredClone(body);
+      put(body, linkTo(token));
+    }
+    return reply.status(response.status).send(body) as never;
+  }
+
+  // ------------------------------------------------------------ accounts that customers hold
+
+  app.post(
+    '/v1/accounts',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'Ask a customer to make an account that only they control',
+        description:
+          'Returns the account, which waits for the customer, and the link to the signing page ' +
+          'where they make it: with a passkey, or with their own Stellar wallet. Nobody else, ' +
+          'neither you nor MuxLedger, can move what it holds.',
+        tags: ['accounts'],
+        headers: idempotencyHeader,
+        body: s.CreateAccount,
+        response: { 201: s.CreatedAccount, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const { tenantId } = request.apiKey;
+          const made = await createCustomerAccount(tx, tenantId, request.body.external_ref);
+          const asked = await askToSetUp(tx, tenantId, made.id, {
+            returnUrl: request.body.return_url ?? null,
+            ...(request.body.expires_in !== undefined && { expiresIn: request.body.expires_in }),
+          });
+          return {
+            body: { account: present.account(made), set_up: present.link(asked.request) },
+            token: asked.token,
+          };
+        },
+        (body, url) => {
+          (body['set_up'] as Record<string, unknown>)['url'] = url;
+        },
+      ),
+  );
+
+  app.get(
+    '/v1/accounts',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'List accounts that customers hold, newest first',
+        tags: ['accounts'],
+        querystring: Type.Object({
+          ...s.PageQuery,
+          external_ref: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+          kind: Type.Optional(
+            Type.Union([Type.Literal('passkey'), Type.Literal('wallet'), Type.Literal('none')]),
+          ),
+        }),
+        response: { 200: s.page(s.Account), ...errors },
+      },
+    },
+    async (request) => {
+      const { limit, cursor } = paging(request.query, /^[0-9a-f-]{36}$/);
+      const { external_ref, kind } = request.query;
+      const accounts = await listCustomerAccounts(db, request.apiKey.tenantId, {
+        limit,
+        ...(cursor && { before: cursor }),
+        ...(external_ref && { externalRef: external_ref }),
+        ...(kind && { kind }),
+      });
+      return paged(accounts, limit, present.account, (a) => a.id);
+    },
+  );
+
+  app.get(
+    '/v1/accounts/:id',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'An account that a customer holds',
+        tags: ['accounts'],
+        params: s.IdParams,
+        response: { 200: s.Account, ...errors },
+      },
+    },
+    async (request) =>
+      present.account(await getCustomerAccount(db, request.apiKey.tenantId, request.params.id)),
+  );
+
+  app.post(
+    '/v1/accounts/:id/set-up-links',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'A new link for the customer to make their account',
+        description: 'For when the first one expired. Whichever the customer uses first counts.',
+        tags: ['accounts'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        body: s.AskCustomer,
+        response: { 201: s.Link, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const asked = await askToSetUp(tx, request.apiKey.tenantId, request.params.id, {
+            returnUrl: request.body.return_url ?? null,
+            ...(request.body.expires_in !== undefined && { expiresIn: request.body.expires_in }),
+          });
+          return { body: present.link(asked.request), token: asked.token };
+        },
+        (body, url) => {
+          body['url'] = url;
+        },
+      ),
+  );
+
+  app.post(
+    '/v1/accounts/:id/device-links',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'A link for the customer to add a backup device to their passkey account',
+        description:
+          'They make a passkey on the new device, and approve it with one that they have. If ' +
+          'they lose a device, the other still moves their money.',
+        tags: ['accounts'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        body: s.AskCustomer,
+        response: { 201: s.Link, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const asked = await askForDevice(tx, request.apiKey.tenantId, request.params.id, {
+            returnUrl: request.body.return_url ?? null,
+            ...(request.body.expires_in !== undefined && { expiresIn: request.body.expires_in }),
+          });
+          return { body: present.link(asked.request), token: asked.token };
+        },
+        (body, url) => {
+          body['url'] = url;
+        },
+      ),
+  );
+
+  app.post(
+    '/v1/accounts/:id/payments',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'Ask a customer to approve a payment out of their account',
+        description:
+          'Returns the payment, which waits for the customer, and the link where they approve ' +
+          'or decline it. Nothing moves unless they approve it, with their passkey or wallet.',
+        tags: ['payments'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        body: s.CreatePayment,
+        response: { 201: s.Payment, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const { asset, amount, destination, return_url, expires_in } = request.body;
+          const asked = await askForPayment(tx, request.apiKey.tenantId, request.params.id, {
+            asset,
+            amount: parseAmount(amount),
+            destination,
+            returnUrl: return_url ?? null,
+            ...(expires_in !== undefined && { expiresIn: expires_in }),
+          });
+          return { body: present.payment(asked.request), token: asked.token };
+        },
+        (body, url) => {
+          body['url'] = url;
+        },
+      ),
+  );
+
+  app.get(
+    '/v1/payments',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'List payments asked of customers, newest first',
+        tags: ['payments'],
+        querystring: Type.Object({
+          ...s.PageQuery,
+          account_id: Type.Optional(s.Uuid),
+        }),
+        response: { 200: s.page(s.Payment), ...errors },
+      },
+    },
+    async (request) => {
+      const { limit, cursor } = paging(request.query, /^[0-9a-f-]{36}$/);
+      const payments = await listSigningRequests(db, request.apiKey.tenantId, {
+        limit,
+        kind: 'payment',
+        ...(cursor && { before: cursor }),
+        ...(request.query.account_id && { accountId: request.query.account_id }),
+      });
+      return paged(
+        payments,
+        limit,
+        (p) => present.payment(p),
+        (p) => p.id,
+      );
+    },
+  );
+
+  app.get(
+    '/v1/payments/:id',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'A payment asked of a customer',
+        tags: ['payments'],
+        params: s.IdParams,
+        response: { 200: s.Payment, ...errors },
+      },
+    },
+    async (request) => {
+      const found = await getSigningRequest(db, request.apiKey.tenantId, request.params.id);
+      if (found.kind !== 'payment') throw new LedgerError('request_not_found', 'no such payment');
+      return present.payment(found);
+    },
+  );
+
+  app.post(
+    '/v1/payments/:id/cancel',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'Call off a payment that still waits for the customer',
+        tags: ['payments'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        response: { 200: s.Payment, ...errors },
+      },
+    },
+    (request, reply) =>
+      mutate(request, reply, async (tx) => {
+        const found = await getSigningRequest(tx, request.apiKey.tenantId, request.params.id);
+        if (found.kind !== 'payment') throw new LedgerError('request_not_found', 'no such payment');
+        return {
+          status: 200,
+          body: present.payment(await cancelSigningRequest(tx, request.apiKey.tenantId, found.id)),
+        };
+      }),
+  );
 
   // ------------------------------------------------------------ customers
 

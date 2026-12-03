@@ -4,10 +4,12 @@ import type {
   AssetTotals,
   Balance,
   Customer,
+  CustomerAccount,
   Delivery,
   Entry,
   IgnoredEvent,
   Reconciliation,
+  SigningRequest,
   SuspenseItem,
   Tenant,
   Transfer,
@@ -163,4 +165,44 @@ export const pauseState = (t: Tenant) => ({
   paused: t.withdrawalsPausedAt !== null,
   reason: t.withdrawalsPausedReason,
   since: time(t.withdrawalsPausedAt),
+});
+
+// ---------------------------------------------------------------- accounts that customers hold
+
+export const account = (a: CustomerAccount) => ({
+  account_id: a.id,
+  external_ref: a.externalRef,
+  status: a.kind === null ? 'waiting_for_customer' : 'ready',
+  kind: a.kind,
+  address: a.address,
+  set_up_at: a.setUpAt?.toISOString() ?? null,
+  created_at: a.createdAt.toISOString(),
+});
+
+export const link = (r: SigningRequest, url: string | null = null) => ({
+  request_id: r.id,
+  kind: r.kind,
+  account_id: r.accountId,
+  status: r.status,
+  url,
+  return_url: r.returnUrl,
+  expires_at: r.expiresAt.toISOString(),
+  created_at: r.createdAt.toISOString(),
+});
+
+export const payment = (r: SigningRequest, url: string | null = null) => ({
+  payment_id: r.id,
+  account_id: r.accountId,
+  asset: r.asset!.issuer ? `${r.asset!.code}:${r.asset!.issuer}` : 'native',
+  asset_contract: r.asset!.contract,
+  amount: r.amount!.toString(),
+  destination: r.destination!,
+  status: r.status,
+  url,
+  return_url: r.returnUrl,
+  tx_hash: r.txHash,
+  error: r.error,
+  expires_at: r.expiresAt.toISOString(),
+  created_at: r.createdAt.toISOString(),
+  updated_at: r.updatedAt.toISOString(),
 });

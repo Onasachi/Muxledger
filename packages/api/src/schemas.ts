@@ -307,3 +307,109 @@ export const PublicPay = Type.Object({
     }),
   ),
 });
+
+// ---------------------------------------------------------------- accounts that customers hold
+
+const ReturnUrl = Type.Optional(
+  Type.String({
+    minLength: 8,
+    maxLength: 2_000,
+    description:
+      'Where the signing page sends the customer back to: https://, or http://localhost.',
+  }),
+);
+const ExpiresIn = Type.Optional(
+  Type.Integer({
+    minimum: 60,
+    maximum: 2_592_000,
+    description:
+      'How long the link works, in seconds. Set-up: 7 days unless said, 30 at most. Payment: an ' +
+      'hour, 7 days at most. Backup device: a day, 7 days at most.',
+  }),
+);
+
+export const CreateAccount = Type.Object(
+  {
+    external_ref: Type.String({ minLength: 1, maxLength: 255, description: 'Your own user ID.' }),
+    return_url: ReturnUrl,
+    expires_in: ExpiresIn,
+  },
+  { additionalProperties: false },
+);
+
+export const AskCustomer = Type.Object(
+  { return_url: ReturnUrl, expires_in: ExpiresIn },
+  { additionalProperties: false },
+);
+
+export const CreatePayment = Type.Object(
+  {
+    asset: Type.String({
+      minLength: 1,
+      maxLength: 120,
+      description: 'USDC, USDC:G..., native, or the asset contract.',
+    }),
+    amount: Amount,
+    destination: Type.String({
+      minLength: 56,
+      maxLength: 69,
+      description: 'G, M, C or W address.',
+    }),
+    return_url: ReturnUrl,
+    expires_in: ExpiresIn,
+  },
+  { additionalProperties: false },
+);
+
+const Url = Nullable(
+  Type.String({
+    description:
+      'The link to send your customer to. In the answer to the call that made it, and nowhere ' +
+      'else: only its hash is kept.',
+  }),
+);
+
+export const Link = Type.Object({
+  request_id: Uuid,
+  kind: Type.String({ description: 'set_up or add_device.' }),
+  account_id: Uuid,
+  status: Type.String(),
+  url: Url,
+  return_url: Nullable(Type.String()),
+  expires_at: Timestamp,
+  created_at: Timestamp,
+});
+
+export const Account = Type.Object({
+  account_id: Uuid,
+  external_ref: Type.String(),
+  status: Type.String({ description: 'waiting_for_customer, until they made it; then ready.' }),
+  kind: Nullable(
+    Type.String({ description: 'passkey (a smart account, C...) or wallet (their own G...).' }),
+  ),
+  address: Nullable(Type.String({ description: 'Theirs alone. Pay into it from anywhere.' })),
+  set_up_at: Nullable(Timestamp),
+  created_at: Timestamp,
+});
+
+export const CreatedAccount = Type.Object({ account: Account, set_up: Link });
+
+export const Payment = Type.Object({
+  payment_id: Uuid,
+  account_id: Uuid,
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  amount: Amount,
+  destination: Type.String(),
+  status: Type.String({
+    description:
+      'waiting for the customer; submitted; confirmed; or failed, declined, cancelled or expired.',
+  }),
+  url: Url,
+  return_url: Nullable(Type.String()),
+  tx_hash: Nullable(Type.String()),
+  error: Nullable(Type.String()),
+  expires_at: Timestamp,
+  created_at: Timestamp,
+  updated_at: Timestamp,
+});

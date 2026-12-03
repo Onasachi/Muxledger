@@ -158,6 +158,15 @@ describe('idempotency', () => {
       ['POST', '/v1/suspense/1/assign', { customer_id: id }],
       ['POST', '/v1/reconciliation/run', undefined],
       ['POST', '/v1/webhooks/deliveries/evt_1/redeliver', undefined],
+      ['POST', '/v1/accounts', { external_ref: 'x' }],
+      ['POST', `/v1/accounts/${id}/set-up-links`, {}],
+      ['POST', `/v1/accounts/${id}/device-links`, {}],
+      [
+        'POST',
+        `/v1/accounts/${id}/payments`,
+        { asset: 'USDC', amount: '1', destination: accountAddress() },
+      ],
+      ['POST', `/v1/payments/${id}/cancel`, undefined],
     ];
     for (const [method, url, body] of mutations) {
       for (const idem of [null, '', 'x'.repeat(256)]) {

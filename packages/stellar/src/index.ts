@@ -23,4 +23,5 @@ export * from './submit/types.js';
 export * from './token-event.js';
 export * from './transaction.js';
 export * from './wallet-message.js';
+export * from './webauthn.js';
 export * from './xdr.js';

@@ -280,6 +280,7 @@ export class System {
       publicPay: true,
       rateLimitPerMinute: 1_000_000,
       trustProxy: false,
+      signingPageUrl: null,
     };
   }
 

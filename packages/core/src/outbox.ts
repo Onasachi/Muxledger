@@ -8,7 +8,13 @@ export type WebhookEventType =
   | 'withdrawal.failed'
   | 'reconciliation.mismatch'
   | 'outflow.unexpected'
-  | 'event.voided';
+  | 'event.voided'
+  // Of accounts that customers hold themselves.
+  | 'account.ready'
+  | 'payment.confirmed'
+  | 'payment.failed'
+  | 'payment.declined'
+  | 'device.added';
 
 export interface WebhookEvent {
   id: string;

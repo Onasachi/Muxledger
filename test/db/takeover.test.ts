@@ -2600,7 +2600,7 @@ describe('every service', () => {
          FROM pg_roles r CROSS JOIN pg_class c
          JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
         WHERE r.rolname IN ('muxledger_api','muxledger_ingestor','muxledger_withdrawals',
-                            'muxledger_reconciler','muxledger_webhooks')
+                            'muxledger_reconciler','muxledger_webhooks','muxledger_sign')
           AND c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
           AND has_column_privilege(r.oid, c.oid, a.attnum, 'INSERT')
         GROUP BY 1, 2`,

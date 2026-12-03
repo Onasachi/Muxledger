@@ -17,6 +17,7 @@ const HELP = `MuxLedger - virtual accounts for Stellar smart accounts
 Run
   serve [--only api,ingestor,...]     run services (default: all but onboarding)
   serve --only onboarding             sign-in with a wallet and businesses for developers
+  serve --only sign                   the signing page's service: accounts that customers hold
   migrate                             apply database migrations
   doctor                              check configuration, network, keys and limits
 
@@ -145,8 +146,10 @@ async function serve(argv: string[]): Promise<void> {
   const known: readonly string[] = [...SERVICES, ...OPTIONAL_SERVICES];
   const unknown = names.filter((n) => !known.includes(n));
   if (unknown.length > 0) throw new UsageError(`unknown services: ${unknown.join(', ')}`);
-  if (names.includes('onboarding') && names.length > 1) {
-    throw new UsageError('onboarding runs alone, as its own database role: --only onboarding');
+  for (const alone of ['onboarding', 'sign'] as const) {
+    if (names.includes(alone) && names.length > 1) {
+      throw new UsageError(`${alone} runs alone, as its own database role: --only ${alone}`);
+    }
   }
 
   const config = loadConfig();

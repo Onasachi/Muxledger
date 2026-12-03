@@ -46,6 +46,8 @@ export interface Config {
   publicPay: boolean;
   rateLimitPerMinute: number;
   trustProxy: false | number | string;
+  /** Where customers make accounts that they alone control, and approve payments. */
+  signingPageUrl: string | null;
 }
 
 /**
@@ -123,6 +125,10 @@ export function loadConfig(env: Env = process.env): Config {
     publicPay: flag(env, 'PUBLIC_PAY', false),
     rateLimitPerMinute: integer(env, 'RATE_LIMIT_PER_MINUTE', 600, 1, 1_000_000),
     trustProxy: proxies(env),
+    signingPageUrl: (() => {
+      const text = read(env, 'SIGNING_PAGE_URL');
+      return text === undefined ? null : signingPage(text).href;
+    })(),
   };
 }
 
@@ -184,4 +190,32 @@ function submitter(env: Env): Config['submitter'] {
     default:
       throw new ConfigError('SUBMITTER must be direct, relayer or none');
   }
+}
+
+/**
+ * The signing page: `https://` and a domain of its own (or `http://localhost`, on this computer).
+ * Passkeys belong to its domain, and accounts take their signatures only from there.
+ */
+export function signingPage(text: string): URL & { page: { domain: string; origins: string[] } } {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ConfigError('SIGNING_PAGE_URL must be the URL of the signing page');
+  }
+  const local = url.hostname === 'localhost';
+  if (
+    !(url.protocol === 'https:' || (url.protocol === 'http:' && local)) ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== '' ||
+    url.username !== '' ||
+    /^[\d.]+$|^\[/.test(url.hostname)
+  ) {
+    throw new ConfigError(
+      'SIGNING_PAGE_URL must be https:// and a domain of its own, with no path (http://localhost ' +
+        'on this computer): passkeys belong to that domain',
+    );
+  }
+  return Object.assign(url, { page: { domain: url.hostname, origins: [url.origin] } });
 }

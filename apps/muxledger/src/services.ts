@@ -34,10 +34,13 @@ import type { Metrics } from './metrics.js';
 import { businessMaker } from './onboarding/business.js';
 import { loadOnboardingConfig } from './onboarding/config.js';
 import { buildOnboardingServer } from './onboarding/server.js';
+import { loadSignConfig } from './sign/config.js';
+import { SigningDesk } from './sign/desk.js';
+import { buildSignServer } from './sign/server.js';
 
 export const SERVICES = ['api', 'ingestor', 'withdrawals', 'webhooks', 'reconciler'] as const;
 /** Run only where they are named, each in a process of its own. */
-export const OPTIONAL_SERVICES = ['onboarding'] as const;
+export const OPTIONAL_SERVICES = ['onboarding', 'sign'] as const;
 export type ServiceName = (typeof SERVICES)[number] | (typeof OPTIONAL_SERVICES)[number];
 
 export interface Context {
@@ -123,6 +126,7 @@ const api: Service = async ({ config, db, logger }, signal) => {
     rateLimitPerMinute: config.rateLimitPerMinute,
     publicPay: config.publicPay,
     trustProxy: config.trustProxy,
+    ...(config.signingPageUrl && { signingPageUrl: config.signingPageUrl }),
     reconcileStaleMs: Math.max(900_000, 3 * config.reconcileIntervalMs),
   });
   await app.listen({ host: config.host, port: config.port });
@@ -360,6 +364,52 @@ const onboarding: Service = async (ctx, signal) => {
   await app.close();
 };
 
+/**
+ * Sees through what customers do on the signing page: makes the accounts that they alone control,
+ * adds the devices that they approve, and sends the payments that they sign. Only the signing page
+ * talks to it, and only as its own database role, which lets it do that and no more.
+ */
+const sign: Service = async (ctx, signal) => {
+  const { config, db, logger } = ctx;
+  const own = loadSignConfig(config);
+  const { rows } = await db.query<{ role: string }>('SELECT session_user AS role');
+  if (rows[0]?.role !== ROLES.sign) {
+    throw new ConfigError(
+      `the signing service connects as ${ROLES.sign}, not ${rows[0]?.role}: what the database ` +
+        'lets that role do is what keeps it to what customers did',
+    );
+  }
+  await assertNetwork(ctx, ['live'], signal);
+  const desk = new SigningDesk({
+    db,
+    rpc: rpcFor(config),
+    networkPassphrase: config.networkPassphrase,
+    sponsor: own.sponsor,
+    wasm: artifacts(),
+    page: own.page,
+    logger,
+  });
+  const app = await buildSignServer({ desk, logger, token: own.token });
+  // The verifier and policy that accounts use, before the first customer needs them.
+  void desk
+    .contracts()
+    .catch((error: unknown) =>
+      logger.warn({ err: error }, 'cannot deploy the contracts that accounts use yet'),
+    );
+  const tidy = () =>
+    desk.tidy().catch((error: unknown) => logger.warn({ err: error }, 'cannot tidy up'));
+  const tidying = setInterval(tidy, 30_000);
+  tidying.unref();
+  await app.listen({ host: config.host, port: own.port });
+  logger.info(
+    { sponsor: own.sponsor.publicKey(), port: own.port, page: own.page.origins[0] },
+    'signing service',
+  );
+  await aborted(signal);
+  clearInterval(tidying);
+  await app.close();
+};
+
 const REGISTRY: Record<ServiceName, Service> = {
   api,
   ingestor,
@@ -367,6 +417,7 @@ const REGISTRY: Record<ServiceName, Service> = {
   webhooks,
   reconciler,
   onboarding,
+  sign,
 };
 
 /**
