@@ -12,6 +12,7 @@ import {
 import { MuxLedger } from '@muxledger/sdk';
 import {
   readContextRules,
+  readContractInstance,
   readGuardians,
   readPayoutStatus,
   readThreshold,
@@ -20,7 +21,7 @@ import {
 import { Address, Keypair, StrKey, scValToNative } from '@stellar/stellar-sdk';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { artifacts } from '../../apps/muxledger/src/commands/account.js';
-import { businessMaker, type MakeBusiness } from '../../apps/muxledger/src/onboarding/business.js';
+import { type BusinessMaker, businessMaker } from '../../apps/muxledger/src/onboarding/business.js';
 import { hostedAssets } from '../../apps/muxledger/src/onboarding/config.js';
 import { signerPool } from '../../apps/muxledger/src/signers.js';
 import type { TestAsset } from '../helpers/chain.js';
@@ -35,7 +36,7 @@ let system: System;
 let usd: TestAsset;
 let onboarding: Database;
 let withdrawals: Database;
-let make: MakeBusiness;
+let maker: BusinessMaker;
 const sealKey = randomBytes(32).toString('hex');
 const sealBox = new SecretBox(sealKey);
 
@@ -54,7 +55,7 @@ beforeAll(async () => {
   withdrawals = new Database({
     connectionString: asRole(system.config.databaseUrl, ROLES.withdrawals),
   });
-  make = businessMaker({
+  maker = businessMaker({
     db: onboarding,
     rpc: chain.rpc,
     networkPassphrase: chain.networkPassphrase,
@@ -91,8 +92,14 @@ describe('a business made for a developer who signed in with a wallet', () => {
       invitation: code,
     });
 
-    const business = await make(developer, 'Hosted shop');
-    await expect(make(developer, 'Another')).rejects.toMatchObject({ code: 'limit_reached' });
+    const business = await maker.make(developer, 'Hosted shop');
+    await expect(maker.make(developer, 'Another')).rejects.toMatchObject({ code: 'limit_reached' });
+
+    // It is kept from being archived: for months, not for the week that a new contract lives.
+    await maker.keep();
+    const { liveUntilLedger, ledger } = await readContractInstance(chain.rpc, business.account);
+    expect((liveUntilLedger ?? 0) - ledger).toBeGreaterThan(100 * 17_280);
+    expect(await maker.keep()).toEqual([]);
 
     // Only the wallet can change who moves money, or stop it.
     const rules = await readContextRules(chain.rpc, chain.networkPassphrase, business.account);

@@ -101,6 +101,14 @@ muxledger invite forget <request>               # for whoever wants their reques
 
 Invitations that onboarding makes are for one developer and a month at most: the database refuses any other.
 
+## Keeping accounts from being archived
+
+Stellar archives a contract that nobody extends, and an archived pooled account pays nothing out until somebody
+restores it. A new one lives about a week. Onboarding extends each account that it made, and the contracts that the
+account relies on, right after making it, and checks every six hours: whatever has less than a month left is
+extended to four months. The deployer key pays for it, so keep that account funded. `muxledger doctor` says how
+long each account has, and `muxledger account extend` does the same by hand.
+
 ## What stops abuse
 
 A developer needs an invitation the first time. Challenges expire after five minutes and are used once. Each

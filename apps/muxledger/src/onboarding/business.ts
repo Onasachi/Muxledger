@@ -16,8 +16,11 @@ import {
   type ContractArtifacts,
   deployPooledAccount,
   deploySharedContracts,
+  extendContract,
   type PayoutLimits,
   type RpcClient,
+  readContextRules,
+  readContractInstance,
   type SharedContracts,
 } from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
@@ -47,14 +50,23 @@ export interface BusinessMakerOptions {
 
 export type MakeBusiness = (developer: Developer, name: string) => Promise<Business>;
 
-/**
- * Makes a business for a developer: a pooled account whose only admin and guardian is the
- * developer's wallet, a payout key of its own that the server keeps sealed, and the assets that it
- * accepts. One at a time, as the deployer has one sequence number.
- *
- * If the account is deployed and the database then refuses, the account is left unused: it holds
- * nothing, and the next try deploys another.
- */
+export interface BusinessMaker {
+  make: MakeBusiness;
+  /**
+   * Extends the accounts of the businesses made here, and the contracts that they rely on, that
+   * Stellar would archive within a month: an archived account pays nothing out until somebody
+   * restores it. Returns the contracts that it extended.
+   */
+  keep(): Promise<string[]>;
+}
+
+/** Ledgers in a day, at five seconds each. */
+const DAY = 17_280;
+/** How long they are kept for, when they are extended. */
+const KEEP_FOR = 120 * DAY;
+/** How little may be left before they are extended. */
+const EXTEND_BELOW = 30 * DAY;
+
 /**
  * What the database is told of a business whose account was deployed: in one transaction, as the
  * onboarding role, which lets it write about a business only while it is being made.
@@ -109,11 +121,25 @@ export async function recordBusiness(
   };
 }
 
-export function businessMaker(options: BusinessMakerOptions): MakeBusiness {
+/**
+ * Makes a business for a developer: a pooled account whose only admin and guardian is the
+ * developer's wallet, a payout key of its own that the server keeps sealed, and the assets that it
+ * accepts. One at a time, as the deployer has one sequence number.
+ *
+ * If the account is deployed and the database then refuses, the account is left unused: it holds
+ * nothing, and the next try deploys another.
+ */
+export function businessMaker(options: BusinessMakerOptions): BusinessMaker {
   const { db, rpc, networkPassphrase, deployer, wasm, sealBox, assets } = options;
   const ctx = { rpc, networkPassphrase, source: deployer };
   let shared: Promise<SharedContracts> | null = null;
   let queue: Promise<unknown> = Promise.resolve();
+  /** One thing at a time with the deployer's key. */
+  const inTurn = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = queue.then(fn);
+    queue = run.catch(() => {});
+    return run;
+  };
 
   const make = async (developer: Developer, name: string): Promise<Business> => {
     if ((await businessesOf(db, developer.id)).length >= options.maxBusinesses) {
@@ -148,9 +174,37 @@ export function businessMaker(options: BusinessMakerOptions): MakeBusiness {
     });
   };
 
-  return (developer, name) => {
-    const run = queue.then(() => make(developer, name));
-    queue = run.catch(() => {});
-    return run;
+  const keep = async (): Promise<string[]> => {
+    const { rows } = await db.query<{ account_c: string }>(
+      'SELECT t.account_c FROM tenants t JOIN memberships m ON m.tenant_id = t.id',
+    );
+    const contracts = new Set<string>();
+    for (const { account_c } of rows) {
+      contracts.add(account_c);
+      for (const rule of await readContextRules(rpc, networkPassphrase, account_c)) {
+        for (const policy of rule.policies) contracts.add(policy.address);
+        for (const signer of rule.signers) {
+          if (signer.kind === 'external') contracts.add(signer.verifier);
+        }
+      }
+    }
+    const latest = await rpc.getLatestLedger();
+    const extended: string[] = [];
+    for (const contract of contracts) {
+      const { exists, liveUntilLedger } = await readContractInstance(rpc, contract);
+      if (!exists || (liveUntilLedger ?? 0) - latest >= EXTEND_BELOW) continue;
+      if (await extendContract({ ...ctx, contract, ledgers: KEEP_FOR })) extended.push(contract);
+    }
+    return extended;
+  };
+
+  return {
+    make: async (developer, name) => {
+      const made = await inTurn(() => make(developer, name));
+      // A new account lives a week: it is extended now, while nobody waits for it.
+      void inTurn(keep).catch(() => {});
+      return made;
+    },
+    keep: () => inTurn(keep),
   };
 }

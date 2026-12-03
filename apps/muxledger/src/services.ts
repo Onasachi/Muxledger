@@ -322,6 +322,16 @@ const onboarding: Service = async (ctx, signal) => {
       throw new ConfigError(`${asset.code} has no Stellar Asset Contract at ${asset.contract}`);
     }
   }
+  const maker = businessMaker({
+    db,
+    rpc,
+    networkPassphrase: config.networkPassphrase,
+    deployer: own.deployer,
+    wasm: artifacts(),
+    sealBox: own.sealBox,
+    assets: own.assets,
+    maxBusinesses: own.maxBusinesses,
+  });
   const app = await buildOnboardingServer({
     db,
     logger,
@@ -330,20 +340,23 @@ const onboarding: Service = async (ctx, signal) => {
     webhookBox: own.webhookBox,
     assets: own.assets,
     admins: own.admins,
-    makeBusiness: businessMaker({
-      db,
-      rpc,
-      networkPassphrase: config.networkPassphrase,
-      deployer: own.deployer,
-      wasm: artifacts(),
-      sealBox: own.sealBox,
-      assets: own.assets,
-      maxBusinesses: own.maxBusinesses,
-    }),
+    makeBusiness: maker.make,
   });
+  // Stellar archives what nobody extends: every six hours, what would go within a month.
+  const keep = () =>
+    maker.keep().then(
+      (extended) => {
+        if (extended.length > 0) logger.info({ extended }, 'kept from being archived');
+      },
+      (error: unknown) => logger.warn({ err: error }, 'cannot keep accounts from being archived'),
+    );
+  void keep();
+  const keeping = setInterval(keep, 6 * 3_600_000);
+  keeping.unref();
   await app.listen({ host: config.host, port: own.port });
   logger.info({ deployer: own.deployer.publicKey(), port: own.port }, 'onboarding');
   await aborted(signal);
+  clearInterval(keeping);
   await app.close();
 };
 
