@@ -1,0 +1,144 @@
+<!-- Copied from docs/self-custody.md by apps/docs/scripts/skill.mjs. Edit that page, then run `pnpm --filter @muxledger/docs skill`. -->
+
+# Accounts that customers hold
+
+Each of your customers can have an account on Stellar that only they control. They make it themselves, on MuxLedger's
+signing page, with a passkey or with their own Stellar wallet. Nobody else can move what it holds: not you, not
+MuxLedger, and not whoever pays its fees. You ask; they approve.
+
+This runs on test networks for now. It is new: the pooled accounts that the other guides describe still work, and
+will give way to this.
+
+## Who holds which key
+
+| Key                       | Where it is                                                                                    | What it can do                                                                                         |
+| ------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| The customer's passkey    | On their phone, laptop or security key. It never leaves it, and the signing page never sees it | Signs for their account, with their face, fingerprint or PIN: every payment, and every device they add |
+| A backup device's passkey | On the other device                                                                            | The same, once a passkey that the account has already approved it                                      |
+| The customer's wallet key | In their wallet (Varial, called Freighter until October 2026)                                  | For a wallet account: everything, as it always could. Their wallet's own account is their account here |
+| Your API key              | On your server                                                                                 | Asks for accounts, payments and backup devices, and reads them. Moves nothing                          |
+| The sponsor key           | On the server of whoever runs MuxLedger                                                        | Pays the fees of customers' accounts and payments. It has no say over any account                      |
+
+A passkey account is a smart account whose only signers are the customer's passkeys: any one of them signs, and there
+is no other rule, no operator and no guardian. A passkey signer names the domain of the signing page, and the account
+refuses a signature that the passkey made anywhere else, so no other website can have the customer sign for it,
+yours included (`contracts/webauthn-verifier`).
+
+## How it goes
+
+1. Your server asks for an account: `POST /v1/accounts` with your own ID of the customer. The answer has the account,
+   which waits for the customer, and a link to the signing page.
+2. You send the customer to the link. They choose a passkey, or connect their wallet. A passkey account is deployed
+   on the network there and then; the sponsor pays for it. You get `account.ready`, with its address.
+3. Anybody can pay into the account: it is an ordinary Stellar address (`C...` for a passkey account, `G...` for a
+   wallet). Wallets that send to `C` addresses can pay a passkey account directly.
+4. Your server asks for a payment out of it: `POST /v1/accounts/:id/payments`, with what, how much and where to. The
+   answer has a link. The customer sees exactly that on the signing page, and approves it, or declines it. You get
+   `payment.confirmed`, `payment.declined` or `payment.failed`.
+5. Right after a passkey account is made, the signing page offers a backup device. You can send a link for one at any
+   time: `POST /v1/accounts/:id/device-links`. The customer makes a passkey on the new device and approves it with a
+   passkey that the account has already. You get `device.added`.
+
+A link works once, and for a while: a set-up link for 7 days, a payment link for an hour, a device link for a day,
+unless you say otherwise (`expires_in`, in seconds). It is in the answer to the call that made it and nowhere else:
+MuxLedger keeps only a hash of its secret, and a repeated call (with the same `Idempotency-Key`) answers without it.
+Whoever has a set-up link decides who controls the account, so send it only to the customer, as you would a sign-in
+link.
+
+## The API
+
+| Method | Path                            | Scope |                                                                                     |
+| ------ | ------------------------------- | ----- | ----------------------------------------------------------------------------------- |
+| POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link  |
+| GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)            |
+| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind` and `address`              |
+| POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                       |
+| POST   | `/v1/accounts/:id/device-links` | write | A link to add a backup device to a passkey account                                  |
+| POST   | `/v1/accounts/:id/payments`     | write | `{"asset", "amount", "destination", "return_url"?, "expires_in"?}`                  |
+| GET    | `/v1/payments`                  | read  | List; filter with `account_id`                                                      |
+| GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired` |
+| POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                  |
+
+`return_url` is where the signing page sends the customer back to: `https://`, or `http://localhost` while you build.
+Amounts are strings of digits in the asset's smallest unit, as everywhere in this API.
+
+```sh
+curl -X POST "$MUXLEDGER_URL/v1/accounts" \
+  -H "authorization: Bearer $MUXLEDGER_API_KEY" -H "idempotency-key: account-ada" \
+  -H "content-type: application/json" \
+  -d '{"external_ref": "ada", "return_url": "https://shop.example/welcome"}'
+```
+
+```json
+{
+  "account": {
+    "account_id": "fef46082-a76b-45b5-9315-7999199dd326",
+    "external_ref": "ada",
+    "status": "waiting_for_customer",
+    "kind": null,
+    "address": null,
+    "set_up_at": null,
+    "created_at": "2026-12-03T13:30:01.458Z"
+  },
+  "set_up": {
+    "request_id": "e58f0916-980a-4948-b466-163f261f7ff8",
+    "kind": "set_up",
+    "account_id": "fef46082-a76b-45b5-9315-7999199dd326",
+    "status": "waiting",
+    "url": "https://sign.example.com/s/…",
+    "return_url": "https://shop.example/welcome",
+    "expires_at": "2026-12-10T13:30:01.458Z",
+    "created_at": "2026-12-03T13:30:01.458Z"
+  }
+}
+```
+
+### Webhooks
+
+| Type                | When                                                                  |
+| ------------------- | --------------------------------------------------------------------- |
+| `account.ready`     | The customer made their account: `account.kind` and `account.address` |
+| `payment.confirmed` | A payment that the customer approved landed: `payment.tx_hash`        |
+| `payment.failed`    | It will not happen, and nothing moved: `payment.error`                |
+| `payment.declined`  | The customer said no                                                  |
+| `device.added`      | A backup device signs for the account now: `passkeys`, how many do    |
+
+They are signed and retried like every webhook ([guides/webhooks.md](webhooks.md)), and each has the ID of
+the request as its subject: a repeated one has the same `id`.
+
+## What the signing service checks
+
+What the browser hands over is never taken on trust. Before anything is deployed or sent, the signing service checks
+that a passkey was made, or signed, for the signing page's domain, on that page, for the challenge that it gave out,
+with the customer present and verified; that the passkey signs for the account on the network; and, for a wallet,
+that the signature is of exactly the message or transaction that it prepared, by the account's own key. It then
+sends what was signed, once: a request is written down as submitted before anything is sent, and nothing is
+prepared for it again. Whether it landed, the network says.
+
+It connects as a database role of its own, `muxledger_sign`. The database lets the API ask, and call off what
+waits; it lets the signing service see through what customers did, and ask for nothing but a backup device, for an
+hour, on the page where an account was just made. A request only goes forward, and what was signed stays. Tested in
+`test/db/self-custody.test.ts`, and on Testnet in `test/integration/signing.test.ts`.
+
+The signing page itself is code that whoever runs MuxLedger serves: it is what customers trust. It holds no key and
+sees only signatures, and every payment shows the customer what they sign before they sign it.
+
+## Run it
+
+1. The role. Set `SIGN_DB_PASSWORD` before Postgres starts for the first time. On a database from before, run
+   `deploy/postgres-roles.sh` once (its first lines say how), then `migrate`.
+2. The settings, in `deploy/.env`: `SIGN_TOKEN` (32 random bytes or more), `SIGN_SPONSOR_SECRET_KEY` (an `S...` key
+   with a few XLM, and nothing else), and `SIGNING_PAGE_URL`.
+3. `SIGNING_PAGE_URL` is a domain of its own, `https://` with no path: `https://sign.example.com`. Customers'
+   passkeys belong to that domain, so it never changes once a customer has used it. Point it at the `sign-page`
+   service (`SIGN_PAGE_BIND`, port 3002 by default) from your TLS proxy. The API uses the same setting to make links.
+4. `docker compose --profile sign up -d`. The `sign` service has no port outside: only the signing page talks to it.
+
+## Not yet
+
+- Deposits into these accounts are not reported yet, and the API does not show their balances: read them on the
+  network for now. Both are next.
+- Accounts are not yet kept from being archived. An archived one still holds its money; the next transaction restores
+  it, at a fee.
+- The sponsor key of whoever runs MuxLedger pays every fee. Fee accounts of your own, that you fund, are to come.
+- Test networks only.

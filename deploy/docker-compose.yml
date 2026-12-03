@@ -110,6 +110,8 @@ services:
       WEBHOOKS_DB_PASSWORD: ${WEBHOOKS_DB_PASSWORD:?set WEBHOOKS_DB_PASSWORD}
       # Only for onboarding: without it, the role is not made.
       ONBOARDING_DB_PASSWORD: ${ONBOARDING_DB_PASSWORD:-}
+      # Only for the signing page: without it, the role is not made.
+      SIGN_DB_PASSWORD: ${SIGN_DB_PASSWORD:-}
     volumes:
       - postgres:/var/lib/postgresql/data
       - ./postgres-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
@@ -153,6 +155,8 @@ services:
       RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS:-300}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
       TRUST_PROXY: ${TRUST_PROXY:-false}
+      # Accounts that customers hold (docs/self-custody.md): where the links point to.
+      SIGNING_PAGE_URL: ${SIGNING_PAGE_URL:-}
     # Loopback only. Put a TLS-terminating proxy in front to expose it.
     ports: ["${API_BIND:-127.0.0.1:8080}:8080"]
     networks: [data, front]
@@ -274,6 +278,42 @@ services:
       interval: 15s
       timeout: 5s
       retries: 4
+
+  # What customers do on the signing page: makes the accounts that they alone control, and sends
+  # what they approve. Only the signing page talks to it, so it has no port outside
+  # (docs/self-custody.md):
+  #   docker compose --profile sign up -d
+  sign:
+    <<: *service
+    profiles: [sign]
+    command: ["serve", "--only", "sign"]
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://muxledger_sign:${SIGN_DB_PASSWORD:-}@postgres:5432/muxledger
+      SIGN_TOKEN: ${SIGN_TOKEN:-}
+      SIGN_SPONSOR_SECRET_KEY: ${SIGN_SPONSOR_SECRET_KEY:-}
+      SIGNING_PAGE_URL: ${SIGNING_PAGE_URL:-}
+    networks: [data, front, out]
+    depends_on: *after-migration
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8091/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  # The signing page, for customers: on a domain of its own, which their passkeys belong to, in a
+  # process of its own, with no secret but the signing service's token.
+  sign-page:
+    <<: *dashboard
+    pull_policy: never
+    profiles: [sign]
+    environment:
+      DASHBOARD_PAGES: sign
+      SIGN_URL: http://sign:8091
+      SIGN_TOKEN: ${SIGN_TOKEN:-}
+      STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
+    ports: ["${SIGN_PAGE_BIND:-127.0.0.1:3002}:3000"]
+    networks: [front]
 
   # docker compose run --rm cli <command>
   cli:

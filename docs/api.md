@@ -66,32 +66,41 @@ Codes are stable. Messages are for humans and can change.
 
 ## Endpoints
 
-| Method | Path                                    | Scope    |                                                                                             |
-| ------ | --------------------------------------- | -------- | ------------------------------------------------------------------------------------------- |
-| POST   | `/v1/customers`                         | write    | Create a customer and their `W...` address                                                  |
-| GET    | `/v1/customers`                         | read     | List; `match` finds exactly one reference, address or ID, `search` also part of a reference |
-| GET    | `/v1/customers/:id`                     | read     | Customer and address                                                                        |
-| PATCH  | `/v1/customers/:id`                     | write    | `{"status": "active" \| "disabled"}`. Deposits to a disabled customer go to suspense.       |
-| GET    | `/v1/customers/:id/balances`            | read     | Balance, held and available, per asset                                                      |
-| GET    | `/v1/customers/:id/entries`             | read     | Ledger history; filter with `asset`                                                         |
-| POST   | `/v1/transfers`                         | write    | Move money between two customers                                                            |
-| GET    | `/v1/transfers/:id`                     | read     |                                                                                             |
-| POST   | `/v1/withdrawals`                       | withdraw | Pay out                                                                                     |
-| GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                                   |
-| GET    | `/v1/withdrawals/:id`                   | read     |                                                                                             |
-| POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                                     |
-| POST   | `/v1/withdrawals/resume`                | withdraw | `{"since": "..."}`, as `/v1/status` has it. Refused if they were stopped again since.       |
-| GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                        |
-| POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                                 |
-| GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                                     |
-| GET    | `/v1/reconciliation/history`            | read     | `only=mismatch` for mismatches                                                              |
-| POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                             |
-| GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                               |
-| GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                      |
-| GET    | `/v1/ignored-events`                    | read     | The latest payments in them; filter with `tx_hash`, `token`                                 |
-| GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                        |
-| POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                             |
-| GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                       |
+| Method | Path                                    | Scope    |                                                                                                      |
+| ------ | --------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------- |
+| POST   | `/v1/customers`                         | write    | Create a customer and their `W...` address                                                           |
+| GET    | `/v1/customers`                         | read     | List; `match` finds exactly one reference, address or ID, `search` also part of a reference          |
+| GET    | `/v1/customers/:id`                     | read     | Customer and address                                                                                 |
+| PATCH  | `/v1/customers/:id`                     | write    | `{"status": "active" \| "disabled"}`. Deposits to a disabled customer go to suspense.                |
+| GET    | `/v1/customers/:id/balances`            | read     | Balance, held and available, per asset                                                               |
+| GET    | `/v1/customers/:id/entries`             | read     | Ledger history; filter with `asset`                                                                  |
+| POST   | `/v1/transfers`                         | write    | Move money between two customers                                                                     |
+| GET    | `/v1/transfers/:id`                     | read     |                                                                                                      |
+| POST   | `/v1/withdrawals`                       | withdraw | Pay out                                                                                              |
+| GET    | `/v1/withdrawals`                       | read     | List; filter with `status`, `customer_id`                                                            |
+| GET    | `/v1/withdrawals/:id`                   | read     |                                                                                                      |
+| POST   | `/v1/withdrawals/pause`                 | withdraw | `{"reason": "..."}`. Stops all payouts.                                                              |
+| POST   | `/v1/withdrawals/resume`                | withdraw | `{"since": "..."}`, as `/v1/status` has it. Refused if they were stopped again since.                |
+| GET    | `/v1/suspense`                          | read     | Unassigned deposits; `status=assigned` for past ones                                                 |
+| POST   | `/v1/suspense/:id/assign`               | write    | `{"customer_id": "..."}`. Once per deposit.                                                          |
+| GET    | `/v1/reconciliation`                    | read     | Latest result per asset                                                                              |
+| GET    | `/v1/reconciliation/history`            | read     | `only=mismatch` for mismatches                                                                       |
+| POST   | `/v1/reconciliation/run`                | write    | Ask for one now                                                                                      |
+| GET    | `/v1/assets`                            | read     | Listed assets and what the books hold of each                                                        |
+| GET    | `/v1/unlisted-tokens`                   | read     | Other tokens somebody sent to the pool                                                               |
+| GET    | `/v1/ignored-events`                    | read     | The latest payments in them; filter with `tx_hash`, `token`                                          |
+| GET    | `/v1/webhooks/deliveries`               | read     | Filter with `status`                                                                                 |
+| POST   | `/v1/webhooks/deliveries/:id/redeliver` | write    |                                                                                                      |
+| GET    | `/v1/status`                            | read     | Ingestion lag, pause state, open work                                                                |
+| POST   | `/v1/accounts`                          | write    | An account that only the customer controls, and its set-up link ([self-custody.md](self-custody.md)) |
+| GET    | `/v1/accounts`                          | read     | List; filter with `external_ref`, `kind`                                                             |
+| GET    | `/v1/accounts/:id`                      | read     | Whether the customer made it, and its address                                                        |
+| POST   | `/v1/accounts/:id/set-up-links`         | write    | A new set-up link                                                                                    |
+| POST   | `/v1/accounts/:id/device-links`         | write    | A link to add a backup device                                                                        |
+| POST   | `/v1/accounts/:id/payments`             | write    | Ask the customer to approve a payment                                                                |
+| GET    | `/v1/payments`                          | read     | List; filter with `account_id`                                                                       |
+| GET    | `/v1/payments/:id`                      | read     |                                                                                                      |
+| POST   | `/v1/payments/:id/cancel`               | write    | Call off one that still waits                                                                        |
 
 Without authentication: `GET /healthz` (the process runs), `GET /readyz` (it reaches the
 database), `GET /openapi.json`, and, if `PUBLIC_PAY=true`, `GET /v1/public/pay/:address`, which
@@ -191,15 +200,16 @@ Paying another customer of the same pool is refused with `use_internal_transfer`
 
 ## Webhooks
 
-| Type                      | When                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `deposit.credited`        | A deposit was credited to a customer, on arrival or from suspense                                                                                                                                                                                                                                                                                                     |
-| `deposit.suspense`        | A deposit arrived that belongs to nobody                                                                                                                                                                                                                                                                                                                              |
-| `withdrawal.confirmed`    | A payout was seen on-chain                                                                                                                                                                                                                                                                                                                                            |
-| `withdrawal.failed`       | A payout will not happen                                                                                                                                                                                                                                                                                                                                              |
-| `reconciliation.mismatch` | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                                                                                                                                                                                                                             |
-| `outflow.unexpected`      | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours.                                                                                                                                                                                                       |
-| `event.voided`            | A deposit or a payout that was reported before never happened, and an operator undid it. What really happened instead is reported as usual. `unfunded_payouts` are those that hold what the customer owes now, and that wait for an operator. A payout (`reopened`) is open again, so `withdrawal.confirmed` or `withdrawal.failed` follows, with an `id` of its own. |
+| Type                                                                                       | When                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `account.ready`, `payment.confirmed`, `payment.failed`, `payment.declined`, `device.added` | Of accounts that customers hold: [self-custody.md](self-custody.md)                                                                                                                                                                                                                                                                                                   |
+| `deposit.credited`                                                                         | A deposit was credited to a customer, on arrival or from suspense                                                                                                                                                                                                                                                                                                     |
+| `deposit.suspense`                                                                         | A deposit arrived that belongs to nobody                                                                                                                                                                                                                                                                                                                              |
+| `withdrawal.confirmed`                                                                     | A payout was seen on-chain                                                                                                                                                                                                                                                                                                                                            |
+| `withdrawal.failed`                                                                        | A payout will not happen                                                                                                                                                                                                                                                                                                                                              |
+| `reconciliation.mismatch`                                                                  | Books and chain disagree: by `difference`, or about `events` (then `difference` can be 0)                                                                                                                                                                                                                                                                             |
+| `outflow.unexpected`                                                                       | Money left the pool that MuxLedger did not send, or a payout was made that nobody reported (`kind: unreported`). `withdrawal_id` if it looks like one of yours.                                                                                                                                                                                                       |
+| `event.voided`                                                                             | A deposit or a payout that was reported before never happened, and an operator undid it. What really happened instead is reported as usual. `unfunded_payouts` are those that hold what the customer owes now, and that wait for an operator. A payout (`reopened`) is open again, so `withdrawal.confirmed` or `withdrawal.failed` follows, with an `id` of its own. |
 
 ```json
 {

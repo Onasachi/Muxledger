@@ -16,6 +16,7 @@ const REPOSITORY = 'https://bitbucket.org/crackedstudios/muxledger/src/main/';
 /** Page in docs/ → file in references/. */
 const PAGES = {
   'quickstart.md': 'quickstart.md',
+  'self-custody.md': 'self-custody.md',
   'guides/customers.md': 'customers.md',
   'guides/deposits.md': 'deposits.md',
   'guides/transfers.md': 'transfers.md',

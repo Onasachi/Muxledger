@@ -19,6 +19,7 @@ const sidebars: SidebarsConfig = {
       collapsed: false,
       link: { type: 'doc', id: 'guides/README' },
       items: [
+        { type: 'doc', id: 'self-custody', label: 'Accounts customers hold' },
         'guides/your-own-business',
         'guides/customers',
         'guides/deposits',

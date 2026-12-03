@@ -185,6 +185,7 @@ Open the file that matches the task; each is a page of the MuxLedger docs.
 | File                                                                 | When                                                        |
 | -------------------------------------------------------------------- | ----------------------------------------------------------- |
 | [references/quickstart.md](references/quickstart.md)                 | A first deposit, transfer and payout on Testnet             |
+| [references/self-custody.md](references/self-custody.md)             | Accounts that only customers control; payments they approve |
 | [references/customers.md](references/customers.md)                   | Customers, finding them, balances, history, disabling       |
 | [references/deposits.md](references/deposits.md)                     | Deposit addresses, pay page, suspense, unlisted tokens      |
 | [references/transfers.md](references/transfers.md)                   | Transfers, and fees the business collects                   |

@@ -1,19 +1,23 @@
 import { type NextRequest, NextResponse } from 'next/server';
 
 /**
- * Which pages this process serves. The pay page is for strangers and the rest is not, so
- * they should not share a process: run it twice, with `pay` and with `admin`.
+ * Which pages this process serves. The pay page and the signing page are for strangers and the
+ * rest is not, so they should not share a process: run it with `pay`, with `sign` (on a domain of
+ * its own, which passkeys belong to) and with `admin`.
  */
 function serves(path: string): boolean {
   if (path === '/healthz') return true;
   const isPay = path === '/pay' || path.startsWith('/pay/');
+  const isSign = path.startsWith('/s/');
   switch (process.env['DASHBOARD_PAGES'] || 'all') {
     case 'all':
       return true;
     case 'pay':
       return isPay;
+    case 'sign':
+      return isSign;
     default:
-      return !isPay;
+      return !isPay && !isSign;
   }
 }
 
