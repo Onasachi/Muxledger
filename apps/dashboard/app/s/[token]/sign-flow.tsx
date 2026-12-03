@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import type { ApprovalOptions, PasskeyOptions, RequestView } from '@/lib/sign';
 import type { ShownPayment } from '@/lib/sign-check';
+import { madeKey } from './account-check';
 import {
   askForBackup,
   beginApproval,
@@ -190,6 +191,13 @@ export function SignFlow({
       setStep('Confirm on your device…');
       const { options } = ok(await beginPasskey(token));
       const made = await makePasskey(options);
+      // To check the account on the network once it is made: whose passkey it should have.
+      if (view.kind === 'set_up') {
+        sessionStorage.setItem(
+          madeKey(token),
+          JSON.stringify({ credential_id: made.credential_id, public_key: made.public_key }),
+        );
+      }
       setStep(view.kind === 'set_up' ? 'Making your account on the network…' : 'One more step…');
       const finished = ok(
         await finishPasskey(token, made, {
@@ -214,7 +222,15 @@ export function SignFlow({
         throw new Stop('The wallet signed with another account. Choose one, and try again.');
       }
       setStep('Connecting your account…');
-      ok(await finishWallet(token, { address, signature: base64(signed.signedMessage) }));
+      const connected = ok(
+        await finishWallet(token, { address, signature: base64(signed.signedMessage) }),
+      );
+      // Your account is your wallet's own: anything else is not yours.
+      if (connected.view.account.address !== address) {
+        throw new Stop(
+          `This is not your wallet's account. Do not use it, and tell ${view.business}.`,
+        );
+      }
     });
 
   const approve = (prepared: Extract<ApprovalOptions, { method: 'passkey' }> | null = null) =>

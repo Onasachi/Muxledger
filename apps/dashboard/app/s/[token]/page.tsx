@@ -5,6 +5,7 @@ import { Lockup } from '@/components/logo';
 import { Refresh } from '@/components/refresh';
 import { explorerUrl, formatAmount, networkName, shorten } from '@/lib/format';
 import { networkPassphrase, type RequestView, viewRequest } from '@/lib/sign';
+import { AccountCheck } from './account-check';
 import { SignFlow } from './sign-flow';
 
 export const metadata: Metadata = { title: 'Your account', robots: { index: false } };
@@ -209,7 +210,12 @@ function Closed({ view, token }: { view: RequestView; token: string }) {
   return (
     <section className="grid gap-4">
       {said[view.status as Exclude<RequestView['status'], 'waiting'>]}
-      {offersBackup && <SignFlow token={token} view={view} backup />}
+      {offersBackup && (
+        // Checked on the network first; a backup device only for an account that is theirs alone.
+        <AccountCheck token={token}>
+          <SignFlow token={token} view={view} backup />
+        </AccountCheck>
+      )}
       {view.status !== 'submitted' && back}
     </section>
   );

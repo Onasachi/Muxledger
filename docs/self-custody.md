@@ -164,7 +164,14 @@ account's passkeys have on the network, which it reads itself. The challenge has
 this network. A wallet's transaction is checked as well, though the wallet shows it too. Whatever differs, nothing is
 signed, and the customer is told (`checkPasskeyApproval` in `packages/stellar`, `apps/dashboard/lib/sign-check.ts`).
 
-So the signing service alone cannot change what a customer approves. The signing page itself is code that whoever runs
+After a set-up with a passkey, the customer has signed nothing: the signing service deployed the account. So the page
+reads the new account on the network, in the tab that made the passkey: it has to run this build's account code, with
+one rule, its owner's, whose only signer is that passkey, checked by this build's WebAuthn verifier, under this build's
+threshold policy at one signature, and no guardian (`checkNewAccount`). The page says that it checked, or tells the
+customer not to use the account, and offers no backup device for it. A wallet's account is the wallet's own, and the
+page checks that it is.
+
+So the signing service alone cannot change what a customer approves, nor give them an account that is not theirs. The signing page itself is code that whoever runs
 MuxLedger serves: it is what customers trust ([Security](security.md#accounts-that-customers-hold)). It holds no key
 and sees only signatures.
 

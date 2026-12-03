@@ -10,7 +10,10 @@ import {
 } from '@muxledger/core';
 import { AccountWatch } from '@muxledger/ingestor';
 import {
+  AccountCheckError,
   ADMIN_RULE_ID,
+  chainReader,
+  checkNewAccount,
   checkPasskeyApproval,
   keepContracts,
   RpcEventSource,
@@ -273,6 +276,12 @@ describe('an account that a customer makes with a passkey', () => {
     });
     const address = made.body.view.account.address as string;
     expect(address).toMatch(/^C[A-Z2-7]{55}$/);
+    // As the page checks it, on the network: this build's account, of this passkey alone.
+    const network = chainReader(chain.rpc, chain.networkPassphrase);
+    await checkNewAccount(network, { account: address, keyData: phone.keyData() });
+    await expect(
+      checkNewAccount(network, { account: address, keyData: new TestPasskey().keyData() }),
+    ).rejects.toBeInstanceOf(AccountCheckError);
     expect((await business('GET', `/v1/accounts/${accountId}`)).body).toMatchObject({
       status: 'ready',
       kind: 'passkey',

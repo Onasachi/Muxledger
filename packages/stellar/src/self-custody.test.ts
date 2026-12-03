@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   Address,
   Asset,
@@ -10,7 +11,11 @@ import {
 } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import {
+  ACCOUNT_CODE,
+  AccountCheckError,
+  type AccountReader,
   addSignerCall,
+  checkNewAccount,
   checkPasskeyApproval,
   ownerRules,
   passkeyAuthorization,
@@ -21,7 +26,12 @@ import {
   type ShownApproval,
   webAuthnSignature,
 } from './self-custody.js';
-import { authEntryDigest, type ExternalSigner, transferCall } from './smart-account.js';
+import {
+  authEntryDigest,
+  type ContextRule,
+  type ExternalSigner,
+  transferCall,
+} from './smart-account.js';
 
 const ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest();
@@ -284,5 +294,159 @@ describe('what the signing page checks before a passkey signs', () => {
     });
     expect(check(adding({ verifier, publicKey: other }), shown)).toThrow('another signer');
     expect(check(direct(), shown)).toThrow('another signer');
+  });
+});
+
+describe('what the signing page checks of a new account', () => {
+  const contract = () => StrKey.encodeContract(randomBytes(32));
+  const account = contract();
+  const verifier = contract();
+  const policy = contract();
+  const keyData = passkeyKeyData({
+    publicKey: passkeyPublicKey(passkey().spki),
+    domain: 'sign.example.com',
+    credentialId: randomBytes(16),
+  });
+  const owner = (changes: Partial<ContextRule> = {}): ContextRule => ({
+    id: 0,
+    name: 'admin',
+    contract: null,
+    validUntil: null,
+    signers: [{ kind: 'external', verifier, publicKey: keyData, id: 0 }],
+    policies: [{ address: policy, id: 0 }],
+    ...changes,
+  });
+  /** The network, as it would be for an account made honestly, but for `changes`. */
+  const reader = (
+    changes: Partial<{
+      code: Record<string, string | null>;
+      rules: ContextRule[];
+      threshold: number | null;
+      guardians: string[];
+    }> = {},
+  ): AccountReader => {
+    const code: Record<string, string | null> = {
+      [account]: ACCOUNT_CODE.account,
+      [verifier]: ACCOUNT_CODE.verifier,
+      [policy]: ACCOUNT_CODE.threshold,
+      ...changes.code,
+    };
+    return {
+      code: async (c) => code[c] ?? null,
+      rules: async () => changes.rules ?? [owner()],
+      threshold: async () => ('threshold' in changes ? changes.threshold! : 1),
+      guardians: async () => changes.guardians ?? [],
+    };
+  };
+  const check = (read: AccountReader, key = keyData) =>
+    checkNewAccount(read, { account, keyData: key });
+
+  it('knows the code of this build', () => {
+    const sums = readFileSync(
+      new URL('../../../contracts/artifacts/SHA256SUMS', import.meta.url),
+      'utf8',
+    );
+    const of = (file: string) =>
+      sums
+        .split('\n')
+        .find((line) => line.endsWith(file))
+        ?.split(/\s+/)[0];
+    expect(ACCOUNT_CODE).toEqual({
+      account: of('muxledger_pooled_account.wasm'),
+      verifier: of('muxledger_webauthn_verifier.wasm'),
+      threshold: of('muxledger_threshold_policy.wasm'),
+    });
+  });
+
+  it('passes an account that is its passkey alone, in the code of this build', async () => {
+    await expect(check(reader())).resolves.toBeUndefined();
+  });
+
+  it('refuses one that runs other code, or whose verifier or policy does', async () => {
+    const other = randomBytes(32).toString('hex');
+    await expect(check(reader({ code: { [account]: other } }))).rejects.toThrow(
+      'its account runs other code',
+    );
+    await expect(check(reader({ code: { [account]: null } }))).rejects.toThrow('does not exist');
+    await expect(check(reader({ code: { [verifier]: other } }))).rejects.toThrow(
+      'its verifier runs other code',
+    );
+    await expect(check(reader({ code: { [policy]: other } }))).rejects.toThrow(
+      'its policy runs other code',
+    );
+  });
+
+  it("refuses one with another signer, or another rule than its owner's", async () => {
+    const otherKey = passkeyKeyData({
+      publicKey: passkeyPublicKey(passkey().spki),
+      domain: 'sign.example.com',
+      credentialId: randomBytes(16),
+    });
+    await expect(check(reader(), otherKey)).rejects.toThrow('not this passkey alone');
+    await expect(
+      check(
+        reader({
+          rules: [
+            owner({
+              signers: [
+                { kind: 'external', verifier, publicKey: keyData, id: 0 },
+                { kind: 'external', verifier, publicKey: otherKey, id: 1 },
+              ],
+            }),
+          ],
+        }),
+      ),
+    ).rejects.toThrow('not this passkey alone');
+    await expect(
+      check(
+        reader({
+          rules: [owner({ signers: [{ kind: 'delegated', address: contract(), id: 0 }] })],
+        }),
+      ),
+    ).rejects.toThrow('not this passkey alone');
+    await expect(
+      check(reader({ rules: [owner(), owner({ id: 1, name: 'payouts', contract: contract() })] })),
+    ).rejects.toThrow('another rule');
+    await expect(check(reader({ rules: [owner({ contract: contract() })] }))).rejects.toThrow(
+      'another rule',
+    );
+    await expect(check(reader({ rules: [owner({ validUntil: 1_000 })] }))).rejects.toThrow(
+      'another rule',
+    );
+    await expect(check(reader({ rules: [] }))).rejects.toThrow('another rule');
+  });
+
+  it('refuses one that takes other than one signature, or has a guardian', async () => {
+    await expect(check(reader({ rules: [owner({ policies: [] })] }))).rejects.toThrow(
+      'another policy',
+    );
+    await expect(
+      check(
+        reader({
+          rules: [
+            owner({
+              policies: [
+                { address: policy, id: 0 },
+                { address: contract(), id: 1 },
+              ],
+            }),
+          ],
+        }),
+      ),
+    ).rejects.toThrow('another policy');
+    await expect(check(reader({ threshold: 0 }))).rejects.toThrow('takes 0 signatures');
+    await expect(check(reader({ threshold: 2 }))).rejects.toThrow('takes 2 signatures');
+    await expect(check(reader({ threshold: null }))).rejects.toThrow('takes no signatures');
+    await expect(check(reader({ guardians: [Keypair.random().publicKey()] }))).rejects.toThrow(
+      'guardian',
+    );
+  });
+
+  it('says which failures are about the account, and which about reading the network', async () => {
+    await expect(
+      check(reader({ guardians: [Keypair.random().publicKey()] })),
+    ).rejects.toBeInstanceOf(AccountCheckError);
+    const broken = { ...reader(), rules: async () => Promise.reject(new Error('RPC down')) };
+    await expect(check(broken)).rejects.not.toBeInstanceOf(AccountCheckError);
   });
 });

@@ -1,6 +1,9 @@
 import 'server-only';
 import {
+  type AccountReader,
   ADMIN_RULE_ID,
+  chainReader,
+  checkNewAccount,
   checkPasskeyApproval,
   passkeyKeyData,
   passkeyPublicKey,
@@ -118,16 +121,44 @@ export async function checkDevice(params: {
   });
 }
 
-/** The verifier that the passkeys of an account's owner have, as the network says: one for all. */
-export async function verifierOnChain(account: string, networkPassphrase: string): Promise<string> {
+/** The network, as this page reads it itself. */
+function rpc(): RpcClient {
   const url = process.env['STELLAR_RPC_URL'];
   if (!url) throw new Error('STELLAR_RPC_URL is not set: the page cannot read the account');
   const headers = process.env['STELLAR_RPC_HEADERS'];
-  const rpc = new RpcClient({
+  return new RpcClient({
     url,
     ...(headers && { headers: JSON.parse(headers) as Record<string, string> }),
   });
-  const owner = (await readContextRules(rpc, networkPassphrase, account)).find(
+}
+
+/**
+ * Throws unless the account that was just made for the customer is theirs alone, on the network:
+ * this build's account, whose only signer is the passkey that this browser made, for this page's
+ * domain (checkNewAccount). An AccountCheckError says it is not; anything else, that the network
+ * could not be read.
+ */
+export async function checkAccount(params: {
+  account: string;
+  domain: string;
+  made: { credential_id: string; public_key: string };
+  networkPassphrase: string;
+  read?: AccountReader;
+}): Promise<void> {
+  const keyData = passkeyKeyData({
+    publicKey: passkeyPublicKey(bytes(params.made.public_key)),
+    domain: params.domain,
+    credentialId: bytes(params.made.credential_id),
+  });
+  await checkNewAccount(params.read ?? chainReader(rpc(), params.networkPassphrase), {
+    account: params.account,
+    keyData,
+  });
+}
+
+/** The verifier that the passkeys of an account's owner have, as the network says: one for all. */
+export async function verifierOnChain(account: string, networkPassphrase: string): Promise<string> {
+  const owner = (await readContextRules(rpc(), networkPassphrase, account)).find(
     (rule) => rule.id === ADMIN_RULE_ID,
   );
   const verifiers = new Set(

@@ -12,6 +12,7 @@ import {
   TransactionBuilder,
   xdr,
 } from '@stellar/stellar-sdk';
+import { readContractInstance } from './asset.js';
 import {
   type ContractArtifacts,
   type DeployContext,
@@ -32,10 +33,13 @@ import {
   ADMIN_RULE_ID,
   attachSignatures,
   authEntryDigest,
+  type ContextRule,
   type ExternalSigner,
   externalSignerScVal,
   randomNonce,
   readContextRules,
+  readGuardians,
+  readThreshold,
   transferCall,
   unsignedAuthEntry,
   v2Credentials,
@@ -614,5 +618,97 @@ export function checkPasskeyApproval(params: {
   const digest = authEntryDigest(entry, ownerRules(entry), networkPassphrase);
   if (!Buffer.from(digest).equals(Buffer.from(params.challenge))) {
     throw new Error('the challenge is not the digest of what it authorizes');
+  }
+}
+
+// ---------------------------------------------------------------- what the signing page checks of a new account
+
+/**
+ * The code of the contracts that a customer's account is made of, in this build: the SHA-256 of
+ * each wasm, as `contracts/artifacts/SHA256SUMS` has them (a test keeps them equal).
+ */
+export const ACCOUNT_CODE = {
+  account: '4077e61267e3e8ecdb0f743b1531f6773a4f7d6477a367977b7a44c2aa0e0191',
+  verifier: '8d180314a1829cb9f7818888dee629567b0ad98fe8eb4f8c53d84322af2f5173',
+  threshold: '25702c88798d1a8dc0dd5ff934197acd438042d1ee409530b5299a03e5fca5fb',
+} as const;
+
+/** What the check of a new account reads of the network. */
+export interface AccountReader {
+  /** The SHA-256 of the code that a contract runs, in hex; null when there is none. */
+  code(contract: string): Promise<string | null>;
+  rules(account: string): Promise<ContextRule[]>;
+  threshold(policy: string, account: string, ruleId: number): Promise<number | null>;
+  guardians(account: string): Promise<string[]>;
+}
+
+/** Reads it of the network, through an RPC. */
+export function chainReader(rpc: RpcClient, networkPassphrase: string): AccountReader {
+  return {
+    code: async (contract) => {
+      const { exists, wasmHash } = await readContractInstance(rpc, contract);
+      return exists ? wasmHash : null;
+    },
+    rules: (account) => readContextRules(rpc, networkPassphrase, account),
+    threshold: (policy, account, ruleId) =>
+      readThreshold(rpc, networkPassphrase, { policy, account, ruleId }),
+    guardians: async (account) => (await readGuardians(rpc, networkPassphrase, account)).guardians,
+  };
+}
+
+/** A new account that is not its customer's alone, and why. */
+export class AccountCheckError extends Error {}
+
+/**
+ * Checks, on the network, that an account that was just made for a customer is theirs alone: it
+ * runs this build's account code, its only rule is its owner's, whose only signer is their passkey,
+ * checked by this build's WebAuthn verifier, under this build's threshold policy at one signature,
+ * and it has no guardian. At set-up the customer signs nothing, and whoever deployed it chose all
+ * of that: this is how the page that shows it knows. Throws an AccountCheckError that says what
+ * differs; anything else thrown is about reading the network.
+ */
+export async function checkNewAccount(
+  read: AccountReader,
+  params: { account: string; keyData: Uint8Array; code?: typeof ACCOUNT_CODE },
+): Promise<void> {
+  const code = params.code ?? ACCOUNT_CODE;
+  const runs = async (contract: string, expected: string, what: string) => {
+    const running = await read.code(contract);
+    if (running === null) throw new AccountCheckError(`its ${what} does not exist`);
+    if (running !== expected) throw new AccountCheckError(`its ${what} runs other code`);
+  };
+  // Its own code first: what it says of itself is worth what that code is.
+  await runs(params.account, code.account, 'account');
+  const rules = await read.rules(params.account);
+  const [owner] = rules;
+  if (
+    rules.length !== 1 ||
+    !owner ||
+    owner.id !== ADMIN_RULE_ID ||
+    owner.contract !== null ||
+    owner.validUntil !== null
+  ) {
+    throw new AccountCheckError("it has another rule than its owner's");
+  }
+  const [signer] = owner.signers;
+  if (
+    owner.signers.length !== 1 ||
+    signer?.kind !== 'external' ||
+    !Buffer.from(signer.publicKey).equals(Buffer.from(params.keyData))
+  ) {
+    throw new AccountCheckError('its owner is not this passkey alone');
+  }
+  await runs(signer.verifier, code.verifier, 'verifier');
+  const [policy] = owner.policies;
+  if (owner.policies.length !== 1 || !policy) {
+    throw new AccountCheckError("its owner's rule has another policy");
+  }
+  await runs(policy.address, code.threshold, 'policy');
+  const threshold = await read.threshold(policy.address, params.account, ADMIN_RULE_ID);
+  if (threshold !== 1) {
+    throw new AccountCheckError(`it takes ${threshold ?? 'no'} signatures, not one`);
+  }
+  if ((await read.guardians(params.account)).length > 0) {
+    throw new AccountCheckError('it has a guardian');
   }
 }

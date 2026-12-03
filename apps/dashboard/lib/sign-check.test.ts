@@ -1,5 +1,8 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
+  ACCOUNT_CODE,
+  AccountCheckError,
+  type AccountReader,
   addSignerCall,
   hostFunction,
   passkeyAuthorization,
@@ -21,7 +24,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 
-const { assetContract, checkDevice, checkPayment } = await import('./sign-check.js');
+const { assetContract, checkAccount, checkDevice, checkPayment } = await import('./sign-check.js');
 
 const PASSPHRASE = Networks.TESTNET;
 const usdc = { code: 'USDC', issuer: Keypair.random().publicKey() };
@@ -182,5 +185,70 @@ describe('the check of what a customer is to approve for a backup device', () =>
       'another signer',
     );
     await expect(check(adding(made), made, 'other.example.com')).rejects.toThrow('another domain');
+  });
+});
+
+describe('the check of a new account, after a set-up with a passkey', () => {
+  const domain = 'sign.example.com';
+  const verifier = StrKey.encodeContract(randomBytes(32));
+  const policy = StrKey.encodeContract(randomBytes(32));
+  const made = (() => {
+    const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    return {
+      credential_id: b64(randomBytes(20)),
+      public_key: b64(publicKey.export({ type: 'spki', format: 'der' })),
+    };
+  })();
+  /** The network, with the account made of `keyData` alone. */
+  const network = (keyData: Uint8Array): AccountReader => ({
+    code: async (c) =>
+      ({
+        [account]: ACCOUNT_CODE.account,
+        [verifier]: ACCOUNT_CODE.verifier,
+        [policy]: ACCOUNT_CODE.threshold,
+      })[c] ?? null,
+    rules: async () => [
+      {
+        id: 0,
+        name: 'admin',
+        contract: null,
+        validUntil: null,
+        signers: [{ kind: 'external', verifier, publicKey: keyData, id: 0 }],
+        policies: [{ address: policy, id: 0 }],
+      },
+    ],
+    threshold: async () => 1,
+    guardians: async () => [],
+  });
+  const keyOf = (on: string) =>
+    passkeyKeyData({
+      publicKey: passkeyPublicKey(Buffer.from(made.public_key, 'base64url')),
+      domain: on,
+      credentialId: Buffer.from(made.credential_id, 'base64url'),
+    });
+  const check = (read: AccountReader, on = domain) =>
+    checkAccount({ account, domain: on, made, networkPassphrase: PASSPHRASE, read });
+
+  it('passes the account of the passkey made in this browser, for this domain', async () => {
+    await expect(check(network(keyOf(domain)))).resolves.toBeUndefined();
+  });
+
+  it('refuses an account of anybody else, or of a passkey of another domain', async () => {
+    const theirs = passkeyKeyData({
+      publicKey: passkeyPublicKey(
+        generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({
+          type: 'spki',
+          format: 'der',
+        }),
+      ),
+      domain,
+    });
+    await expect(check(network(theirs))).rejects.toBeInstanceOf(AccountCheckError);
+    await expect(check(network(keyOf('other.example.com')))).rejects.toBeInstanceOf(
+      AccountCheckError,
+    );
+    await expect(check(network(keyOf(domain)), 'other.example.com')).rejects.toBeInstanceOf(
+      AccountCheckError,
+    );
   });
 });

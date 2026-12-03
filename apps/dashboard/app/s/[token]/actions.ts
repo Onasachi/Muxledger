@@ -1,5 +1,6 @@
 'use server';
 
+import { AccountCheckError } from '@muxledger/stellar';
 import {
   type ApprovalOptions,
   networkPassphrase,
@@ -8,7 +9,13 @@ import {
   SignError,
   signCall,
 } from '@/lib/sign';
-import { checkDevice, checkPayment, type ShownPayment, verifierOnChain } from '@/lib/sign-check';
+import {
+  checkAccount,
+  checkDevice,
+  checkPayment,
+  type ShownPayment,
+  verifierOnChain,
+} from '@/lib/sign-check';
 
 // Public: whoever has the link may do what it asks. What comes from the browser is checked by the
 // signing service: signatures, and everything else. What the signing service hands over to be
@@ -202,4 +209,53 @@ export async function decline(token: string): Promise<Result<{ view: RequestView
 
 export async function askForBackup(token: string): Promise<Result<{ token: string }>> {
   return guarded(async () => signCall<{ token: string }>('/v1/backup', { token: text(token, 64) }));
+}
+
+/**
+ * After a set-up with a passkey: reads the new account on Stellar and checks that it is the
+ * customer's alone, with the passkey that their browser made (lib/sign-check.ts, checkAccount).
+ */
+export async function checkMadeAccount(
+  token: string,
+  made: { credential_id: string; public_key: string },
+  domain: string,
+): Promise<Result<{ checked: true }>> {
+  return guarded(async () => {
+    const view = await signCall<RequestView>('/v1/view', { token: text(token, 64) });
+    const account = view.account.address;
+    if (view.kind !== 'set_up' || view.account.kind !== 'passkey' || !account) {
+      throw new SignError(
+        409,
+        'not_set_up',
+        'There is no account made with a passkey to check here.',
+      );
+    }
+    try {
+      await checkAccount({
+        account,
+        domain: text(domain, 253),
+        made: { credential_id: text(made?.credential_id), public_key: text(made?.public_key) },
+        networkPassphrase: networkPassphrase(),
+      });
+    } catch (error) {
+      if (error instanceof AccountCheckError) {
+        console.error(
+          "the signing page found an account that is not its customer's alone:",
+          String(error),
+        );
+        throw new SignError(
+          409,
+          'not_yours_alone',
+          `Do not use this account. On Stellar it is not one that only your passkey controls, so it is not safe to keep money in. Nothing was signed. Tell ${view.business}.`,
+        );
+      }
+      console.error('the signing page cannot read the account:', String(error));
+      throw new SignError(
+        503,
+        'unavailable',
+        'Your account could not be checked on Stellar just now. Reload this page in a moment.',
+      );
+    }
+    return { checked: true as const };
+  });
 }
