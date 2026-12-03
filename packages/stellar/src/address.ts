@@ -1,4 +1,5 @@
 import {
+  Account,
   encodeMuxedContractAddress,
   extractBaseAddress,
   MuxedAccount,
@@ -26,6 +27,23 @@ export function encodeMuxedContract(contractId: string, id: bigint): string {
   if (id < 0n || id > U64_MAX) throw new RangeError(`muxed ID out of u64 range: ${id}`);
   // The SDK takes the ID as a decimal string, so no precision is lost above 2^53.
   return encodeMuxedContractAddress(contractId, id.toString());
+}
+
+/** Builds the `M...` address for an account (`G...`) and a 64-bit ID. */
+export function encodeMuxedAccount(accountId: string, id: bigint): string {
+  if (!StrKey.isValidEd25519PublicKey(accountId)) throw new InvalidAddressError(accountId);
+  if (id < 0n || id > U64_MAX) throw new RangeError(`muxed ID out of u64 range: ${id}`);
+  return new MuxedAccount(new Account(accountId, '0'), id.toString()).accountId();
+}
+
+/**
+ * The address that pays into `address` with the number `id`: `W...` for a contract (`C...`),
+ * `M...` for an account (`G...`). What is paid there arrives at `address`, and its event says `id`.
+ */
+export function numberedAddress(address: string, id: bigint): string {
+  return StrKey.isValidContract(address)
+    ? encodeMuxedContract(address, id)
+    : encodeMuxedAccount(address, id);
 }
 
 /** Splits a `W...` address into its contract and ID. */

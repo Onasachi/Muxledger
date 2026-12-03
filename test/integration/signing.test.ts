@@ -16,6 +16,7 @@ import {
   checkNewAccount,
   checkPasskeyApproval,
   keepContracts,
+  parseAddress,
   RpcEventSource,
   readContextRules,
   readContractInstance,
@@ -508,12 +509,35 @@ describe('what arrives in customers’ accounts', () => {
     );
     expect(rows.map((r) => r.payload.deposit.amount)).toEqual(['40000000']);
 
+    // Paid at the address that they are given, W...: their account, with their number. It
+    // arrives in their account all the same, and the deposit says the number.
+    const mine = (await business('GET', `/v1/accounts/${accountId}`)).body;
+    expect(mine.deposit_address).toBe(made.body.view.account.deposit_address);
+    expect(parseAddress(mine.deposit_address)).toMatchObject({
+      kind: 'muxedContract',
+      base: address,
+      muxedId: BigInt(mine.muxed_id),
+    });
+    await chain.transfer(payer, usd.contract, mine.deposit_address, 2_000_000n);
+    let numbered: { amount: string; to_muxed_id: string | null }[] = [];
+    for (let tries = 0; tries < 30 && numbered.length === 0; tries++) {
+      await watch.pollOnce();
+      const { data } = (await business('GET', `/v1/accounts/${accountId}/deposits`)).body as {
+        data: { amount: string; to_muxed_id: string | null }[];
+      };
+      numbered = data.filter((d) => d.to_muxed_id !== null);
+      if (numbered.length === 0) await sleep(2_000);
+    }
+    expect(numbered).toEqual([
+      expect.objectContaining({ amount: '2000000', to_muxed_id: mine.muxed_id }),
+    ]);
+
     // What it holds, as the chain says.
     const held = await business('GET', `/v1/accounts/${accountId}/balances`);
     expect(held.body.data).toEqual([
       expect.objectContaining({
         asset_contract: usd.contract,
-        balance: '40000000',
+        balance: '42000000',
         trustline: null,
       }),
     ]);
@@ -731,6 +755,27 @@ describe('a business whose customers pay the network fees', () => {
     const business = await xlmOf(feeAccount);
     console.log('fee paid back', fee, 'business kept', business - before.business);
     expect(business).toBeGreaterThanOrEqual(before.business);
+
+    // To another customer's address, W...: their account with their number on it. The fee goes
+    // back with the same approval, and the page checks the numbered address that it shows.
+    const third = await call('POST', '/v1/accounts', { external_ref: 'hal' });
+    const halMade = await makeWithPasskey(tokenOf(third.set_up.url), new TestPasskey());
+    expect(halMade.status, JSON.stringify(halMade.body)).toBe(200);
+    const hal = await call('GET', `/v1/accounts/${third.account.account_id}`);
+    expect(parseAddress(hal.deposit_address)).toMatchObject({
+      kind: 'muxedContract',
+      base: hal.address,
+      muxedId: BigInt(hal.muxed_id),
+    });
+    const toHal = await call('POST', `/v1/accounts/${asked.account.account_id}/payments`, {
+      asset: usd.contract,
+      amount: '3000000',
+      destination: hal.deposit_address,
+    });
+    expect(toHal.destination).toBe(hal.deposit_address);
+    const halPaid = await approveWith(tokenOf(toHal.url), phone);
+    expect(halPaid.body, JSON.stringify(halPaid.body)).toMatchObject({ status: 'confirmed' });
+    expect(await balance(hal.address)).toBe(3_000_000n);
 
     // A wallet pays its own fee: nobody sponsors it.
     const wallet = await chain.holder(usd, 30_000_000n);

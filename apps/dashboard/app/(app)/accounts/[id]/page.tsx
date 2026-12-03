@@ -47,7 +47,15 @@ export default async function AccountPage({ params }: { params: Promise<{ id: st
         </dd>
         {account.address && (
           <>
-            <dt className="text-soft">Address</dt>
+            <dt className="text-soft">Their address</dt>
+            <dd>
+              {account.deposit_address && <Mono text={account.deposit_address} full />}
+              <span className="block text-soft">
+                Give them this one to be paid at: their account, with their number (
+                {account.muxed_id}). It all arrives in the account.
+              </span>
+            </dd>
+            <dt className="text-soft">Account</dt>
             <dd>
               <Mono text={account.address} full />
             </dd>
@@ -233,6 +241,15 @@ export default async function AccountPage({ params }: { params: Promise<{ id: st
                 ),
               },
               { head: 'From', cell: (d) => (d.from ? <Mono text={d.from} /> : 'Minted') },
+              {
+                head: 'Paid to',
+                cell: (d) =>
+                  d.to_muxed_id === null
+                    ? 'The account'
+                    : d.to_muxed_id === account.muxed_id
+                      ? 'Their address'
+                      : `Number ${d.to_muxed_id}`,
+              },
               { head: 'When', cell: (d) => formatTime(d.closed_at) },
               { head: '', cell: (d) => <TxLink hash={d.tx_hash} passphrase={passphrase} /> },
             ]}

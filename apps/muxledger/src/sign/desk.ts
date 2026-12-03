@@ -86,6 +86,8 @@ export interface RequestView {
   account: {
     kind: 'passkey' | 'wallet' | null;
     address: string | null;
+    /** Where they are paid: W... (M... for a wallet), their account with their number. */
+    deposit_address: string | null;
     /** Passkeys that sign for it. */
     devices: number;
   };
@@ -382,6 +384,7 @@ export class SigningDesk {
       account: {
         kind: account.kind,
         address: account.address,
+        deposit_address: account.depositAddress,
         devices: open.passkeys.filter((p) => p.signerSince !== null).length,
       },
       payment:

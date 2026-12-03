@@ -1,10 +1,12 @@
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import {
   decodeMuxedContract,
+  encodeMuxedAccount,
   encodeMuxedContract,
   isMuxedContract,
+  numberedAddress,
   parseAddress,
   U64_MAX,
 } from './address.js';
@@ -106,5 +108,42 @@ describe('parseAddress', () => {
 
   it('rejects a secret seed', () => {
     expect(() => parseAddress(Keypair.random().secret())).toThrow(InvalidAddressError);
+  });
+});
+
+describe('the address a customer is given', () => {
+  it('is their account with their number: W... for a contract, M... for an account', () => {
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 32, maxLength: 32 }),
+        fc.bigInt(0n, U64_MAX),
+        (raw, id) => {
+          const contract = StrKey.encodeContract(Buffer.from(raw));
+          const account = StrKey.encodeEd25519PublicKey(Buffer.from(raw));
+          const w = numberedAddress(contract, id);
+          const m = numberedAddress(account, id);
+          expect(w).toMatch(/^W/);
+          expect(m).toMatch(/^M/);
+          expect(parseAddress(w)).toMatchObject({
+            kind: 'muxedContract',
+            base: contract,
+            muxedId: id,
+          });
+          expect(parseAddress(m)).toMatchObject({
+            kind: 'muxedAccount',
+            base: account,
+            muxedId: id,
+          });
+          expect(encodeMuxedAccount(account, id)).toBe(m);
+        },
+      ),
+    );
+  });
+
+  it('refuses what is not an account, or a number out of range', () => {
+    const account = Keypair.random().publicKey();
+    expect(() => encodeMuxedAccount('GNOPE', 1n)).toThrow(InvalidAddressError);
+    expect(() => encodeMuxedAccount(account, -1n)).toThrow(RangeError);
+    expect(() => encodeMuxedAccount(account, U64_MAX + 1n)).toThrow(RangeError);
   });
 });

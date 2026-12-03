@@ -87,8 +87,10 @@ if (set_up.url) await sendToCustomer(user, set_up.url); // null on a repeated ca
 `address`. A new link, when the first one expired (7 days by default):
 `mux.accounts.setUpLink(accountId, {}, { idempotencyKey })`, with a key of its own for each new link.
 
-**Show how to pay in:** once `ready`, show `account.address` (text and QR code). A passkey account is a `C...` address:
-wallets that send to contract addresses can pay it directly.
+**Show how to pay in:** once `ready`, show `account.deposit_address` (text and QR code): the customer's account with
+their number at the business, `W...` for a passkey account, `M...` for a wallet. What is paid there arrives in their
+own account, and `deposit.received` carries the number (`to_muxed_id`). `account.address` (`C...` or `G...`) is the
+account itself, and takes payments too.
 
 **Show balance and history:**
 
@@ -141,7 +143,7 @@ export async function POST(request: Request) {
   }
   if (await alreadyHandled(event.id)) return new Response('ok');
   switch (event.type) {
-    case 'account.ready': // event.data.account: id, external_ref, kind, address
+    case 'account.ready': // event.data.account: id, external_ref, kind, address, deposit_address
     case 'deposit.received': // event.data.deposit: account_id, asset, amount, from, tx_hash
     case 'payment.confirmed': // event.data.payment: id, account_id, amount, tx_hash
     case 'payment.declined':

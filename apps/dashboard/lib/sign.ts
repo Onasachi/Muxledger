@@ -14,7 +14,13 @@ export interface RequestView {
   business: string;
   expires_at: string;
   return_url: string | null;
-  account: { kind: 'passkey' | 'wallet' | null; address: string | null; devices: number };
+  account: {
+    kind: 'passkey' | 'wallet' | null;
+    address: string | null;
+    /** Where they are paid: W... (M... for a wallet), their account with their number. */
+    deposit_address: string | null;
+    devices: number;
+  };
   payment: {
     asset: { code: string; issuer: string | null; decimals: number };
     amount: string;

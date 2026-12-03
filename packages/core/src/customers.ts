@@ -62,7 +62,14 @@ export async function createCustomer(
   // Customers of a pooled account, which a business made since they were retired has not.
   pooled(await getTenant(tx, tenantId));
   await assertNewRef(tx, tenantId, externalRef);
-  // The row lock serialises allocation; a rollback gives the number back.
+  return insertCustomer(tx, tenantId, externalRef, await nextMuxedId(tx, tenantId));
+}
+
+/**
+ * The next number of a business's customers: of a pooled customer, or of an account that a
+ * customer holds. The row lock serialises it; a rollback gives the number back.
+ */
+export async function nextMuxedId(tx: Queryable, tenantId: string): Promise<bigint> {
   const { rows } = await tx.query<{ number: string }>(
     `UPDATE deposit_id_counters SET next = next + 1
       WHERE tenant_id = $1 AND next < ${U64_MAX / TAILS}
@@ -70,9 +77,7 @@ export async function createCustomer(
     [tenantId],
   );
   if (!rows[0]) throw new LedgerError('muxed_ids_exhausted', 'no deposit IDs left');
-  const tail = BigInt(randomInt(Number(TAILS)));
-  const muxedId = BigInt(rows[0].number) * TAILS + tail;
-  return insertCustomer(tx, tenantId, externalRef, muxedId);
+  return BigInt(rows[0].number) * TAILS + BigInt(randomInt(Number(TAILS)));
 }
 
 /**

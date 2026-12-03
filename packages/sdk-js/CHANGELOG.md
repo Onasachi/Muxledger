@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- `Account.deposit_address`: the address to give the customer, their account with their number at the business:
+  `W...` for a passkey account, `M...` for a wallet. `null` until the account is made. What is paid there arrives in
+  their account, and the deposit's `to_muxed_id` is the number.
+- `Account.muxed_id`: that number, given when the account is asked for, and never changed.
+
 ## 0.1.0-beta.2 (3 December 2026)
 
 Accounts that customers hold: each customer makes an account of their own on MuxLedger's signing page, with a passkey

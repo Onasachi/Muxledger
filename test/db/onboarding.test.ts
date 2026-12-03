@@ -510,12 +510,15 @@ describe('businesses made for developers', () => {
     const shop = await hostedBusiness(ada);
     expect(shop).toMatchObject({ account: null, operatorKeyRef: null });
     expect(hasPool(shop)).toBe(false);
-    // Nothing of a pooled account: no deposit IDs, nothing to read.
-    for (const table of ['deposit_id_counters', 'ingest_cursor']) {
+    // Nothing of a pooled account to read; but its customers have numbers, as everywhere.
+    for (const [table, rowsOf] of [
+      ['deposit_id_counters', 1],
+      ['ingest_cursor', 0],
+    ] as const) {
       const { rowCount } = await owner.query(`SELECT 1 FROM ${table} WHERE tenant_id = $1`, [
         shop.id,
       ]);
-      expect(rowCount, table).toBe(0);
+      expect(rowCount, table).toBe(rowsOf);
     }
     // A pooled account, or a payout key, onboarding makes no more.
     const operator = Keypair.random();

@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { parseAddress } from '@muxledger/stellar';
+import { numberedAddress, parseAddress } from '@muxledger/stellar';
 import { type Asset, resolveAsset } from './assets.js';
 import type { SecretBox } from './crypto.js';
+import { nextMuxedId } from './customers.js';
 import { type Database, pgCode, type Queryable, type Tx, UNIQUE_VIOLATION } from './db.js';
 import { LedgerError } from './errors.js';
 import { isUuid } from './ids.js';
@@ -28,6 +29,14 @@ export interface CustomerAccount {
   kind: CustomerAccountKind | null;
   /** `C...` for a passkey account, the wallet's own `G...` otherwise. */
   address: string | null;
+  /** Its number at the business: the customer's number, as pooled customers have one. */
+  muxedId: bigint;
+  /**
+   * The address that the customer is given to be paid at: their account's, with their number.
+   * `W...` for a passkey account, `M...` for a wallet's. What is paid there arrives in their own
+   * account, and its deposit says the number. Null until they made the account.
+   */
+  depositAddress: string | null;
   setUpAt: Date | null;
   createdAt: Date;
 }
@@ -112,11 +121,12 @@ interface AccountRow {
   external_ref: string;
   kind: CustomerAccountKind | null;
   address: string | null;
+  muxed_id: string;
   set_up_at: Date | null;
   created_at: Date;
 }
 
-const ACCOUNT = 'id, tenant_id, external_ref, kind, address, set_up_at, created_at';
+const ACCOUNT = 'id, tenant_id, external_ref, kind, address, muxed_id, set_up_at, created_at';
 
 const account = (r: AccountRow): CustomerAccount => ({
   id: r.id,
@@ -124,6 +134,8 @@ const account = (r: AccountRow): CustomerAccount => ({
   externalRef: r.external_ref,
   kind: r.kind,
   address: r.address,
+  muxedId: BigInt(r.muxed_id),
+  depositAddress: r.address === null ? null : numberedAddress(r.address, BigInt(r.muxed_id)),
   setUpAt: r.set_up_at,
   createdAt: r.created_at,
 });
@@ -137,10 +149,12 @@ export async function createCustomerAccount(
   if (externalRef.length < 1 || externalRef.length > 255 || externalRef.trim() === '') {
     throw new LedgerError('invalid_request', 'external_ref must be 1 to 255 characters');
   }
+  // Their number, as a pooled customer would have one: their address to be paid at has it.
+  const muxedId = await nextMuxedId(tx, tenantId);
   const { rows } = await tx.query<AccountRow>(
-    `INSERT INTO customer_accounts (tenant_id, external_ref) VALUES ($1, $2)
+    `INSERT INTO customer_accounts (tenant_id, external_ref, muxed_id) VALUES ($1, $2, $3)
      ON CONFLICT (tenant_id, external_ref) DO NOTHING RETURNING ${ACCOUNT}`,
-    [tenantId, externalRef],
+    [tenantId, externalRef, muxedId.toString()],
   );
   if (rows[0]) return account(rows[0]);
   const existing = await findCustomerAccount(tx, tenantId, { externalRef });
@@ -493,6 +507,7 @@ interface OpenRow extends RequestRow {
   a_external_ref: string;
   a_kind: CustomerAccountKind | null;
   a_address: string | null;
+  a_muxed_id: string;
   a_set_up_at: Date | null;
   a_created_at: Date;
 }
@@ -523,7 +538,7 @@ async function readOpen(
   const { rows } = await db.query<OpenRow>(
     `SELECT ${REQUEST}, t.name AS business_name, r.challenge, r.entry, r.expiration_ledger,
             a.external_ref AS a_external_ref, a.kind AS a_kind, a.address AS a_address,
-            a.set_up_at AS a_set_up_at, a.created_at AS a_created_at
+            a.muxed_id AS a_muxed_id, a.set_up_at AS a_set_up_at, a.created_at AS a_created_at
        FROM ${FROM_REQUESTS}
        JOIN tenants t ON t.id = r.tenant_id
        JOIN customer_accounts a ON a.tenant_id = r.tenant_id AND a.id = r.customer_account_id
@@ -541,6 +556,7 @@ async function readOpen(
       external_ref: r.a_external_ref,
       kind: r.a_kind,
       address: r.a_address,
+      muxed_id: r.a_muxed_id,
       set_up_at: r.a_set_up_at,
       created_at: r.a_created_at,
     }),
@@ -837,6 +853,8 @@ export function accountPayload(a: CustomerAccount) {
     external_ref: a.externalRef,
     kind: a.kind,
     address: a.address,
+    deposit_address: a.depositAddress,
+    muxed_id: a.muxedId.toString(),
     set_up_at: a.setUpAt?.toISOString() ?? null,
   };
 }

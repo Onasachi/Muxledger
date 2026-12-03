@@ -393,6 +393,13 @@ export const Account = Type.Object({
     Type.String({ description: 'passkey (a smart account, C...) or wallet (their own G...).' }),
   ),
   address: Nullable(Type.String({ description: 'Theirs alone. Pay into it from anywhere.' })),
+  deposit_address: Nullable(
+    Type.String({
+      description:
+        'The address to give the customer, to be paid at: W... for a passkey account (its C... and their number), M... for a wallet (its G... and their number). What is paid there arrives in their account; deposits say the number.',
+    }),
+  ),
+  muxed_id: Type.String({ description: "The customer's number at the business, a u64." }),
   set_up_at: Nullable(Timestamp),
   created_at: Timestamp,
 });

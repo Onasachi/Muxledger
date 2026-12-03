@@ -37,6 +37,7 @@ import {
   submitSigningRequest,
   submittedSigningRequests,
 } from '@muxledger/core';
+import { parseAddress } from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
@@ -211,6 +212,67 @@ describe('an account that a customer holds', () => {
     );
   });
 
+  it('has a number at its business that never changes, and with it the address to be paid at', async () => {
+    const { tenant } = await business();
+    const other = await business('Other');
+    const ada = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'ada'));
+    const bola = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'bola'));
+    const theirs = await api.tx((tx) => createCustomerAccount(tx, other.tenant.id, 'ada'));
+    // As pooled customers' are: a sequence per business, with a random tail.
+    const sequence = (id: bigint) => id / 1_000_000_000n;
+    expect(sequence(ada.muxedId)).toBe(1n);
+    expect(sequence(bola.muxedId)).toBe(2n);
+    expect(sequence(theirs.muxedId)).toBe(1n);
+    expect(ada.depositAddress).toBeNull();
+
+    // Made: their account, with their number. W... for a passkey account, M... for a wallet.
+    const { account } = await accountOf(tenant.id);
+    expect(parseAddress(account.depositAddress!)).toMatchObject({
+      kind: 'muxedContract',
+      base: account.address,
+      muxedId: account.muxedId,
+    });
+    const { token } = await api.tx((tx) => askToSetUp(tx, tenant.id, bola.id));
+    const open = (await openSigningRequest(sign, token))!;
+    const wallet = Keypair.random().publicKey();
+    const set = await sign.tx((tx) => setUpAccount(tx, open, { kind: 'wallet', address: wallet }));
+    expect(parseAddress(set.depositAddress!)).toMatchObject({
+      kind: 'muxedAccount',
+      base: wallet,
+      muxedId: bola.muxedId,
+    });
+    const ready = (await webhooks(tenant.id)).find(
+      (w) =>
+        w.event_type === 'account.ready' && (w.payload.account as { id: string }).id === bola.id,
+    );
+    expect(ready?.payload.account).toMatchObject({
+      deposit_address: set.depositAddress,
+      muxed_id: bola.muxedId.toString(),
+    });
+
+    // It stays, and is nobody else's at the business.
+    expect(
+      await code(
+        owner.query('UPDATE customer_accounts SET muxed_id = muxed_id + 1 WHERE id = $1', [ada.id]),
+      ),
+    ).toBe('23000');
+    expect(
+      await code(
+        owner.query(
+          `INSERT INTO customer_accounts (tenant_id, external_ref, muxed_id) VALUES ($1, 'copy', $2)`,
+          [tenant.id, ada.muxedId.toString()],
+        ),
+      ),
+    ).toBe('23505');
+    expect(
+      await code(
+        owner.query(`INSERT INTO customer_accounts (tenant_id, external_ref) VALUES ($1, 'none')`, [
+          tenant.id,
+        ]),
+      ),
+    ).toBe('23502');
+  });
+
   it('says what it is made of, and nothing else', async () => {
     const { tenant } = await business();
     const made = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'bo'));
@@ -243,8 +305,8 @@ describe('an account that a customer holds', () => {
     ).toMatch('customer_accounts_set_up');
     // Nobody makes one that is set up already.
     const { rows } = await owner.query<{ kind: string | null }>(
-      `INSERT INTO customer_accounts (tenant_id, external_ref, kind, address, set_up_at)
-       VALUES ($1, 'carol', 'wallet', $2, now()) RETURNING kind`,
+      `INSERT INTO customer_accounts (tenant_id, external_ref, kind, address, set_up_at, muxed_id)
+       VALUES ($1, 'carol', 'wallet', $2, now(), 99) RETURNING kind`,
       [tenant.id, Keypair.random().publicKey()],
     );
     expect(rows[0]!.kind).toBeNull();

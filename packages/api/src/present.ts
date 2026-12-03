@@ -176,6 +176,8 @@ export const account = (a: CustomerAccount) => ({
   status: a.kind === null ? 'waiting_for_customer' : 'ready',
   kind: a.kind,
   address: a.address,
+  deposit_address: a.depositAddress,
+  muxed_id: a.muxedId.toString(),
   set_up_at: a.setUpAt?.toISOString() ?? null,
   created_at: a.createdAt.toISOString(),
 });

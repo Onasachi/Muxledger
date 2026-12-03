@@ -167,7 +167,7 @@ const GRANTS: Record<Role, string[]> = {
     'SELECT (tenant_id, public_key, created_at) ON fee_accounts',
     // Whether the business pays its customers' network fees, or they do: the business's choice.
     'SELECT, INSERT (tenant_id, paid_by), UPDATE (paid_by) ON network_fees',
-    'INSERT (tenant_id, external_ref) ON customer_accounts',
+    'INSERT (tenant_id, external_ref, muxed_id) ON customer_accounts',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, asset_id, amount, destination, ' +
       'return_url, expires_at) ON signing_requests',
     'UPDATE (status) ON signing_requests',
@@ -239,6 +239,7 @@ const GRANTS: Record<Role, string[]> = {
     'SELECT (id, public_key, created_at) ON operator_keys',
     ALL_SEQUENCES,
     'INSERT ON developers, sign_in_challenges, memberships',
+    'INSERT (tenant_id) ON deposit_id_counters',
     // Requests from the public form, and the invitations its admins make for them (for one
     // developer each, for a month at most: the database says so).
     'SELECT ON access_requests',

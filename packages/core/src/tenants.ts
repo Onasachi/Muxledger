@@ -107,9 +107,10 @@ export async function createTenant(
       ...(params.id !== undefined && { id: 'given' }),
     },
   });
-  // What only a pooled account needs: deposit IDs, and the reading of what moves it.
-  if (account === null) return fromRow(rows[0]!);
+  // The numbers of its customers: of accounts that they hold, or of a pooled account's customers.
   await tx.query('INSERT INTO deposit_id_counters (tenant_id) VALUES ($1)', [id]);
+  // What only a pooled account needs: the reading of what moves it.
+  if (account === null) return fromRow(rows[0]!);
   for (const stream of ['main', 'unlisted']) {
     // If it was there before, something may have been signed that this database does not know of.
     const anew = params.nonceKey === undefined;

@@ -66,7 +66,10 @@ export default async function Accounts({
                 },
                 { head: 'Status', cell: (a) => <Status value={a.status} /> },
                 { head: 'Signs with', cell: (a) => (a.kind ? KINDS[a.kind] : '') },
-                { head: 'Address', cell: (a) => (a.address ? <Mono text={a.address} /> : '') },
+                {
+                  head: 'Their address',
+                  cell: (a) => (a.deposit_address ? <Mono text={a.deposit_address} /> : ''),
+                },
                 { head: 'Asked', cell: (a) => formatTime(a.created_at) },
               ]}
             />

@@ -32,9 +32,11 @@ yours included (`contracts/webauthn-verifier`).
    which waits for the customer, and a link to the signing page.
 2. You send the customer to the link. They choose a passkey, or connect their wallet. A passkey account is deployed
    on the network there and then; the sponsor pays for it. You get `account.ready`, with its address.
-3. Anybody can pay into the account: it is an ordinary Stellar address (`C...` for a passkey account, `G...` for a
-   wallet). Wallets that send to `C` addresses can pay a passkey account directly. You get `deposit.received` for
-   what arrives, of the assets that your business lists, and `GET /v1/accounts/:id/balances` says what it holds.
+3. Anybody can pay into the account. Give your customer their **address**, `deposit_address`: their account with
+   their number at your business, `W...` for a passkey account (its `C...` and the number, Protocol 30), `M...` for a
+   wallet (its `G...` and the number). What is paid there arrives in their own account; so does what is paid to the
+   account's own address. You get `deposit.received` for what arrives, of the assets that your business lists, with
+   `to_muxed_id` saying which number was paid, and `GET /v1/accounts/:id/balances` says what it holds.
 4. Your server asks for a payment out of it: `POST /v1/accounts/:id/payments`, with what, how much and where to. The
    answer has a link. The customer sees exactly that on the signing page, and approves it, or declines it. You get
    `payment.confirmed`, `payment.declined` or `payment.failed`.
@@ -47,6 +49,22 @@ unless you say otherwise (`expires_in`, in seconds). It is in the answer to the 
 MuxLedger keeps only a hash of its secret, and a repeated call (with the same `Idempotency-Key`) answers without it.
 Whoever has a set-up link decides who controls the account, so send it only to the customer, as you would a sign-in
 link.
+
+## The address that a customer is given
+
+Every account has a number at its business, `muxed_id`, given when the business asks for it and never changed:
+sequential, with a random tail, as the customers of pooled accounts had. With it, the account's own address gives the
+address that you give your customer, `deposit_address`:
+
+| The account       | Its address              | The customer's address            |
+| ----------------- | ------------------------ | --------------------------------- |
+| A passkey account | `C...`, a contract       | `W...`: the `C...` and the number |
+| A wallet's        | `G...`, the wallet's own | `M...`: the `G...` and the number |
+
+A `W...` or `M...` address is not another account: it is the same one, with the number on it. The network takes what
+is paid there to the account, and says the number; MuxLedger reports it as `to_muxed_id`. Wallets that know Protocol
+30 can pay a `W...` address; most can pay an `M...` address. The account's own address works as well, without a
+number.
 
 ## Who pays the fees
 
@@ -81,7 +99,7 @@ admin and keeps no state.
 | ------ | ------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link                                                 |
 | GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)                                                           |
-| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind` and `address`                                                             |
+| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind`, `address`, `deposit_address` and `muxed_id`                              |
 | GET    | `/v1/accounts/:id/balances`     | read  | What it holds of each asset that you list, read from the network now. `trustline: false`: a wallet that cannot hold that asset yet |
 | GET    | `/v1/accounts/:id/deposits`     | read  | What arrived, newest first: the same as the `deposit.received` webhooks                                                            |
 | POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                                                                      |
@@ -111,6 +129,8 @@ curl -X POST "$MUXLEDGER_URL/v1/accounts" \
     "status": "waiting_for_customer",
     "kind": null,
     "address": null,
+    "deposit_address": null,
+    "muxed_id": "1000000042",
     "set_up_at": null,
     "created_at": "2026-12-03T13:30:01.458Z"
   },
@@ -131,7 +151,7 @@ curl -X POST "$MUXLEDGER_URL/v1/accounts" \
 
 | Type                | When                                                                                                       |
 | ------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `account.ready`     | The customer made their account: `account.kind` and `account.address`                                      |
+| `account.ready`     | The customer made their account: `account.kind`, `account.address`, `account.deposit_address`              |
 | `payment.confirmed` | A payment that the customer approved landed: `payment.tx_hash`                                             |
 | `payment.failed`    | It will not happen, and nothing moved: `payment.error`                                                     |
 | `payment.declined`  | The customer said no                                                                                       |

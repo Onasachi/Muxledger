@@ -205,6 +205,14 @@ export interface Account {
   kind: 'passkey' | 'wallet' | null;
   /** Theirs alone. Anybody can pay into it. */
   address: string | null;
+  /**
+   * The address to give your customer, to be paid at: `W...` for a passkey account (its `C...`
+   * with their number), `M...` for a wallet (its `G...` with their number). What is paid there
+   * arrives in their own account, and the deposit says the number (`to_muxed_id`).
+   */
+  deposit_address: string | null;
+  /** Their number at your business: a u64, as a string. */
+  muxed_id: string;
   set_up_at: string | null;
   created_at: string;
 }
@@ -346,6 +354,10 @@ interface AccountData {
   external_ref: string;
   kind: 'passkey' | 'wallet' | null;
   address: string | null;
+  /** W... for a passkey account, M... for a wallet: the address to give the customer. */
+  deposit_address: string | null;
+  /** The customer's number at the business. */
+  muxed_id: string;
   set_up_at: string | null;
 }
 

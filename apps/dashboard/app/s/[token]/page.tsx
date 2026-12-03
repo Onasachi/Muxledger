@@ -123,6 +123,14 @@ function Body({ view, passphrase }: { view: RequestView; passphrase: string }) {
           </span>
         </Fact>
       )}
+      {!payment && account.deposit_address && (
+        <Fact label="Your address, to be paid at">
+          <Address text={account.deposit_address} />
+          <span className="mt-1 block text-soft">
+            Your account, with your number at {view.business}. What is paid here arrives in it.
+          </span>
+        </Fact>
+      )}
       {payment?.balance != null && view.status === 'waiting' && (
         <Fact label="It holds">
           {formatAmount(payment.balance, payment.asset.decimals)} {payment.asset.code}
