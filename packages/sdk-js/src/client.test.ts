@@ -190,3 +190,80 @@ describe('verifyWebhook', () => {
     ).rejects.toThrow(WebhookVerificationError);
   });
 });
+
+describe('accounts that customers hold', () => {
+  it('asks for an account, with a key that makes asking again safe', async () => {
+    const created = {
+      account: { account_id: 'a1', status: 'waiting_for_customer' },
+      set_up: { url: 'https://sign.test/s/abc' },
+    };
+    const { mux, requests, header } = client({ status: 503 }, { status: 201, body: created });
+    expect(
+      await mux.accounts.create({ external_ref: 'ada', return_url: 'https://shop.test/welcome' }),
+    ).toEqual(created);
+    expect(requests.map((r) => [r.init.method, r.url])).toEqual([
+      ['POST', 'https://mux.test/v1/accounts'],
+      ['POST', 'https://mux.test/v1/accounts'],
+    ]);
+    // One key for both tries.
+    expect(header(0, 'idempotency-key')).toBe(header(1, 'idempotency-key'));
+    expect(JSON.parse(String(requests[0]!.init.body))).toEqual({
+      external_ref: 'ada',
+      return_url: 'https://shop.test/welcome',
+    });
+  });
+
+  it('reads accounts, what they hold and what arrived', async () => {
+    const { mux, requests } = client(
+      { body: { data: [{ account_id: 'a1' }], next_cursor: null } },
+      { body: { data: [{ asset: 'native', balance: '5' }] } },
+      { body: { data: [], next_cursor: null } },
+      { body: { account_id: 'a/1' } },
+    );
+    await mux.accounts.list({ kind: 'passkey', limit: 5 });
+    expect(await mux.accounts.balances('a1')).toEqual([{ asset: 'native', balance: '5' }]);
+    await mux.accounts.deposits('a1', { cursor: 'c' });
+    await mux.accounts.get('a/1');
+    expect(requests.map((r) => r.url)).toEqual([
+      'https://mux.test/v1/accounts?kind=passkey&limit=5',
+      'https://mux.test/v1/accounts/a1/balances',
+      'https://mux.test/v1/accounts/a1/deposits?cursor=c',
+      'https://mux.test/v1/accounts/a%2F1',
+    ]);
+  });
+
+  it('asks for links, payments, and who pays the fees', async () => {
+    const { mux, requests } = client(
+      { status: 201, body: { kind: 'set_up' } },
+      { status: 201, body: { kind: 'add_device' } },
+      { status: 201, body: { payment_id: 'p1', status: 'waiting' } },
+      { body: { payment_id: 'p1', status: 'cancelled' } },
+      { body: { paid_by: 'customer' } },
+    );
+    await mux.accounts.setUpLink('a1', { expires_in: 3_600 });
+    await mux.accounts.deviceLink('a1');
+    await mux.payments.create('a1', { asset: 'USDC', amount: 25n, destination: 'G...' });
+    await mux.payments.cancel('p1');
+    expect(await mux.feeAccount.setPaidBy('customer')).toEqual({ paid_by: 'customer' });
+    expect(requests.map((r) => [r.init.method, r.url, r.init.body ?? null])).toEqual([
+      ['POST', 'https://mux.test/v1/accounts/a1/set-up-links', '{"expires_in":3600}'],
+      ['POST', 'https://mux.test/v1/accounts/a1/device-links', '{}'],
+      [
+        'POST',
+        'https://mux.test/v1/accounts/a1/payments',
+        '{"asset":"USDC","amount":"25","destination":"G..."}',
+      ],
+      ['POST', 'https://mux.test/v1/payments/p1/cancel', null],
+      ['PATCH', 'https://mux.test/v1/fee-account', '{"paid_by":"customer"}'],
+    ]);
+  });
+
+  it('waits for a payment until it is done with, whichever way', async () => {
+    const { mux } = client(
+      { body: { payment_id: 'p1', status: 'waiting' } },
+      { body: { payment_id: 'p1', status: 'submitted' } },
+      { body: { payment_id: 'p1', status: 'declined' } },
+    );
+    expect(await mux.payments.waitFor('p1', { pollMs: 1 })).toMatchObject({ status: 'declined' });
+  });
+});

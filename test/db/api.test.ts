@@ -167,6 +167,7 @@ describe('idempotency', () => {
         { asset: 'USDC', amount: '1', destination: accountAddress() },
       ],
       ['POST', `/v1/payments/${id}/cancel`, undefined],
+      ['PATCH', '/v1/fee-account', { paid_by: 'customer' }],
     ];
     for (const [method, url, body] of mutations) {
       for (const idem of [null, '', 'x'.repeat(256)]) {

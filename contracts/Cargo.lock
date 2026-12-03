@@ -1249,6 +1249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "muxledger-fee-forwarder"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
 name = "muxledger-payout-policy"
 version = "0.1.0"
 dependencies = [
@@ -1264,6 +1271,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "muxledger-ed25519-verifier",
+ "muxledger-fee-forwarder",
  "muxledger-payout-policy",
  "muxledger-threshold-policy",
  "muxledger-webauthn-verifier",

@@ -20,6 +20,7 @@ export interface RequestView {
     amount: string;
     destination: string;
     balance: string | null;
+    network_fee: { paid_by: 'business' | 'customer'; amount: string | null };
   } | null;
   tx_hash: string | null;
   error: string | null;

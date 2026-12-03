@@ -23,6 +23,7 @@ import {
   listAccountDeposits,
   listCustomerAccounts,
   listSigningRequests,
+  networkFeesPaidBy,
   type OpenSigningRequest,
   openFeeAccount,
   openSigningRequest,
@@ -30,6 +31,7 @@ import {
   prepareSigningRequest,
   reopenSigningRequest,
   SecretBox,
+  setNetworkFeesPaidBy,
   setUpAccount,
   storeFeeAccount,
   submitSigningRequest,
@@ -435,6 +437,7 @@ describe('a payment that a customer approves', () => {
         status: 'confirmed',
         tx_hash: landed,
         error: null,
+        network_fee: null,
       },
     });
     expect(await openSigningRequest(sign, token)).toMatchObject({ status: 'confirmed' });
@@ -887,5 +890,68 @@ describe('the fee account of a business', () => {
       );
     expect(await report('sign')).toBe('done');
     expect(await report('api')).toBe('23000');
+  });
+});
+
+describe('who pays the network fees', () => {
+  it('is the business, unless it says otherwise; and what a customer signed to pay stays', async () => {
+    const a = await business('A');
+    expect(await networkFeesPaidBy(sign, a.tenant.id)).toBe('business');
+    await api.tx((tx) => setNetworkFeesPaidBy(tx, a.tenant.id, 'customer', 'api_key:test'));
+    expect(await networkFeesPaidBy(sign, a.tenant.id)).toBe('customer');
+    await api.tx((tx) => setNetworkFeesPaidBy(tx, a.tenant.id, 'business', 'api_key:test'));
+    expect(await networkFeesPaidBy(api, a.tenant.id)).toBe('business');
+    expect(
+      await code(
+        api.tx((tx) => setNetworkFeesPaidBy(tx, a.tenant.id, 'nobody' as 'business', 'x')),
+      ),
+    ).toBe('invalid_request');
+    const { rows } = await owner.query<{ action: string; detail: { paid_by: string } }>(
+      `SELECT action, detail FROM audit_log WHERE tenant_id = $1 AND action = 'network_fees.set'
+        ORDER BY id`,
+      [a.tenant.id],
+    );
+    expect(rows.map((r) => r.detail.paid_by)).toEqual(['customer', 'business']);
+    // It is the business's to say, not the signing service's.
+    expect(
+      await code(
+        sign.query(`UPDATE network_fees SET paid_by = 'customer' WHERE tenant_id = $1`, [
+          a.tenant.id,
+        ]),
+      ),
+    ).toBe('42501');
+    expect(await message(owner.query('DELETE FROM network_fees'))).toBe(
+      'rows of network_fees cannot be deleted',
+    );
+
+    // The fee is in what the customer signs, and stays with it.
+    const { account } = await accountOf(a.tenant.id);
+    const { request } = await api.tx((tx) =>
+      askForPayment(tx, a.tenant.id, account.id, {
+        asset: 'USDC',
+        amount: 5n,
+        destination: Keypair.random().publicKey(),
+      }),
+    );
+    expect(
+      await prepareSigningRequest(sign, request.id, {
+        challenge: randomBytes(32),
+        entry: 'forwarded',
+        expirationLedger: 50,
+        networkFee: 400_000n,
+      }),
+    ).toBe(true);
+    expect((await getSigningRequest(api, a.tenant.id, request.id)).networkFee).toBe(400_000n);
+    await submitSigningRequest(sign, request.id, { entry: 'signed' });
+    expect(
+      await message(
+        sign.query('UPDATE signing_requests SET network_fee = 1 WHERE id = $1', [request.id]),
+      ),
+    ).toBe('what was signed stays');
+    expect(
+      await code(
+        api.query('UPDATE signing_requests SET network_fee = 1 WHERE id = $1', [request.id]),
+      ),
+    ).toBe('42501');
   });
 });

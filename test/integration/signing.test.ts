@@ -13,6 +13,7 @@ import {
   keepContracts,
   RpcEventSource,
   readContractInstance,
+  readHolding,
   simulateRead,
   sleep,
 } from '@muxledger/stellar';
@@ -253,6 +254,7 @@ describe('an account that a customer makes with a passkey', () => {
       amount: '120000000',
       destination: shop,
       balance: '300000000',
+      network_fee: { paid_by: 'business', amount: null },
     });
 
     // Nobody else approves it: another passkey, or theirs on another website.
@@ -558,4 +560,135 @@ describe('a business whose fee account is empty', () => {
       await unfunded.close();
     }
   }, 300_000);
+});
+
+describe('a business whose customers pay the network fees', () => {
+  it('has them pay it back with the same approval, or their wallet pay its own', async () => {
+    const payers = await owner.tx(async (tx) => {
+      const made = await createTenant(tx, {
+        name: 'Payers',
+        account: StrKey.encodeContract(randomBytes(32)),
+        startLedger: 1,
+      });
+      await createAsset(tx, {
+        tenantId: made.id,
+        contract: usd.contract,
+        code: 'USDC',
+        issuer: usd.issuer.publicKey(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1,
+      });
+      return made;
+    });
+    const { key: payersKey } = await createApiKey(owner, {
+      tenantId: payers.id,
+      name: 'test',
+      scopes: ['read', 'write'],
+    });
+    const call = async (method: 'GET' | 'POST' | 'PATCH', url: string, body?: object) => {
+      const response = await api.inject({
+        method,
+        url,
+        headers: {
+          authorization: `Bearer ${payersKey}`,
+          ...(method !== 'GET' && { 'idempotency-key': randomBytes(8).toString('hex') }),
+        },
+        ...(body && { payload: body }),
+      });
+      return response.json();
+    };
+    expect(await call('PATCH', '/v1/fee-account', { paid_by: 'customer' })).toEqual({
+      paid_by: 'customer',
+    });
+    const native = await chain.nativeContract();
+    const xlmOf = async (address: string) =>
+      (
+        await readHolding(
+          chain.rpc,
+          chain.networkPassphrase,
+          { contract: native, code: 'XLM', issuer: null },
+          address,
+        )
+      ).balance;
+
+    // A passkey account, with USDC.
+    const asked = await call('POST', '/v1/accounts', { external_ref: 'fay' });
+    const phone = new TestPasskey();
+    const made = await makeWithPasskey(tokenOf(asked.set_up.url), phone);
+    expect(made.status, JSON.stringify(made.body)).toBe(200);
+    const address = made.body.view.account.address as string;
+    const holder = await chain.holder(usd, 100_000_000n);
+    await chain.transfer(holder, usd.contract, address, 50_000_000n);
+    const shop = (await chain.holder(usd, 0n)).publicKey();
+    const payment = await call('POST', `/v1/accounts/${asked.account.account_id}/payments`, {
+      asset: usd.contract,
+      amount: '10000000',
+      destination: shop,
+    });
+    const token = tokenOf(payment.url);
+
+    // Without XLM it cannot pay the fee: said before anything is signed.
+    const refused = await page('approve/begin', { token });
+    expect(refused.body.error).toMatchObject({
+      code: 'insufficient_funds',
+      message: expect.stringContaining('network fee'),
+    });
+    // With some, the payment and the fee back go with one approval.
+    await chain.transfer(holder, native, address, 20_000_000n);
+    const seen = await page('view', { token });
+    expect(seen.body.payment.network_fee).toEqual({
+      paid_by: 'customer',
+      amount: expect.stringMatching(/^[1-9][0-9]*$/),
+    });
+    const feeAccount = (await call('GET', '/v1/fee-account')).address as string;
+    const before = { customer: await xlmOf(address), business: await xlmOf(feeAccount) };
+    const approved = await approveWith(token, phone);
+    expect(approved.body, JSON.stringify(approved.body)).toMatchObject({ status: 'confirmed' });
+    const paid = await call('GET', `/v1/payments/${payment.payment_id}`);
+    const fee = BigInt(paid.network_fee);
+    expect(await balance(shop)).toBe(10_000_000n);
+    // The customer paid exactly the fee that they approved; the business got it back, and lost
+    // nothing to what the network took.
+    expect(await xlmOf(address)).toBe(before.customer - fee);
+    const business = await xlmOf(feeAccount);
+    console.log('fee paid back', fee, 'business kept', business - before.business);
+    expect(business).toBeGreaterThanOrEqual(before.business);
+
+    // A wallet pays its own fee: nobody sponsors it.
+    const wallet = await chain.holder(usd, 30_000_000n);
+    const other = await call('POST', '/v1/accounts', { external_ref: 'gus' });
+    const setUp = tokenOf(other.set_up.url);
+    const begun = await page('wallet/begin', { token: setUp, address: wallet.publicKey() });
+    await page('wallet/finish', {
+      token: setUp,
+      address: wallet.publicKey(),
+      signature: Buffer.from(wallet.signMessage(begun.body.message)).toString('base64'),
+    });
+    const second = await call('POST', `/v1/accounts/${other.account.account_id}/payments`, {
+      asset: usd.contract,
+      amount: '5000000',
+      destination: shop,
+    });
+    const walletToken = tokenOf(second.url);
+    const prepared = await page('approve/begin', { token: walletToken });
+    const tx = TransactionBuilder.fromXDR(
+      prepared.body.transaction,
+      chain.networkPassphrase,
+    ) as import('@stellar/stellar-sdk').Transaction;
+    expect(BigInt(tx.fee)).toBeGreaterThan(10_000n);
+    tx.sign(wallet);
+    const walletBefore = await xlmOf(wallet.publicKey());
+    const businessBefore = await xlmOf(feeAccount);
+    const sent = await page('approve/finish', {
+      token: walletToken,
+      signed_transaction: tx.toXDR(),
+    });
+    expect(sent.body, JSON.stringify(sent.body)).toMatchObject({ status: 'confirmed' });
+    expect(await balance(shop)).toBe(15_000_000n);
+    const spent = walletBefore - (await xlmOf(wallet.publicKey()));
+    expect(spent).toBeGreaterThan(0n);
+    expect(spent).toBeLessThanOrEqual(BigInt(tx.fee));
+    expect(await xlmOf(feeAccount)).toBe(businessBefore);
+  }, 600_000);
 });

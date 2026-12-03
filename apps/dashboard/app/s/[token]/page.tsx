@@ -127,6 +127,22 @@ function Body({ view, passphrase }: { view: RequestView; passphrase: string }) {
           {formatAmount(payment.balance, payment.asset.decimals)} {payment.asset.code}
         </Fact>
       )}
+      {payment && (
+        <Fact label="Network fee">
+          {payment.network_fee.paid_by === 'business' ? (
+            <>Paid by {view.business}</>
+          ) : payment.network_fee.amount !== null ? (
+            <>
+              {view.status === 'waiting' ? 'About ' : ''}
+              {formatAmount(payment.network_fee.amount, 7)} XLM, from your account
+            </>
+          ) : view.account.kind === 'wallet' ? (
+            <>Paid by you: your wallet shows how much</>
+          ) : (
+            <>Paid by you, in XLM, from your account</>
+          )}
+        </Fact>
+      )}
       {view.status === 'waiting' && (
         <Fact label="Link works until">
           {new Date(view.expires_at).toUTCString().replace(' GMT', ' UTC')}

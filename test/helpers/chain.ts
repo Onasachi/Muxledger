@@ -50,6 +50,7 @@ export const artifacts = (): ContractArtifacts => ({
   thresholdPolicy: artifact('threshold_policy'),
   ed25519Verifier: artifact('ed25519_verifier'),
   webAuthnVerifier: artifact('webauthn_verifier'),
+  feeForwarder: artifact('fee_forwarder'),
 });
 
 /** A disposable corner of the local network: funded accounts, an asset, a pool. */

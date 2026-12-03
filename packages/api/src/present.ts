@@ -203,6 +203,7 @@ export const payment = (r: SigningRequest, url: string | null = null) => ({
   return_url: r.returnUrl,
   tx_hash: r.txHash,
   error: r.error,
+  network_fee: r.networkFee?.toString() ?? null,
   expires_at: r.expiresAt.toISOString(),
   created_at: r.createdAt.toISOString(),
   updated_at: r.updatedAt.toISOString(),

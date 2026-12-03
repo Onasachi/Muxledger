@@ -409,9 +409,24 @@ export const Payment = Type.Object({
   return_url: Nullable(Type.String()),
   tx_hash: Nullable(Type.String()),
   error: Nullable(Type.String()),
+  network_fee: Nullable(
+    Type.String({
+      description:
+        'What the customer paid back of the network fee, in stroops of XLM; null when you paid it.',
+    }),
+  ),
   expires_at: Timestamp,
   created_at: Timestamp,
   updated_at: Timestamp,
+});
+
+export const FeeAccount = Type.Object({
+  address: Type.String(),
+  balance: Type.String({ description: 'XLM, in stroops.' }),
+  paid_by: Type.Union([Type.Literal('business'), Type.Literal('customer')], {
+    description: 'Who pays the network fees of what your customers pay out.',
+  }),
+  created_at: Timestamp,
 });
 
 export const AccountBalance = Type.Object({

@@ -191,6 +191,105 @@ export interface Status {
   open: { withdrawals: number; suspense: number; webhooks: number; failed_webhooks: number };
 }
 
+// ---------------------------------------------------------------- accounts that customers hold
+
+/** An account on Stellar that one of your customers controls alone. */
+export interface Account {
+  account_id: string;
+  /** Your own ID of your customer. */
+  external_ref: string;
+  /** `waiting_for_customer` until they made it on the signing page; then `ready`. */
+  status: 'waiting_for_customer' | 'ready';
+  /** `passkey`: a smart account that only their passkeys sign for. `wallet`: their own G account. */
+  kind: 'passkey' | 'wallet' | null;
+  /** Theirs alone. Anybody can pay into it. */
+  address: string | null;
+  set_up_at: string | null;
+  created_at: string;
+}
+
+/** A link to the signing page, where your customer does what you asked. */
+export interface Link {
+  request_id: string;
+  kind: 'set_up' | 'add_device';
+  account_id: string;
+  status: PaymentStatus;
+  /** In the answer to the call that made it, and nowhere else. Send your customer there. */
+  url: string | null;
+  return_url: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface CreatedAccount {
+  account: Account;
+  set_up: Link;
+}
+
+export interface AccountBalance {
+  asset: string;
+  asset_contract: string;
+  issuer: string | null;
+  decimals: number;
+  balance: Amount;
+  /** For a wallet and an issued asset: whether it can hold it at all. Null otherwise. */
+  trustline: boolean | null;
+}
+
+export interface AccountDeposit {
+  deposit_id: string;
+  account_id: string;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  /** Null when the issuer minted it. */
+  from: string | null;
+  to_muxed_id: string | null;
+  tx_hash: string;
+  ledger: number;
+  closed_at: string;
+}
+
+export type PaymentStatus =
+  | 'waiting'
+  | 'submitted'
+  | 'confirmed'
+  | 'failed'
+  | 'declined'
+  | 'cancelled'
+  | 'expired';
+
+/** A payment out of an account that a customer holds, which they approve or decline. */
+export interface Payment {
+  payment_id: string;
+  account_id: string;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  destination: string;
+  status: PaymentStatus;
+  /** In the answer to the call that made it, and nowhere else. Send your customer there. */
+  url: string | null;
+  return_url: string | null;
+  tx_hash: string | null;
+  error: string | null;
+  /** What the customer paid back of the network fee, in stroops of XLM; null when you paid it. */
+  network_fee: Amount | null;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Where the network fees of your customers come from. */
+export interface FeeAccount {
+  address: string;
+  /** XLM, in stroops. */
+  balance: Amount;
+  /** Who pays the network fees of what your customers pay out. */
+  paid_by: 'business' | 'customer';
+  created_at: string;
+}
+
 // ---------------------------------------------------------------- webhooks
 
 interface DepositData {
@@ -239,7 +338,54 @@ export interface EventDifference {
   spent_nonces: string[] | null;
 }
 
+interface AccountData {
+  id: string;
+  external_ref: string;
+  kind: 'passkey' | 'wallet' | null;
+  address: string | null;
+  set_up_at: string | null;
+}
+
+interface PaymentData {
+  id: string;
+  account_id: string;
+  external_ref?: string;
+  from?: string | null;
+  asset: string | null;
+  amount: Amount | null;
+  destination: string | null;
+  status: PaymentStatus;
+  tx_hash: string | null;
+  error: string | null;
+  network_fee: Amount | null;
+}
+
 export type WebhookEvent =
+  | Event<'account.ready', { account: AccountData }>
+  | Event<'payment.confirmed', { payment: PaymentData }>
+  | Event<'payment.failed', { payment: PaymentData }>
+  | Event<'payment.declined', { payment: PaymentData }>
+  | Event<'device.added', { account: AccountData; passkeys: number }>
+  | Event<
+      'deposit.received',
+      {
+        deposit: {
+          id: string;
+          account_id: string;
+          external_ref: string;
+          address: string;
+          asset: string;
+          asset_contract: string;
+          amount: Amount;
+          from: string | null;
+          to_muxed_id: string | null;
+          tx_hash: string;
+          ledger: number;
+          closed_at: string;
+        };
+      }
+    >
+  | Event<'fees.low', { fee_account: { address: string; spendable: Amount } }>
   | Event<
       'deposit.credited',
       DepositData & {

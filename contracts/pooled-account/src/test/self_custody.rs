@@ -3,6 +3,7 @@
 extern crate std;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use muxledger_fee_forwarder::FeeForwarder;
 use muxledger_threshold_policy::ThresholdPolicy;
 use muxledger_webauthn_verifier::WebAuthnVerifier;
 use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
@@ -73,6 +74,8 @@ struct Owned {
     account: Address,
     verifier: Address,
     token: Address,
+    /// What fees are paid in.
+    xlm: Address,
     owner: Passkey,
     nonce: core::cell::Cell<i64>,
 }
@@ -104,8 +107,12 @@ impl Owned {
             ),
         );
         StellarAssetClient::new(&e, &token).mock_all_auths().mint(&account, &1_000i128);
+        let xlm = e
+            .register_stellar_asset_contract_v2(Address::generate(&e))
+            .address();
+        StellarAssetClient::new(&e, &xlm).mock_all_auths().mint(&account, &100i128);
         e.set_auths(&[]);
-        Self { e, account, verifier, token, owner, nonce: core::cell::Cell::new(1) }
+        Self { e, account, verifier, token, xlm, owner, nonce: core::cell::Cell::new(1) }
     }
 
     /// Calls `contract.f(args)` with an authorization of the account, signed by `passkeys` on a
@@ -118,18 +125,49 @@ impl Owned {
         passkeys: &[&Passkey],
         domain: &str,
     ) -> Result<(), Error> {
-        let e = &self.e;
-        let nonce = self.nonce.get();
-        self.nonce.set(nonce + 1);
-        let scargs: StdVec<ScVal> = args.iter().map(|v| ScVal::try_from_val(e, &v).unwrap()).collect();
-        let invocation = SorobanAuthorizedInvocation {
+        let invocation = self.invocation(contract, f, &args, StdVec::new());
+        self.call_tree(invocation, 1, contract, f, args, passkeys, domain)
+    }
+
+    fn invocation(
+        &self,
+        contract: &Address,
+        f: &str,
+        args: &Vec<Val>,
+        sub_invocations: StdVec<SorobanAuthorizedInvocation>,
+    ) -> SorobanAuthorizedInvocation {
+        let scargs: StdVec<ScVal> =
+            args.iter().map(|v| ScVal::try_from_val(&self.e, &v).unwrap()).collect();
+        SorobanAuthorizedInvocation {
             function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
                 contract_address: contract.into(),
                 function_name: f.try_into().unwrap(),
                 args: scargs.try_into().unwrap(),
             }),
-            sub_invocations: VecM::default(),
-        };
+            sub_invocations: sub_invocations.try_into().unwrap(),
+        }
+    }
+
+    /// Calls `contract.f(args)` with an authorization of the account for `invocation` and what it
+    /// calls, one rule for each of its `contexts`, signed by `passkeys` on a page of `domain`.
+    #[allow(clippy::too_many_arguments)]
+    fn call_tree(
+        &self,
+        invocation: SorobanAuthorizedInvocation,
+        contexts: usize,
+        contract: &Address,
+        f: &str,
+        args: Vec<Val>,
+        passkeys: &[&Passkey],
+        domain: &str,
+    ) -> Result<(), Error> {
+        let e = &self.e;
+        let nonce = self.nonce.get();
+        self.nonce.set(nonce + 1);
+        let mut rules: Vec<u32> = Vec::new(e);
+        for _ in 0..contexts {
+            rules.push_back(ADMIN_RULE_ID);
+        }
         let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
             network_id: XdrHash(e.ledger().get().network_id),
             nonce,
@@ -143,7 +181,7 @@ impl Owned {
         let digest = AuthDigestPreimage {
             account: self.account.clone(),
             signature_payload: payload,
-            context_rule_ids: vec![e, ADMIN_RULE_ID],
+            context_rule_ids: rules.clone(),
         }
         .digest(e);
         let mut signers: Map<Signer, Bytes> = Map::new(e);
@@ -153,7 +191,7 @@ impl Owned {
                 passkey.sign(e, &digest.to_array(), domain),
             );
         }
-        let auth = AuthPayload { signers, context_rule_ids: vec![e, ADMIN_RULE_ID] };
+        let auth = AuthPayload { signers, context_rule_ids: rules };
         e.set_auths(&[SorobanAuthorizationEntry {
             credentials: SorobanCredentials::Address(SorobanAddressCredentials {
                 address: (&self.account).into(),
@@ -232,4 +270,47 @@ fn a_backup_device_that_the_owner_adds_pays_out_too() {
     add(&a.owner).unwrap();
     a.pay(&to, 250, &[&backup], DOMAIN).unwrap();
     assert_eq!(a.balance(&to), 250);
+}
+
+#[test]
+fn its_owner_pays_the_fee_back_in_the_same_approval() {
+    let a = Owned::new();
+    let e = &a.e;
+    let forwarder = e.register(FeeForwarder, ());
+    let collector = Address::generate(e);
+    let shop = Address::generate(e);
+    let transfer = Symbol::new(e, "transfer");
+    let payment: Vec<Val> = vec![e, a.account.into_val(e), shop.into_val(e), 400i128.into_val(e)];
+    let forward = |fee: i128, passkey: &Passkey, contexts: usize| {
+        let args: Vec<Val> = vec![
+            e,
+            a.account.into_val(e),
+            a.xlm.into_val(e),
+            fee.into_val(e),
+            collector.into_val(e),
+            a.token.into_val(e),
+            transfer.into_val(e),
+            payment.into_val(e),
+        ];
+        let fee_back: Vec<Val> =
+            vec![e, a.account.into_val(e), collector.into_val(e), fee.into_val(e)];
+        let tree = a.invocation(
+            &forwarder,
+            "forward",
+            &args,
+            std::vec![
+                a.invocation(&a.xlm, "transfer", &fee_back, StdVec::new()),
+                a.invocation(&a.token, "transfer", &payment, StdVec::new()),
+            ],
+        );
+        a.call_tree(tree, contexts, &forwarder, "forward", args, &[passkey], DOMAIN)
+    };
+    // One rule for each of the three: the forward, the fee and the payment.
+    assert!(forward(25, &a.owner, 1).is_err());
+    assert!(forward(25, &Passkey::new(8), 3).is_err());
+    assert_eq!(a.balance(&a.account), 1_000);
+    forward(25, &a.owner, 3).unwrap();
+    assert_eq!(a.balance(&shop), 400);
+    assert_eq!(TokenClient::new(e, &a.xlm).balance(&collector), 25);
+    assert_eq!(TokenClient::new(e, &a.xlm).balance(&a.account), 75);
 }

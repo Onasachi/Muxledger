@@ -1,12 +1,19 @@
 import type {
+  Account,
+  AccountBalance,
+  AccountDeposit,
   AssetInfo,
   Balance,
+  CreatedAccount,
   Customer,
   Delivery,
   Entry,
+  FeeAccount,
   IgnoredEvent,
+  Link,
   Page,
   PauseState,
+  Payment,
   Reconciliation,
   ReconciliationResult,
   Status,
@@ -83,6 +90,103 @@ export class MuxLedger {
     const call = options.fetch ?? fetch;
     this.#fetch = (input, init) => call(input, init);
   }
+
+  /** Accounts that your customers hold themselves: they make them, and approve every payment. */
+  readonly accounts = {
+    /**
+     * Asks a customer to make an account that only they control. Returns the account, which waits
+     * for them, and the link to send them to: it is in this answer only.
+     */
+    create: (
+      params: { external_ref: string; return_url?: string; expires_in?: number },
+      options?: MutationOptions,
+    ): Promise<CreatedAccount> => this.#mutate('POST', '/v1/accounts', params, options),
+
+    get: (id: string): Promise<Account> => this.#get(`/v1/accounts/${enc(id)}`),
+
+    list: (
+      params: PageOptions & { external_ref?: string; kind?: 'passkey' | 'wallet' | 'none' } = {},
+    ): Promise<Page<Account>> => this.#get('/v1/accounts', { ...params }),
+
+    /** What it holds, read from the network now. */
+    balances: async (id: string): Promise<AccountBalance[]> =>
+      (await this.#get<{ data: AccountBalance[] }>(`/v1/accounts/${enc(id)}/balances`)).data,
+
+    /** What arrived in it, newest first. */
+    deposits: (id: string, params: PageOptions = {}): Promise<Page<AccountDeposit>> =>
+      this.#get(`/v1/accounts/${enc(id)}/deposits`, { ...params }),
+
+    /** A new link to make the account, when the first one expired. */
+    setUpLink: (
+      id: string,
+      params: { return_url?: string; expires_in?: number } = {},
+      options?: MutationOptions,
+    ): Promise<Link> =>
+      this.#mutate('POST', `/v1/accounts/${enc(id)}/set-up-links`, params, options),
+
+    /** A link to add a backup device to a passkey account. */
+    deviceLink: (
+      id: string,
+      params: { return_url?: string; expires_in?: number } = {},
+      options?: MutationOptions,
+    ): Promise<Link> =>
+      this.#mutate('POST', `/v1/accounts/${enc(id)}/device-links`, params, options),
+  };
+
+  /** Payments out of accounts that customers hold: they approve or decline each one. */
+  readonly payments = {
+    /** Asks the customer to approve a payment. The link to send them to is in this answer only. */
+    create: (
+      accountId: string,
+      params: {
+        asset: string;
+        amount: string | bigint;
+        /** G, M, C or W address. */
+        destination: string;
+        return_url?: string;
+        expires_in?: number;
+      },
+      options?: MutationOptions,
+    ): Promise<Payment> =>
+      this.#mutate('POST', `/v1/accounts/${enc(accountId)}/payments`, params, options),
+
+    get: (id: string): Promise<Payment> => this.#get(`/v1/payments/${enc(id)}`),
+
+    list: (params: PageOptions & { account_id?: string } = {}): Promise<Page<Payment>> =>
+      this.#get('/v1/payments', { ...params }),
+
+    /** Calls off a payment that still waits for the customer. */
+    cancel: (id: string, options?: MutationOptions): Promise<Payment> =>
+      this.#mutate('POST', `/v1/payments/${enc(id)}/cancel`, undefined, options),
+
+    /** Polls until the customer and the network are done with it, whichever way. */
+    waitFor: async (
+      id: string,
+      options: { timeoutMs?: number; pollMs?: number } = {},
+    ): Promise<Payment> => {
+      const deadline = Date.now() + (options.timeoutMs ?? 600_000);
+      for (;;) {
+        const payment = await this.payments.get(id);
+        if (payment.status !== 'waiting' && payment.status !== 'submitted') return payment;
+        if (Date.now() >= deadline) {
+          throw new MuxLedgerConnectionError(`payment ${id} is still ${payment.status}`);
+        }
+        await sleep(options.pollMs ?? 2_000);
+      }
+    },
+  };
+
+  /** Where the network fees of your customers come from, and who pays them. */
+  readonly feeAccount = {
+    get: (): Promise<FeeAccount> => this.#get('/v1/fee-account'),
+
+    /** `business`: you pay. `customer`: they pay the fees of what they pay out. */
+    setPaidBy: (
+      paidBy: FeeAccount['paid_by'],
+      options?: MutationOptions,
+    ): Promise<{ paid_by: FeeAccount['paid_by'] }> =>
+      this.#mutate('PATCH', '/v1/fee-account', { paid_by: paidBy }, options),
+  };
 
   readonly customers = {
     /** Creates a customer and returns their deposit address. */

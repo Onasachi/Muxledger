@@ -34,6 +34,7 @@ import {
   listTenants,
   listUnlisted,
   listWithdrawals,
+  networkFeesPaidBy,
   parseAmount,
   parseNonNegative,
   pauseWithdrawals,
@@ -45,6 +46,7 @@ import {
   resumeWithdrawals,
   type Scope,
   setCustomerStatus,
+  setNetworkFeesPaidBy,
   type Tx,
   transfer,
   type WithdrawalStatus,
@@ -268,14 +270,7 @@ export function registerRoutes(app: App, options: ApiOptions): void {
           'devices, payments. Keep XLM here; on Testnet it gets some by itself. It has no say ' +
           'over anybody’s money.',
         tags: ['accounts'],
-        response: {
-          200: Type.Object({
-            address: Type.String(),
-            balance: Type.String({ description: 'XLM, in stroops.' }),
-            created_at: Type.String({ format: 'date-time' }),
-          }),
-          ...errors,
-        },
+        response: { 200: s.FeeAccount, ...errors },
       },
     },
     async (request) => {
@@ -298,9 +293,48 @@ export function registerRoutes(app: App, options: ApiOptions): void {
       return {
         address: found.address,
         balance: native.balance.toString(),
+        paid_by: await networkFeesPaidBy(db, request.apiKey.tenantId),
         created_at: found.createdAt.toISOString(),
       };
     },
+  );
+
+  app.patch(
+    '/v1/fee-account',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'Who pays the network fees of what your customers pay out',
+        description:
+          '`business`: you, from your fee account. `customer`: they do, from their own account: a ' +
+          'passkey account pays the fee back in XLM with the same approval, a wallet pays its own. ' +
+          'Making accounts and adding backup devices you pay either way.',
+        tags: ['accounts'],
+        headers: idempotencyHeader,
+        body: Type.Object(
+          { paid_by: Type.Union([Type.Literal('business'), Type.Literal('customer')]) },
+          { additionalProperties: false },
+        ),
+        response: {
+          200: Type.Object({
+            paid_by: Type.Union([Type.Literal('business'), Type.Literal('customer')]),
+          }),
+          ...errors,
+        },
+      },
+    },
+    (request, reply) =>
+      mutate(request, reply, async (tx) => ({
+        status: 200,
+        body: {
+          paid_by: await setNetworkFeesPaidBy(
+            tx,
+            request.apiKey.tenantId,
+            request.body.paid_by,
+            actor(request),
+          ),
+        },
+      })),
   );
 
   app.get(

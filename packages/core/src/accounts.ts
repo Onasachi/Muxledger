@@ -58,6 +58,8 @@ export interface SigningRequest {
   passkeyId: string | null;
   txHash: string | null;
   error: string | null;
+  /** What the customer pays back of the network fee, in stroops of XLM; null when they pay none. */
+  networkFee: bigint | null;
   expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -221,6 +223,7 @@ interface RequestRow {
   passkey_id: string | null;
   tx_hash: string | null;
   error: string | null;
+  network_fee: string | null;
   expires_at: Date;
   created_at: Date;
   updated_at: Date;
@@ -231,7 +234,8 @@ const REQUEST = `r.id, r.tenant_id, r.customer_account_id, r.kind,
     AS status,
   r.asset_id, s.code AS asset_code, s.issuer AS asset_issuer, s.contract_c AS asset_contract,
   s.decimals AS asset_decimals, r.amount::text AS amount, r.destination, r.return_url,
-  r.passkey_id, r.tx_hash, r.error, r.expires_at, r.created_at, r.updated_at`;
+  r.passkey_id, r.tx_hash, r.error, r.network_fee::text AS network_fee, r.expires_at, r.created_at,
+  r.updated_at`;
 const FROM_REQUESTS = `signing_requests r
   LEFT JOIN assets s ON s.tenant_id = r.tenant_id AND s.id = r.asset_id`;
 
@@ -257,6 +261,7 @@ const request = (r: RequestRow): SigningRequest => ({
   passkeyId: r.passkey_id,
   txHash: r.tx_hash,
   error: r.error,
+  networkFee: r.network_fee === null ? null : BigInt(r.network_fee),
   expiresAt: r.expires_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -573,12 +578,14 @@ export async function prepareSigningRequest(
     entry?: string | null;
     expirationLedger?: number | null;
     passkeyId?: string | null;
+    /** What the customer pays back of the network fee, if they pay it. */
+    networkFee?: bigint | null;
   },
 ): Promise<boolean> {
   const { rowCount } = await db.query(
     `UPDATE signing_requests
         SET challenge = $2, entry = $3, expiration_ledger = $4,
-            passkey_id = COALESCE($5, passkey_id)
+            passkey_id = COALESCE($5, passkey_id), network_fee = $6
       WHERE id = $1 AND status = 'waiting' AND expires_at > now()`,
     [
       id,
@@ -586,6 +593,7 @@ export async function prepareSigningRequest(
       prepared.entry ?? null,
       prepared.expirationLedger ?? null,
       prepared.passkeyId ?? null,
+      prepared.networkFee?.toString() ?? null,
     ],
   );
   return rowCount === 1;
@@ -839,6 +847,7 @@ export function paymentPayload(r: SigningRequest & { account?: CustomerAccount }
     status: r.status,
     tx_hash: r.txHash,
     error: r.error,
+    network_fee: r.networkFee?.toString() ?? null,
   };
 }
 
@@ -1124,4 +1133,42 @@ export async function openFeeAccount(
     publicKey: row.public_key,
     secret: box.open(row.sealed, feeAccountContext(tenantId)).toString('utf8'),
   };
+}
+
+// ---------------------------------------------------------------- who pays the network fees
+
+export type FeesPaidBy = 'business' | 'customer';
+
+/**
+ * Who pays the network fees of what a business's customers pay out. The business, unless it
+ * chose otherwise; making accounts and adding devices it pays either way.
+ */
+export async function networkFeesPaidBy(db: Queryable, tenantId: string): Promise<FeesPaidBy> {
+  const { rows } = await db.query<{ paid_by: FeesPaidBy }>(
+    'SELECT paid_by FROM network_fees WHERE tenant_id = $1',
+    [tenantId],
+  );
+  return rows[0]?.paid_by ?? 'business';
+}
+
+export async function setNetworkFeesPaidBy(
+  tx: Queryable,
+  tenantId: string,
+  paidBy: FeesPaidBy,
+  actor: string,
+): Promise<FeesPaidBy> {
+  if (paidBy !== 'business' && paidBy !== 'customer') {
+    throw new LedgerError('invalid_request', 'paid_by is business or customer');
+  }
+  await tx.query(
+    `INSERT INTO network_fees (tenant_id, paid_by) VALUES ($1, $2)
+     ON CONFLICT (tenant_id) DO UPDATE SET paid_by = EXCLUDED.paid_by`,
+    [tenantId, paidBy],
+  );
+  await tx.query(
+    `INSERT INTO audit_log (tenant_id, actor, action, target, detail)
+     VALUES ($1, $2, 'network_fees.set', $3, $4)`,
+    [tenantId, actor, tenantId, JSON.stringify({ paid_by: paidBy })],
+  );
+  return paidBy;
 }

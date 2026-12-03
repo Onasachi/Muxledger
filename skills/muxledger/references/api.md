@@ -106,6 +106,7 @@ Codes are stable. Messages are for humans and can change.
 | GET    | `/v1/payments/:id`                      | read     |                                                                                                      |
 | POST   | `/v1/payments/:id/cancel`               | write    | Call off one that still waits                                                                        |
 | GET    | `/v1/fee-account`                       | read     | Where the fees of your customers come from                                                           |
+| PATCH  | `/v1/fee-account`                       | write    | Who pays the network fees: `business` or `customer`                                                  |
 
 Without authentication: `GET /healthz` (the process runs), `GET /readyz` (it reaches the
 database), `GET /openapi.json`, and, if `PUBLIC_PAY=true`, `GET /v1/public/pay/:address`, which

@@ -49,14 +49,30 @@ link.
 
 ## Who pays the fees
 
-Your business does. It has a fee account of its own, made for it within a minute: `GET /v1/fee-account` says its
-address and how much XLM it has. Everything that your customers do on the signing page is paid from it: making a
-passkey account (about 1 XLM, most of it rent for the account's storage), adding a device, and each payment (a
-fraction of an XLM). On Testnet it gets 10,000 XLM by itself; elsewhere, you send it XLM.
+You choose: your business, or your customers. `PATCH /v1/fee-account` with `{"paid_by": "business"}` (the
+default) or `{"paid_by": "customer"}`.
 
-When it holds less than 50 XLM you get `fees.low`, once a day. When it cannot pay at all, nothing is signed: the
-customer is told that you cannot pay the network's fee right now, and the link still works for when you can. The
-fee account can pay fees, and nothing else: it has no say over any account, and what is on it is yours.
+| What a customer does        | `business` pays    | `customer` pays                                                                                      |
+| --------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------- |
+| Makes an account            | You                | You: before they have an account, there is nothing to pay with                                       |
+| Adds a backup device        | You                | You: it is what keeps their money theirs                                                             |
+| Pays from a passkey account | You                | They pay it back in XLM from their account, in the same approval, to your fee account, which sent it |
+| Pays from their wallet      | You, in a fee bump | Their wallet pays its own fee, as with any transaction                                               |
+
+Your business has a fee account of its own, made for it within a minute: `GET /v1/fee-account` says its address,
+how much XLM it has, and who pays. Making a passkey account costs about 1 XLM (most of it rent for its storage),
+and a payment a fraction of one: about 0.03 XLM on Testnet. On Testnet the fee account gets 10,000 XLM by
+itself; elsewhere, you send it XLM. When your customers pay, keep a little on it all the same: it sends their
+payments, and is paid back in the same transaction. A passkey customer is shown the fee before they approve,
+and needs that much XLM in their account; the page tells them if they do not have it.
+
+When the fee account holds less than 50 XLM you get `fees.low`, once a day. When it cannot pay at all, nothing is
+signed: the customer is told that you cannot pay the network's fee right now, and the link still works for when
+you can. It can pay fees, and nothing else: it has no say over any account, and what is on it is yours.
+
+A passkey payment that its customer pays the fee of goes through a fee forwarder (`contracts/fee-forwarder`): one
+approval covers the payment and the fee back, and neither happens without the other. It holds nothing, has no
+admin and keeps no state.
 
 ## The API
 
@@ -74,6 +90,7 @@ fee account can pay fees, and nothing else: it has no say over any account, and 
 | GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired`                                                |
 | POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                                                                 |
 | GET    | `/v1/fee-account`               | read  | Your fee account: `address`, and `balance` in stroops of XLM                                                                       |
+| PATCH  | `/v1/fee-account`               | write | `{"paid_by": "business" \| "customer"}`: who pays the network fees of payments                                                     |
 
 `return_url` is where the signing page sends the customer back to: `https://`, or `http://localhost` while you build.
 Amounts are strings of digits in the asset's smallest unit, as everywhere in this API.

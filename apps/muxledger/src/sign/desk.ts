@@ -11,6 +11,7 @@ import {
   expireSigningRequests,
   failSigningRequest,
   LedgerError,
+  networkFeesPaidBy,
   type OpenSigningRequest,
   openFeeAccount,
   openSigningRequest,
@@ -38,19 +39,23 @@ import {
   deployOwnedAccount,
   deploySharedContracts,
   type ExternalSigner,
+  forwardFee,
   keepContracts,
   PasskeyError,
   type PasskeyPage,
   parseSimulation,
   passkeyAuthorization,
+  passkeyForwardAuthorization,
   passkeyKeyData,
   prepareWalletTransaction,
   type RpcClient,
   readContextRules,
+  readHolding,
   readNonce,
   type SharedContracts,
   SimulationError,
   sendAndWait,
+  sendSigned,
   sendSponsored,
   signatureBytes,
   simulateRead,
@@ -60,6 +65,7 @@ import {
 } from '@muxledger/stellar';
 import {
   Address,
+  Asset,
   Keypair,
   Operation,
   StrKey,
@@ -89,6 +95,11 @@ export interface RequestView {
     destination: string;
     /** What the account holds of it, if that could be read. */
     balance: string | null;
+    /**
+     * Who pays the network fee: the business, or the customer, from their own account, in stroops
+     * of XLM (about, until it is prepared; null for a wallet, which shows it itself).
+     */
+    network_fee: { paid_by: 'business' | 'customer'; amount: string | null };
   } | null;
   tx_hash: string | null;
   error: string | null;
@@ -337,6 +348,28 @@ export class SigningDesk {
     if (asset && account.address && open.status === 'waiting') {
       balance = await this.#balance(asset.contract, account.address).catch(() => null);
     }
+    // Who pays the network fee: as it was signed, or as the business has it now.
+    let fee: { paid_by: 'business' | 'customer'; amount: string | null } = {
+      paid_by: 'business',
+      amount: null,
+    };
+    if (open.networkFee !== null) {
+      fee = { paid_by: 'customer', amount: open.networkFee.toString() };
+    } else if (
+      open.kind === 'payment' &&
+      open.status === 'waiting' &&
+      (await networkFeesPaidBy(this.#o.db, open.tenantId)) === 'customer'
+    ) {
+      fee = {
+        paid_by: 'customer',
+        amount:
+          account.kind === 'passkey'
+            ? await this.#feeOf(open)
+                .then((f) => f.toString())
+                .catch(() => null)
+            : null,
+      };
+    }
     return {
       kind: open.kind,
       status: open.status,
@@ -355,6 +388,7 @@ export class SigningDesk {
               amount: open.amount.toString(),
               destination: open.destination,
               balance,
+              network_fee: fee,
             }
           : null,
       tx_hash: open.txHash,
@@ -598,17 +632,31 @@ export class SigningDesk {
       call = addSignerCall(address, { verifier, publicKey: added.keyData });
     }
     const expirationLedger = (await this.#o.rpc.getLatestLedger()) + APPROVAL_LEDGERS;
-    const { entry, challenge } = passkeyAuthorization({
-      account: address,
-      call,
-      expirationLedger,
-      networkPassphrase: this.#o.networkPassphrase,
-    });
+    // A payment of which the customer pays the network fee pays it back in the same approval.
+    const forwarded =
+      open.kind === 'payment' && (await networkFeesPaidBy(this.#o.db, open.tenantId)) === 'customer'
+        ? await this.#forwarding(open)
+        : null;
+    const { entry, challenge } = forwarded
+      ? passkeyForwardAuthorization({
+          account: address,
+          ...forwarded,
+          call,
+          expirationLedger,
+          networkPassphrase: this.#o.networkPassphrase,
+        })
+      : passkeyAuthorization({
+          account: address,
+          call,
+          expirationLedger,
+          networkPassphrase: this.#o.networkPassphrase,
+        });
     const prepared = await prepareSigningRequest(this.#o.db, open.id, {
       challenge,
       entry: entry.toXDR('base64'),
       expirationLedger,
       passkeyId: adding,
+      networkFee: forwarded?.fee ?? null,
     });
     if (!prepared) throw closed();
     return {
@@ -619,8 +667,77 @@ export class SigningDesk {
     };
   }
 
+  /** The way a passkey payment pays its fee back: in XLM, to the business's fee account. */
+  async #route(open: OpenSigningRequest) {
+    const shared = await this.contracts();
+    return {
+      forwarder: shared.feeForwarder,
+      feeToken: Asset.native().contractId(this.#o.networkPassphrase),
+      collector: (await this.feeAccount(open.tenantId)).publicKey(),
+    };
+  }
+
+  /**
+   * The network fee that a passkey payment pays back, as it would be prepared now; and what the
+   * account has of XLM beyond the payment, to pay it with.
+   */
+  async #feeOf(open: OpenSigningRequest): Promise<bigint> {
+    return (await this.#feeAndSpare(open)).fee;
+  }
+
+  async #feeAndSpare(open: OpenSigningRequest): Promise<{ fee: bigint; spare: bigint }> {
+    const { rpc, networkPassphrase } = this.#o;
+    const address = open.account.address!;
+    const route = await this.#route(open);
+    const { balance } = await readHolding(
+      rpc,
+      networkPassphrase,
+      { contract: route.feeToken, code: 'XLM', issuer: null },
+      address,
+    );
+    const spare = balance - (open.asset!.contract === route.feeToken ? open.amount! : 0n);
+    const fee = await forwardFee(rpc, networkPassphrase, {
+      account: address,
+      ...route,
+      call: transferCall({
+        token: open.asset!.contract,
+        from: address,
+        to: open.destination!,
+        amount: open.amount!,
+      }),
+      canPay: spare > 0n,
+    });
+    return { fee, spare };
+  }
+
+  /**
+   * How a passkey payment pays its network fee back: in XLM, to the business's fee account, which
+   * submits it. Refused if the account cannot pay it, with what it needs.
+   */
+  async #forwarding(open: OpenSigningRequest) {
+    const route = await this.#route(open);
+    let priced: { fee: bigint; spare: bigint };
+    try {
+      priced = await this.#feeAndSpare(open);
+    } catch (error) {
+      throw cannotPay(error);
+    }
+    const { fee, spare } = priced;
+    if (spare < fee) {
+      const native = open.asset!.contract === route.feeToken;
+      throw new LedgerError(
+        'insufficient_funds',
+        `This payment's network fee is about ${units(fee, 7)} XLM, paid from your account, which ` +
+          `has ${units(spare > 0n ? spare : 0n, 7)} XLM${native ? ' to spare after the payment' : ''}. ` +
+          'Add some XLM to it, then approve again.',
+      );
+    }
+    return { ...route, fee };
+  }
+
   async #prepareWallet(open: OpenSigningRequest): Promise<ApprovalOptions> {
     const address = open.account.address!;
+    const paysOwnFee = (await networkFeesPaidBy(this.#o.db, open.tenantId)) === 'customer';
     let transaction: Transaction;
     let expirationLedger: number;
     try {
@@ -635,6 +752,7 @@ export class SigningDesk {
           amount: open.amount!,
         }),
         ledgers: APPROVAL_LEDGERS,
+        paysOwnFee,
       }));
     } catch (error) {
       throw cannotPay(error);
@@ -643,6 +761,8 @@ export class SigningDesk {
       challenge: transaction.hash(),
       entry: transaction.toXDR(),
       expirationLedger,
+      // What the wallet pays, at most, as the transaction says.
+      networkFee: paysOwnFee ? BigInt(transaction.fee) : null,
     });
     if (!prepared) throw closed();
     return {
@@ -673,7 +793,7 @@ export class SigningDesk {
           networkPassphrase: this.#o.networkPassphrase,
         }),
       );
-      await this.#payer(open);
+      if (open.networkFee === null) await this.#payer(open);
       if (await submitSigningRequest(this.#o.db, open.id, { entry: signed.toXDR() })) {
         await this.#send(open.id);
       }
@@ -751,6 +871,11 @@ export class SigningDesk {
             open.entry!,
             networkPassphrase,
           ) as Transaction;
+          if (open.networkFee !== null) {
+            return onSigned(Buffer.from(transaction.hash()).toString('hex')).then(() =>
+              sendSigned(rpc, transaction),
+            );
+          }
           return sendSponsored({ rpc, networkPassphrase, sponsor: payer, transaction, onSigned });
         }
         const entry = xdr.SorobanAuthorizationEntry.fromXDR(open.entry!, 'base64');

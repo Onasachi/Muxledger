@@ -3,6 +3,7 @@ import {
   Address,
   hash,
   Keypair,
+  nativeToScVal,
   Operation,
   StrKey,
   type Transaction,
@@ -19,7 +20,12 @@ import {
   uploadWasm,
 } from './deploy.js';
 import type { RpcClient } from './rpc.js';
-import { type ContractCall, hostFunction, parseSimulation } from './simulate.js';
+import {
+  type ContractCall,
+  hostFunction,
+  parseSimulation,
+  simulationTransaction,
+} from './simulate.js';
 import {
   ADMIN_RULE_ID,
   attachSignatures,
@@ -237,9 +243,144 @@ export function attachPasskeySignature(
   return attachSignatures(
     entry,
     [{ signer, signature: webAuthnSignature(answer) }],
-    [ADMIN_RULE_ID],
+    ownerRules(entry),
     networkPassphrase,
   );
+}
+
+/**
+ * The owner's rule for each call that an entry authorizes: the account checks one rule per call,
+ * in order, and its owner's rule allows any.
+ */
+export function ownerRules(entry: xdr.SorobanAuthorizationEntry): number[] {
+  const count = (node: xdr.SorobanAuthorizedInvocation): number =>
+    1 + node.subInvocations.reduce((n, sub) => n + count(sub), 0);
+  return Array.from({ length: count(entry.rootInvocation) }, () => ADMIN_RULE_ID);
+}
+
+/**
+ * What the owner of an account signs with a passkey to make `call` and pay back `fee` of
+ * `feeToken` to `collector`, through the fee forwarder (contracts/fee-forwarder): one entry, one
+ * challenge, one approval. A fee of zero pays nothing back.
+ */
+export function passkeyForwardAuthorization(params: {
+  account: string;
+  forwarder: string;
+  feeToken: string;
+  fee: bigint;
+  collector: string;
+  call: ContractCall;
+  expirationLedger: number;
+  networkPassphrase: string;
+}): { entry: xdr.SorobanAuthorizationEntry; challenge: Uint8Array } {
+  const forward = forwardCall(params);
+  const node = (call: ContractCall, sub: xdr.SorobanAuthorizedInvocation[] = []) => {
+    const func = hostFunction(call);
+    if (func.type !== 'hostFunctionTypeInvokeContract') throw new Error('unreachable');
+    return new xdr.SorobanAuthorizedInvocation({
+      function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+        func.invokeContract,
+      ),
+      subInvocations: sub,
+    });
+  };
+  // What the forwarder calls, in the order that it calls them: the fee, then the call.
+  const children = [
+    ...(params.fee > 0n
+      ? [
+          node({
+            contract: params.feeToken,
+            method: 'transfer',
+            args: [
+              new Address(params.account).toScVal(),
+              new Address(params.collector).toScVal(),
+              nativeToScVal(params.fee, { type: 'i128' }),
+            ],
+          }),
+        ]
+      : []),
+    node(params.call),
+  ];
+  const unsigned = unsignedAuthEntry({
+    account: params.account,
+    call: forward,
+    nonce: randomNonce(),
+    expirationLedger: params.expirationLedger,
+  });
+  const entry = new xdr.SorobanAuthorizationEntry({
+    credentials: unsigned.credentials,
+    rootInvocation: node(forward, children),
+  });
+  return {
+    entry,
+    challenge: authEntryDigest(entry, ownerRules(entry), params.networkPassphrase),
+  };
+}
+
+/** The forwarder's call: pay `fee` back, and make `call`. */
+export function forwardCall(params: {
+  account: string;
+  forwarder: string;
+  feeToken: string;
+  fee: bigint;
+  collector: string;
+  call: ContractCall;
+}): ContractCall {
+  return {
+    contract: params.forwarder,
+    method: 'forward',
+    args: [
+      new Address(params.account).toScVal(),
+      new Address(params.feeToken).toScVal(),
+      nativeToScVal(params.fee, { type: 'i128' }),
+      new Address(params.collector).toScVal(),
+      new Address(params.call.contract).toScVal(),
+      xdr.ScVal.scvSymbol(params.call.method),
+      xdr.ScVal.scvVec(params.call.args),
+    ],
+  };
+}
+
+/** Stroops that a passkey's signature adds to a call, beyond what simulating it says. */
+const PASSKEY_ALLOWANCE = 150_000n;
+/** Stroops that paying the fee back adds, when the account has nothing yet to simulate it with. */
+const TRANSFER_ALLOWANCE = 100_000n;
+/** What the network takes for including a transaction, on top of its resources. */
+const INCLUSION_FEE = 10_000n;
+
+/**
+ * The network fee of a forwarded call, as its owner pays it back: what simulating it says, with
+ * the checking of a passkey's signature and some headroom. (A passkey payment came to about 0.026
+ * XLM on Testnet, end of 2026.) What it really costs, whoever submits it pays. An account that has
+ * no XLM yet cannot even simulate paying it back: then that is reckoned rather than simulated.
+ */
+export async function forwardFee(
+  rpc: RpcClient,
+  networkPassphrase: string,
+  params: {
+    account: string;
+    forwarder: string;
+    feeToken: string;
+    collector: string;
+    call: ContractCall;
+    /** Whether the account has some of `feeToken` to simulate paying it back with. */
+    canPay: boolean;
+  },
+): Promise<bigint> {
+  const simulated = parseSimulation(
+    await rpc.simulateTransaction(
+      simulationTransaction(
+        hostFunction(forwardCall({ ...params, fee: params.canPay ? 1n : 0n })),
+        [],
+        networkPassphrase,
+      ).toXDR(),
+      'record',
+    ),
+  );
+  const resources =
+    BigInt(simulated.transactionData.resourceFee.toString()) +
+    (params.canPay ? 0n : TRANSFER_ALLOWANCE);
+  return ((resources + PASSKEY_ALLOWANCE) * 13n) / 10n + INCLUSION_FEE;
 }
 
 /**
@@ -254,6 +395,8 @@ export async function prepareWalletTransaction(params: {
   call: ContractCall;
   /** How many ledgers from now it can be applied for. */
   ledgers: number;
+  /** The account pays its fee itself, rather than whoever sponsors it in a fee bump. */
+  paysOwnFee?: boolean;
 }): Promise<{ transaction: Transaction; expirationLedger: number }> {
   const { rpc, networkPassphrase, account } = params;
   if (!StrKey.isValidEd25519PublicKey(account)) throw new Error(`${account} is not a G... account`);
@@ -268,8 +411,8 @@ export async function prepareWalletTransaction(params: {
   const expirationLedger = latestLedger + params.ledgers;
   const build = (auth: xdr.SorobanAuthorizationEntry[], sorobanData?: xdr.SorobanTransactionData) =>
     new TransactionBuilder(new Account(account, sequence), {
-      // (Its own fee is never charged: the sponsor's fee bump pays.)
-      fee: '100',
+      // (Unless it pays its own fee, its fee is never charged: the sponsor's fee bump pays.)
+      fee: params.paysOwnFee ? '10000' : '100',
       networkPassphrase,
       ...(sorobanData && { sorobanData }),
       ledgerbounds: { minLedger: 0, maxLedger: expirationLedger },

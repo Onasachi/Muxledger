@@ -10,6 +10,7 @@ review so far; its findings are fixed and each has a test.
 | `threshold-policy`  | OpenZeppelin's `simple_threshold`, for the admins. Shared.                                                                     |
 | `ed25519-verifier`  | OpenZeppelin's ed25519 verifier. Shared.                                                                                       |
 | `webauthn-verifier` | OpenZeppelin's WebAuthn verifier, for passkeys: only signatures made on the domain that a signer names. Shared.                |
+| `fee-forwarder`     | Makes a call that an account approved and pays its network fee back, with one approval. Stateless, no admin. Shared.           |
 
 ## An account that only its owner controls
 

@@ -6,6 +6,7 @@ members = [
   "threshold-policy",
   "ed25519-verifier",
   "webauthn-verifier",
+  "fee-forwarder",
 ]
 
 [workspace.package]

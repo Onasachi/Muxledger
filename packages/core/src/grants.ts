@@ -89,6 +89,7 @@ const CHANGE = [
   'passkeys',
   'signing_requests',
   'account_watch',
+  'network_fees',
 ];
 /** Bounded, so old rows have to go. */
 const PRUNE = ['unlisted_tokens', 'ignored_events'] as const;
@@ -164,6 +165,8 @@ const GRANTS: Record<Role, string[]> = {
     // waits. What they do is for the signing service to see through.
     'SELECT ON customer_accounts, passkeys, signing_requests, account_deposits',
     'SELECT (tenant_id, public_key, created_at) ON fee_accounts',
+    // Whether the business pays its customers' network fees, or they do: the business's choice.
+    'SELECT, INSERT (tenant_id, paid_by), UPDATE (paid_by) ON network_fees',
     'INSERT (tenant_id, external_ref) ON customer_accounts',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, asset_id, amount, destination, ' +
       'return_url, expires_at) ON signing_requests',
@@ -270,8 +273,9 @@ const GRANTS: Record<Role, string[]> = {
     'INSERT (tenant_id, customer_account_id, credential_id, public_key, key_data) ON passkeys',
     'UPDATE (signer_since) ON passkeys',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, expires_at) ON signing_requests',
-    'UPDATE (status, passkey_id, challenge, entry, expiration_ledger, tx_hash, error) ' +
-      'ON signing_requests',
+    'UPDATE (status, passkey_id, challenge, entry, expiration_ledger, tx_hash, error, ' +
+      'network_fee) ON signing_requests',
+    'SELECT ON network_fees',
     ...insert('outbox'),
     'SELECT (event_id) ON outbox',
     // The fee accounts of businesses: made here, sealed, and opened to pay their customers' fees.

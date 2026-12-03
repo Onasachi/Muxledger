@@ -206,6 +206,8 @@ export interface ContractArtifacts {
   ed25519Verifier: Uint8Array;
   /** Passkeys, as signers of the accounts that their owners alone control. */
   webAuthnVerifier: Uint8Array;
+  /** For owners who pay the network fees of what they approve. */
+  feeForwarder: Uint8Array;
 }
 
 export interface SharedContracts {
@@ -213,6 +215,7 @@ export interface SharedContracts {
   thresholdPolicy: string;
   payoutPolicy: string;
   webAuthnVerifier: string;
+  feeForwarder: string;
 }
 
 /** Deploys the stateless contracts that all pooled accounts can share. */
@@ -230,6 +233,7 @@ export async function deploySharedContracts(
     thresholdPolicy: await deploy(wasm.thresholdPolicy),
     payoutPolicy: await deploy(wasm.payoutPolicy),
     webAuthnVerifier: await deploy(wasm.webAuthnVerifier),
+    feeForwarder: await deploy(wasm.feeForwarder),
   };
 }
 
