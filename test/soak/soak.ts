@@ -193,6 +193,7 @@ async function main() {
     payoutPolicy: artifact('payout_policy'),
     thresholdPolicy: artifact('threshold_policy'),
     ed25519Verifier: artifact('ed25519_verifier'),
+    webAuthnVerifier: artifact('webauthn_verifier'),
   };
   const shared = await deploySharedContracts(ctx, wasm);
   const operator = Keypair.random();

@@ -3,12 +3,23 @@
 Four small contracts on OpenZeppelin `stellar-accounts`. **Not audited.** One internal adversarial
 review so far; its findings are fixed and each has a test.
 
-| Contract           | What                                                                                                                           |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `pooled-account`   | One per business. Holds every customer's money.                                                                                |
-| `payout-policy`    | On-chain limits of the operator key. Shared, no admin, not upgradable, stateless apart from what is keyed by account and rule. |
-| `threshold-policy` | OpenZeppelin's `simple_threshold`, for the admins. Shared.                                                                     |
-| `ed25519-verifier` | OpenZeppelin's ed25519 verifier. Shared.                                                                                       |
+| Contract            | What                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `pooled-account`    | One per business. Holds every customer's money. Also an end user's own account: then only their passkeys sign.                 |
+| `payout-policy`     | On-chain limits of the operator key. Shared, no admin, not upgradable, stateless apart from what is keyed by account and rule. |
+| `threshold-policy`  | OpenZeppelin's `simple_threshold`, for the admins. Shared.                                                                     |
+| `ed25519-verifier`  | OpenZeppelin's ed25519 verifier. Shared.                                                                                       |
+| `webauthn-verifier` | OpenZeppelin's WebAuthn verifier, for passkeys: only signatures made on the domain that a signer names. Shared.                |
+
+## An account that only its owner controls
+
+The same contract, deployed with the owner's passkeys as its admins (any one of them signs), and
+no operator, no payout rule and no guardian: whoever deploys it, or pays its fees, has no say over
+it. A passkey signer's key is its public key, the SHA-256 of the signing page's domain, and its
+credential ID; `webauthn-verifier` refuses a signature that the passkey made for any other domain,
+so no other website can have the owner sign. The owner adds a backup device with `add_signer`.
+Tested in `pooled-account/src/test/self_custody.rs`, and on Testnet in
+`test/integration/self-custody.test.ts`.
 
 ## Rules of a pooled account
 

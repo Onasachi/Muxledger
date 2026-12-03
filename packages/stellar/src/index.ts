@@ -9,6 +9,7 @@ export * from './ledger-source.js';
 export * from './payment.js';
 export * from './retry.js';
 export * from './rpc.js';
+export * from './self-custody.js';
 export * from './signer/aws-kms.js';
 export * from './signer/local.js';
 export * from './signer/types.js';

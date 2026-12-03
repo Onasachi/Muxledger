@@ -49,6 +49,7 @@ export const artifacts = (): ContractArtifacts => ({
   payoutPolicy: artifact('payout_policy'),
   thresholdPolicy: artifact('threshold_policy'),
   ed25519Verifier: artifact('ed25519_verifier'),
+  webAuthnVerifier: artifact('webauthn_verifier'),
 });
 
 /** A disposable corner of the local network: funded accounts, an asset, a pool. */

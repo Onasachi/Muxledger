@@ -49,6 +49,7 @@ export function artifacts(): ContractArtifacts {
     payoutPolicy: load('payout_policy'),
     thresholdPolicy: load('threshold_policy'),
     ed25519Verifier: load('ed25519_verifier'),
+    webAuthnVerifier: load('webauthn_verifier'),
   };
 }
 

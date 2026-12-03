@@ -1,6 +1,7 @@
 extern crate std;
 
 mod guards;
+mod self_custody;
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use muxledger_ed25519_verifier::Ed25519Verifier;
