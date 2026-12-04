@@ -1,10 +1,12 @@
 # Changes
 
-## Unreleased
+## 0.1.0-beta.3 (4 December 2026)
 
-- `Account.deposit_address`: the address to give the customer, their account with their number at the business:
-  `W...` for a passkey account, `M...` for a wallet. `null` until the account is made. What is paid there arrives in
-  their account, and the deposit's `to_muxed_id` is the number.
+The address to give each customer: their account, with their number at your business.
+
+- `Account.deposit_address`, also in `account.ready`: `W...` for a passkey account, `M...` for a wallet. `null` until
+  the account is made. What is paid there arrives in the customer's own account, and the deposit's `to_muxed_id` is
+  the number.
 - `Account.muxed_id`: that number, given when the account is asked for, and never changed.
 
 ## 0.1.0-beta.2 (3 December 2026)

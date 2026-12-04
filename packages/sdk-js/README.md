@@ -28,6 +28,9 @@ const { account, set_up } = await mux.accounts.create(
 );
 set_up.url; // send your customer here: they make it with a passkey, or connect their wallet
 
+// Once they have made it (or on the webhook account.ready): where they are paid.
+(await mux.accounts.get(account.account_id)).deposit_address; // W... for a passkey account, M... for a wallet
+
 await mux.accounts.balances(account.account_id); // [{ asset, balance, ... }], read from the network
 
 const payment = await mux.payments.create(

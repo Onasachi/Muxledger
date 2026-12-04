@@ -1,6 +1,6 @@
 {
   "name": "@muxledger/sdk",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "Typed client for MuxLedger: deposit addresses, balances, transfers, payouts and webhooks.",
   "keywords": [
     "muxledger",
