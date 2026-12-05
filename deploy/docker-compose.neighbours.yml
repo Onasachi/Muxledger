@@ -1,0 +1,18 @@
+# Other apps on the same server, which the proxy serves as well, each from a site of its own in
+# deploy/sites. They join the network `neighbours`, which only the proxy is on with them. The
+# proxy's address there is fixed, so that an app can believe the proxy, and nobody else, about who
+# is asking. See docs/vps.md.
+#
+#   docker network create --internal --subnet 10.89.0.0/24 neighbours   # once
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.proxy.yml \
+#     -f deploy/docker-compose.neighbours.yml --profile pay up -d
+services:
+  proxy:
+    networks:
+      neighbours:
+        ipv4_address: ${NEIGHBOURS_PROXY_IP:-10.89.0.2}
+
+networks:
+  neighbours:
+    external: true
+    name: ${NEIGHBOURS_NETWORK:-neighbours}

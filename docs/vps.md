@@ -125,3 +125,31 @@ docker save muxledger muxledger-dashboard | gzip | ssh <server> 'gunzip | docker
 
 and there `git pull && mux up -d --no-build`. `SERVICE_MEMORY=256m` is enough for each service, with 2 GB of swap for
 when all of them start at once.
+
+## Another app on the same server
+
+The proxy can serve another app of yours as well, from a site of its own, while the app and MuxLedger's services cannot
+reach each other. The app's container joins the network `neighbours`, which only the proxy is on with it, at the fixed
+address `10.89.0.2`:
+
+```sh
+docker network create --internal --subnet 10.89.0.0/24 neighbours
+```
+
+`mux` takes `-f deploy/docker-compose.neighbours.yml` too, and the app's site goes in `deploy/sites`, for example
+`deploy/sites/app.caddy`:
+
+```
+app.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	header -Server
+	reverse_proxy app:8080
+}
+```
+
+```sh
+mux up -d --no-build --force-recreate proxy
+```
+
+The proxy tells the app who is asking (`X-Forwarded-For`); the app believes that from `10.89.0.2` only. It reaches the
+internet by a network of its own, as `neighbours` has no way out, and its backups and its memory limit are its own.
