@@ -8,7 +8,7 @@
       "source": "./",
       "description": "Teaches Claude to build and review integrations with @muxledger/sdk and the MuxLedger API: accounts that customers hold, payments they approve, deposits, network fees, webhooks.",
       "license": "MIT",
-      "homepage": "https://bitbucket.org/crackedstudios/muxledger/src/main/docs/agent-skills.md"
+      "homepage": "https://github.com/Onasachi/Muxledger/blob/main/docs/agent-skills.md"
     }
   ]
 }

@@ -139,7 +139,7 @@ npm install @muxledger/sdk@beta
 With an AI coding agent, give it the [MuxLedger skill](agent-skills.md); in Claude Code:
 
 ```text
-/plugin install muxledger --marketplace https://bitbucket.org/crackedstudios/muxledger.git
+/plugin install muxledger --marketplace https://github.com/Onasachi/Muxledger.git
 ```
 
 ### B1. Connect

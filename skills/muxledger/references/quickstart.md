@@ -4,7 +4,7 @@
 
 > **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
 > A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
-> [What changed](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md).
+> [What changed](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md).
 
 From nothing to a deposit, a transfer and a payout on Testnet, with the TypeScript SDK. About ten minutes.
 
@@ -13,7 +13,7 @@ From nothing to a deposit, a transfer and a payout on Testnet, with the TypeScri
 - **Node 22 or later.** (Deno and Bun work as well.)
 - **A MuxLedger API on Testnet**: its URL, and an API key with the scopes `read`, `write` and `withdraw`, for a
   business that accepts XLM. If somebody runs MuxLedger for you, ask them. If you run it yourself,
-  [Self-hosting](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/self-hosting.md) or [On one server](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/vps.md) sets it up, and these two commands give you the rest:
+  [Self-hosting](https://github.com/Onasachi/Muxledger/blob/main/docs/self-hosting.md) or [On one server](https://github.com/Onasachi/Muxledger/blob/main/docs/vps.md) sets it up, and these two commands give you the rest:
 
   ```sh
   muxledger asset add <business> native
@@ -21,7 +21,7 @@ From nothing to a deposit, a transfer and a payout on Testnet, with the TypeScri
   ```
 
   Where the server offers sign-in with a wallet, you make the business and the key yourself, in its dashboard:
-  [Your own business](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/guides/your-own-business.md).
+  [Your own business](https://github.com/Onasachi/Muxledger/blob/main/docs/guides/your-own-business.md).
 
 - **A Testnet wallet that can send to a `W...` address**: Varial (called Freighter until October 2026), 5.52.0 or later,
   switched to Testnet and funded with Friendbot. [Wallets](wallets.md) lists what else is known to work.
@@ -186,7 +186,7 @@ dashboard as _pending_, with no tries.
 On your own machine, with Docker, a whole MuxLedger with a private Stellar network and some data in it:
 
 ```sh
-git clone https://bitbucket.org/crackedstudios/muxledger.git && cd muxledger
+git clone https://github.com/Onasachi/Muxledger.git && cd muxledger
 pnpm install && pnpm build:ts
 pnpm dev:up     # Postgres, Vault, and a Stellar network on Protocol 30
 pnpm demo       # a business with customers and payments; prints the API's URL and a key
@@ -198,6 +198,6 @@ deposits and payouts are made by the demo itself: look at them in the dashboard,
 
 ## Next
 
-- [Guides](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/guides/README.md): customers, deposits, transfers, payouts, webhooks, errors.
+- [Guides](https://github.com/Onasachi/Muxledger/blob/main/docs/guides/README.md): customers, deposits, transfers, payouts, webhooks, errors.
 - [Going live](going-live.md): what to check before real money.
 - [SDK](sdk.md): every method.

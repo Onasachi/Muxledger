@@ -3,7 +3,7 @@
 # API
 
 JSON over HTTP. The machine-readable description is at `GET /openapi.json`. A typed client is
-in [`packages/sdk-js`](https://bitbucket.org/crackedstudios/muxledger/src/main/packages/sdk-js/README.md).
+in [`packages/sdk-js`](https://github.com/Onasachi/Muxledger/blob/main/packages/sdk-js/README.md).
 
 ## Conventions
 

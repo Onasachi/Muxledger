@@ -1,6 +1,6 @@
 # @muxledger/sdk
 
-Client for the API of [MuxLedger](https://bitbucket.org/crackedstudios/muxledger): Stellar accounts that the customers
+Client for the API of [MuxLedger](https://github.com/Onasachi/Muxledger): Stellar accounts that the customers
 of your app hold themselves, and payments that they approve.
 
 > **Beta, for Testnet.** MuxLedger has not been audited, and this may still change. Do not use it with money that
@@ -44,7 +44,7 @@ await mux.payments.waitFor(payment.payment_id); // or listen for webhooks
 
 Only your customers can move what is in their accounts. A business with a pooled account, made before December 2026,
 also has `mux.customers`, `mux.transfers` and `mux.withdrawals`
-([pooled accounts](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md)).
+([pooled accounts](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md)).
 
 Amounts are integers in the smallest unit: `bigint` or a string of digits going in, strings coming
 out. Never numbers.

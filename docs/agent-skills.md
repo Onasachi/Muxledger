@@ -12,18 +12,18 @@ The skill is a folder in this repository, [`skills/muxledger`](../skills/muxledg
 **Claude Code**, as a plugin, in a session:
 
 ```text
-/plugin marketplace add https://bitbucket.org/crackedstudios/muxledger.git
+/plugin marketplace add https://github.com/Onasachi/Muxledger.git
 /plugin install muxledger@muxledger
 ```
 
-From a shell: `claude plugin marketplace add https://bitbucket.org/crackedstudios/muxledger.git`, then
+From a shell: `claude plugin marketplace add https://github.com/Onasachi/Muxledger.git`, then
 `claude plugin install muxledger@muxledger --scope user`. Recent versions do both in one step:
-`/plugin install muxledger --marketplace https://bitbucket.org/crackedstudios/muxledger.git`.
+`/plugin install muxledger --marketplace https://github.com/Onasachi/Muxledger.git`.
 
 **Any agent**, with the [`skills`](https://github.com/vercel-labs/skills) command line:
 
 ```sh
-REPO=https://bitbucket.org/crackedstudios/muxledger.git
+REPO=https://github.com/Onasachi/Muxledger.git
 npx skills add $REPO --skill muxledger              # in this project, for the agents it finds
 npx skills add $REPO --skill muxledger -g -a codex  # in all projects, for Codex
 ```

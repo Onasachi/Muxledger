@@ -4,7 +4,7 @@
 
 > **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
 > A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
-> [What changed](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md).
+> [What changed](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md).
 
 ```
                  Business backend                        Dashboard, pay page
@@ -239,7 +239,7 @@ hours. One tenant's dead endpoint does not hold up another's.
 
 ## On-chain
 
-Four small contracts, described in [contracts/README.md](https://bitbucket.org/crackedstudios/muxledger/src/main/contracts/README.md). The operator
+Four small contracts, described in [contracts/README.md](https://github.com/Onasachi/Muxledger/blob/main/contracts/README.md). The operator
 key can do exactly one thing: `transfer` a listed token out of the pool, up to a limit per
 transfer and a limit per rolling window, optionally to listed destinations only. Limits are
 checked by the chain, so they hold when the server does not.

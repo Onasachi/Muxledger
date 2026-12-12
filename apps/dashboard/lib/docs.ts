@@ -7,7 +7,7 @@ import 'server-only';
 export function docsUrl(page: string): string {
   const site = process.env['DASHBOARD_DOCS_URL']?.replace(/\/+$/, '');
   if (site) return `${site}/${page === 'README' ? '' : page}`;
-  return `https://bitbucket.org/crackedstudios/muxledger/src/main/docs/${page}.md`;
+  return `https://github.com/Onasachi/Muxledger/blob/main/docs/${page}.md`;
 }
 
 /** Where developers call the API, as the internet sees it, if this dashboard was told. */

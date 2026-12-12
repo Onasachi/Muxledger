@@ -4,7 +4,7 @@
 
 > **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
 > A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
-> [What changed](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md).
+> [What changed](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md).
 
 A payout (a _withdrawal_ in the API) sends money from a customer's balance to any Stellar address. It is the one thing
 in MuxLedger that moves money out of the pool, so it is the one to protect.

@@ -4,7 +4,7 @@
 
 > **Pooled accounts, retired.** This page is for a business with a pooled account, made before December 2026.
 > A business made now has none: its customers hold their own accounts ([Accounts customers hold](self-custody.md)).
-> [What changed](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md).
+> [What changed](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md).
 
 Protocol 30 went live on Mainnet on 23 November 2026. Support is young: ask your customers'
 wallets, and expect this list to be out of date.

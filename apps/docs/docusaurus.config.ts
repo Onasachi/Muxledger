@@ -3,7 +3,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 import type { Config } from '@docusaurus/types';
 import type { PrismTheme } from 'prism-react-renderer';
 
-const REPOSITORY = 'https://bitbucket.org/crackedstudios/muxledger';
+const REPOSITORY = 'https://github.com/Onasachi/Muxledger';
 
 /** Code on Pine, in the brand's greens and greys (every colour at least 4.9:1 on Pine). */
 const pine: PrismTheme = {
@@ -40,7 +40,7 @@ interface MarkdownNode {
 
 /**
  * The pages live in the repository's docs/ folder and link to other files of it, such as
- * ../contracts/README.md. On the site, those links go to the file on Bitbucket.
+ * ../contracts/README.md. On the site, those links go to the file on GitHub.
  */
 function repositoryLinks() {
   return (tree: MarkdownNode, file: { path?: string }) => {
@@ -55,7 +55,7 @@ function repositoryLinks() {
         const absolute = path.resolve(from, decodeURI(target));
         if (!absolute.startsWith(DOCS + path.sep)) {
           const relative = path.relative(ROOT, absolute).split(path.sep).join('/');
-          node.url = `${REPOSITORY}/src/main/${relative}${hash ? `#${hash}` : ''}`;
+          node.url = `${REPOSITORY}/blob/main/${relative}${hash ? `#${hash}` : ''}`;
         }
       }
       node.children?.forEach(visit);
@@ -88,7 +88,7 @@ const config: Config = {
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
   markdown: {
-    // The pages are plain Markdown, so that they read the same on Bitbucket.
+    // The pages are plain Markdown, so that they read the same on GitHub.
     format: 'detect',
     hooks: {
       onBrokenMarkdownLinks: 'throw',
@@ -112,7 +112,7 @@ const config: Config = {
           routeBasePath: 'docs',
           sidebarPath: './sidebars.ts',
           exclude: ['images/**'],
-          editUrl: ({ docPath }) => `${REPOSITORY}/src/main/docs/${docPath}`,
+          editUrl: ({ docPath }) => `${REPOSITORY}/edit/main/docs/${docPath}`,
           showLastUpdateTime: true,
           // Before Docusaurus resolves links between pages, which would call these broken.
           beforeDefaultRemarkPlugins: [repositoryLinks],
@@ -172,7 +172,7 @@ const config: Config = {
         { to: '/docs/sdk', label: 'SDK', position: 'left', activeBaseRegex: '^/docs/sdk$' },
         { to: '/docs/api', label: 'API', position: 'left', activeBaseRegex: '^/docs/api$' },
         { href: NPM, label: 'npm', position: 'right' },
-        { href: REPOSITORY, label: 'Bitbucket', position: 'right' },
+        { href: REPOSITORY, label: 'GitHub', position: 'right' },
       ],
     },
     footer: {
@@ -205,7 +205,7 @@ const config: Config = {
         {
           title: 'Code',
           items: [
-            { label: 'Bitbucket', href: REPOSITORY },
+            { label: 'GitHub', href: REPOSITORY },
             { label: '@muxledger/sdk on npm', href: NPM },
             { label: 'Contributing', to: '/docs/contributing' },
           ],

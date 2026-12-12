@@ -29,7 +29,7 @@ its fees. Their passkeys, or their wallet, never give a key to anybody.
 | The database                                                    | Customer references, and account addresses, which are public anyway                                                                                                                                                                                                                                                                                                                                                       | No key of any account is in it; links are kept as hashes                                                                                      |
 
 So customers trust whoever runs the signing page with one thing: that it shows them what they sign. The rest of this
-page is of pooled accounts, which are retired ([Pooled accounts](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md)).
+page is of pooled accounts, which are retired ([Pooled accounts](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md)).
 
 ## Who holds what
 
@@ -113,7 +113,7 @@ Described in [architecture.md](architecture.md). What matters for security:
   to the on-chain limits, and whoever has any role can fill the disk.) The rules go by who has connected, so
   services connect as these roles, not as members of them. Give nobody else a writing one. What somebody leaves
   behind who had one, the runbook takes back: see
-  [operations.md](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/operations.md#somebody-had-one-of-the-services).
+  [operations.md](https://github.com/Onasachi/Muxledger/blob/main/docs/operations.md#somebody-had-one-of-the-services).
 - **Reconciliation sees the chain.** It proves that the pool holds what all customers together should
   own, and that every deposit was for the customer who was credited. What happens between customers, the
   chain does not know: transfers and assignments are as right as whoever asked for them.
@@ -137,7 +137,7 @@ Described in [architecture.md](architecture.md). What matters for security:
    `RECONCILE_BACKFILL_RPC_URL` at another one than `BACKFILL_RPC_URL`, if there is one.
 6. TLS in front of the API and the dashboard. Neither is reachable from the internet unless it
    must be; the dashboard is behind a VPN or an access proxy. Only `/pay` is for strangers.
-7. Alerts from [operations.md](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/operations.md), delivered to somebody who is awake.
+7. Alerts from [operations.md](https://github.com/Onasachi/Muxledger/blob/main/docs/operations.md), delivered to somebody who is awake.
 8. Backups, and one restore that was actually tried.
 9. A soak on Testnet (`pnpm soak`), then a pilot with limits that would not hurt.
 10. For accounts that customers hold: the signing page's checks in the audit (`checkPasskeyApproval` and
@@ -146,7 +146,7 @@ Described in [architecture.md](architecture.md). What matters for security:
 
 ## How this was tested
 
-See [testing.md](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/testing.md). In particular: a thief lands a customer's signed payout first, or lets
+See [testing.md](https://github.com/Onasachi/Muxledger/blob/main/docs/testing.md). In particular: a thief lands a customer's signed payout first, or lets
 another authorization ride along with it; a worker dies between signing and sending; answers get lost;
 the RPC drops, repeats, hides or invents events, gives deposits to somebody else, makes up events that
 cancel out, names somebody else's payout, and hides a lost payout behind a lost deposit; somebody takes over a

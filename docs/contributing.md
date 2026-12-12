@@ -1,6 +1,6 @@
 # Contributing
 
-MuxLedger is open: the code is on [Bitbucket](https://bitbucket.org/crackedstudios/muxledger), under the
+MuxLedger is open: the code is on [GitHub](https://github.com/Onasachi/Muxledger), under the
 [MIT licence](../LICENSE) (but for `packages/stellar` and `packages/ingestor`, which are Apache-2.0). Improvements to the
 SDK, the docs and the tests are welcome.
 
@@ -9,7 +9,7 @@ SDK, the docs and the tests are welcome.
 Node 24 (22.12 or later works), and pnpm, which Corepack provides:
 
 ```sh
-git clone https://bitbucket.org/crackedstudios/muxledger.git && cd muxledger
+git clone https://github.com/Onasachi/Muxledger.git && cd muxledger
 corepack enable
 pnpm install
 pnpm build:ts
@@ -55,11 +55,11 @@ pnpm --filter @muxledger/docs build     # fails on a broken link
 
 A new page goes into `apps/docs/sidebars.ts`; its first heading is its title. Some pages are also copied into the
 [agent skill](agent-skills.md): after changing one, run `pnpm --filter @muxledger/docs skill`, or the docs do not build. Keep the pages plain Markdown (no front
-matter, no MDX), so that they read the same on Bitbucket, and link to other pages by their file name.
+matter, no MDX), so that they read the same on GitHub, and link to other pages by their file name.
 
 ## Send a change
 
-Fork the repository on Bitbucket, make the change on a branch, and open a pull request against `main`. Say what it
+Fork the repository on GitHub, make the change on a branch, and open a pull request against `main`. Say what it
 changes and how you tested it. `pnpm lint`, `pnpm typecheck` and the tests have to pass.
 
 **Security problems** are not for pull requests or public issues: report them in private, as [Security](security.md)

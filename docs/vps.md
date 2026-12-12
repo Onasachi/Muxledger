@@ -21,7 +21,7 @@ without one, `<address with dashes>.sslip.io` does (`203-0-113-7.sslip.io` for 2
 ## MuxLedger
 
 ```sh
-git clone https://bitbucket.org/crackedstudios/muxledger.git /opt/muxledger && cd /opt/muxledger
+git clone https://github.com/Onasachi/Muxledger.git /opt/muxledger && cd /opt/muxledger
 sh deploy/setup.sh                            # writes deploy/.env with fresh secrets, mode 600
 ```
 

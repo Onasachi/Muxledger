@@ -10,8 +10,8 @@ runtimes. Keep it on your server: the API key can move money.
 npm install @muxledger/sdk@beta
 ```
 
-The source is in [`packages/sdk-js`](https://bitbucket.org/crackedstudios/muxledger/src/main/packages/sdk-js/README.md); changes are listed in its
-[changelog](https://bitbucket.org/crackedstudios/muxledger/src/main/packages/sdk-js/CHANGELOG.md).
+The source is in [`packages/sdk-js`](https://github.com/Onasachi/Muxledger/blob/main/packages/sdk-js/README.md); changes are listed in its
+[changelog](https://github.com/Onasachi/Muxledger/blob/main/packages/sdk-js/CHANGELOG.md).
 
 ## The client
 

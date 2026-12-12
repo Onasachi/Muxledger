@@ -24,7 +24,7 @@ change tables nor switch off triggers, and the owner's password is not in its en
 
 ## Making it
 
-1. A Render account, with a way to pay. Connect Bitbucket (or wherever your copy of this repository is).
+1. A Render account, with a way to pay. Connect GitHub (or wherever your copy of this repository is).
 2. **New → Blueprint**, this repository, branch `main`, **Deploy Blueprint**. Render asks for nothing: what is
    secret here, it makes up itself.
 3. Set the Blueprint's **Auto Sync** to off, if nobody who pushes should change what runs.

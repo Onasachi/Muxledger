@@ -7,7 +7,7 @@ signing page, with a passkey or with their own Stellar wallet. Nobody else can m
 MuxLedger, and not whoever pays its fees. You ask; they approve.
 
 This is how a business made now works: it has no pooled account. A business that has one, made before December 2026,
-keeps it, and can offer these accounts to its customers as well ([Pooled accounts](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/pooled.md)). Test networks only,
+keeps it, and can offer these accounts to its customers as well ([Pooled accounts](https://github.com/Onasachi/Muxledger/blob/main/docs/pooled.md)). Test networks only,
 for now.
 
 ## Who holds which key

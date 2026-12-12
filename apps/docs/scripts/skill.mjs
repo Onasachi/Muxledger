@@ -11,7 +11,7 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '../../..');
 const DOCS = path.join(ROOT, 'docs');
 const OUT = path.join(ROOT, 'skills/muxledger/references');
-const REPOSITORY = 'https://bitbucket.org/crackedstudios/muxledger/src/main/';
+const REPOSITORY = 'https://github.com/Onasachi/Muxledger/blob/main/';
 
 /** Page in docs/ → file in references/. */
 const PAGES = {
@@ -31,7 +31,7 @@ const PAGES = {
   'security.md': 'security.md',
 };
 
-/** Links to other copied pages stay relative; everything else goes to Bitbucket. */
+/** Links to other copied pages stay relative; everything else goes to GitHub. */
 function relink(text, page) {
   const from = path.dirname(path.join(DOCS, page));
   const lines = text.split('\n');

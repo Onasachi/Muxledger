@@ -5,7 +5,7 @@ license: MIT
 compatibility: Running code needs a MuxLedger API (its URL and an API key) with a signing page. The SDK runs on Node 22 or later, Deno, Bun and edge runtimes.
 metadata:
   sdk: "@muxledger/sdk@0.1.0-beta.3"
-  docs: "https://bitbucket.org/crackedstudios/muxledger/src/main/docs/README.md"
+  docs: "https://github.com/Onasachi/Muxledger/blob/main/docs/README.md"
 ---
 
 # MuxLedger
@@ -210,4 +210,4 @@ Open the file that matches the task; each is a page of the MuxLedger docs.
 | [references/architecture.md](references/architecture.md)             | Pooled accounts: how they work inside                            |
 
 Running MuxLedger itself (servers, keys, the command line) is in the
-[self-hosting docs](https://bitbucket.org/crackedstudios/muxledger/src/main/docs/self-hosting.md).
+[self-hosting docs](https://github.com/Onasachi/Muxledger/blob/main/docs/self-hosting.md).

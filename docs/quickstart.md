@@ -184,7 +184,7 @@ dashboard as _pending_, with no tries.
 On your own machine, with Docker, a whole MuxLedger with a private Stellar network and some data in it:
 
 ```sh
-git clone https://bitbucket.org/crackedstudios/muxledger.git && cd muxledger
+git clone https://github.com/Onasachi/Muxledger.git && cd muxledger
 pnpm install && pnpm build:ts
 pnpm dev:up     # Postgres, Vault, and a Stellar network on Protocol 30
 pnpm demo       # a business with customers and payments; prints the API's URL and a key
