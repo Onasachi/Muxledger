@@ -1,5 +1,9 @@
 # Changes
 
+## 0.1.0-beta.4 (12 December 2026)
+
+The code is on GitHub now: the package links to https://github.com/Onasachi/Muxledger. No change to the code.
+
 ## 0.1.0-beta.3 (4 December 2026)
 
 The address to give each customer: their account, with their number at your business.

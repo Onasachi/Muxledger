@@ -4,7 +4,7 @@ description: Build and review code that uses MuxLedger through @muxledger/sdk or
 license: MIT
 compatibility: Running code needs a MuxLedger API (its URL and an API key) with a signing page. The SDK runs on Node 22 or later, Deno, Bun and edge runtimes.
 metadata:
-  sdk: "@muxledger/sdk@0.1.0-beta.3"
+  sdk: "@muxledger/sdk@0.1.0-beta.4"
   docs: "https://github.com/Onasachi/Muxledger/blob/main/docs/README.md"
 ---
 
