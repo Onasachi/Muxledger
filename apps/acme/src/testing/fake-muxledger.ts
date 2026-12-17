@@ -164,6 +164,23 @@ export class FakeMuxLedger {
         },
       };
     }
+    if (kind === 'assets' && method === 'GET') {
+      const zero = { customers: '0', suspense: '0', fees: '0', held: '0', pool: '0' };
+      return {
+        status: 200,
+        body: {
+          data: ASSETS.map((asset, i) => ({
+            asset_id: `a${i}`,
+            asset,
+            asset_contract: `C${asset.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
+            issuer: asset === 'native' ? null : USDC_ISSUER,
+            decimals: 7,
+            enabled: true,
+            totals: zero,
+          })),
+        },
+      };
+    }
     if (kind === 'accounts' && method === 'POST' && !id) {
       const ref = body['external_ref']!;
       if (this.byRef(ref)) return refuse(409, 'account_exists');
@@ -274,7 +291,13 @@ export class FakeMuxLedger {
     ref: string,
     asset: string,
     amount: bigint,
-    options: { from?: string | null; toTheirAddress?: boolean; txHash?: string } = {},
+    options: {
+      from?: string | null;
+      toTheirAddress?: boolean;
+      /** Paid at the account with this number: a W... address that is not theirs. */
+      toMuxedId?: bigint;
+      txHash?: string;
+    } = {},
   ): WebhookEvent {
     const account = this.byRef(ref);
     account.balances.set(asset, (account.balances.get(asset) ?? 0n) + amount);
@@ -285,7 +308,12 @@ export class FakeMuxLedger {
       asset_contract: `C${asset.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
       amount: String(amount),
       from: options.from === undefined ? Keypair.random().publicKey() : options.from,
-      to_muxed_id: options.toTheirAddress ? String(account.muxedId) : null,
+      to_muxed_id:
+        options.toMuxedId !== undefined
+          ? String(options.toMuxedId)
+          : options.toTheirAddress
+            ? String(account.muxedId)
+            : null,
       tx_hash: options.txHash ?? randomBytes(32).toString('hex'),
       ledger: 77,
       closed_at: this.#now(),

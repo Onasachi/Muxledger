@@ -12,6 +12,7 @@
       "!.muxledger",
       "!apps/docs/build",
       "!apps/docs/.docusaurus",
+      "!apps/checkout/public/wallet.js",
       "!skills",
       "!brand"
     ]

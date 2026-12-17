@@ -1,0 +1,323 @@
+/* Checkout, in MuxLedger's brand (brand/BRAND.md): Paper and Ink, flat, rules instead of shadows.
+   Mux Green for the one main action and for money that arrived; Amber for what waits. */
+
+:root {
+  --bg: #f4f6f1;
+  --surface: #ffffff;
+  --text: #0d1411;
+  --muted: #4c5a53;
+  --rule: #d5dcd2;
+  --action: #17b26a;
+  --on-action: #0d1411;
+  --credit: #0b7a47;
+  --pending: #f2a93b;
+  --on-pending: #0d1411;
+  --failure: #a3231c;
+  --display: "Space Grotesk", system-ui, sans-serif;
+  --body: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: light dark;
+  font: 400 16px / 26px var(--body);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1411;
+    --surface: #0d1411;
+    --text: #f4f6f1;
+    --muted: #9aa8a0;
+    --rule: rgba(244, 246, 241, 0.22);
+    --credit: #17b26a;
+    --failure: #ff8d84;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font: 600 32px / 38px var(--display);
+  letter-spacing: -0.02em;
+}
+
+h2 {
+  font: 500 20px / 26px var(--display);
+  letter-spacing: -0.01em;
+}
+
+a {
+  color: var(--credit);
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 600 18px / 24px var(--display);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.tag {
+  font: 400 12px / 16px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+}
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+main.narrow {
+  max-width: 560px;
+}
+
+.foot {
+  padding: 16px 24px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font: 500 14px / 20px var(--body);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  padding: 24px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font: 500 14px / 20px var(--body);
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.break {
+  overflow-wrap: anywhere;
+}
+
+.amount {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.price {
+  font: 500 40px / 48px var(--mono);
+}
+
+.error {
+  color: var(--failure);
+}
+
+.error:empty {
+  display: none;
+}
+
+.credit {
+  color: var(--credit);
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font: 500 14px / 20px var(--body);
+}
+
+label.check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+}
+
+input,
+select {
+  font: inherit;
+  font-size: 16px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+button,
+.button {
+  font: 500 16px / 24px var(--body);
+  padding: 10px 18px;
+  border: 1px solid var(--text);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-decoration: none;
+  text-align: center;
+  align-self: flex-start;
+}
+
+button.primary,
+.button.primary {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--on-action);
+}
+
+button.quiet {
+  border-color: var(--rule);
+  padding: 4px 10px;
+  font-size: 14px;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+button:focus-visible,
+.button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+}
+
+.pill {
+  font: 400 12px / 16px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border: 1px solid var(--rule);
+  white-space: nowrap;
+}
+
+.pill.credit {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--on-action);
+}
+
+.pill.pending {
+  background: var(--pending);
+  border-color: var(--pending);
+  color: var(--on-pending);
+}
+
+.links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.links .card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+table.received {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+table.received td {
+  padding: 6px 8px 6px 0;
+  border-top: 1px solid var(--rule);
+}
+
+details.method summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+details.method summary::-webkit-details-marker {
+  display: none;
+}
+
+details.method summary h2::after {
+  content: " +";
+  color: var(--muted);
+}
+
+details.method[open] summary h2::after {
+  content: " −";
+}
+
+details.method[open] summary {
+  margin-bottom: 12px;
+}
+
+.qr {
+  width: 200px;
+  height: 200px;
+  background: #ffffff;
+  fill: #0d1411;
+}
+
+p[role="status"]:empty {
+  display: none;
+}

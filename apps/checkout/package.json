@@ -1,0 +1,21 @@
+{
+  "name": "@muxledger/checkout",
+  "version": "0.1.0",
+  "description": "Pay links and checkout on Stellar, on MuxLedger: shops and their customers each hold their own accounts. Testnet.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs && tsc -b",
+    "dev": "node build.mjs && tsx watch src/main.ts",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@muxledger/sdk": "workspace:*",
+    "@stellar/freighter-api": "6.0.0",
+    "@stellar/stellar-sdk": "catalog:"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

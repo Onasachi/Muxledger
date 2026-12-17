@@ -51,6 +51,22 @@ importers:
         specifier: 'catalog:'
         version: 17.4.0
 
+  apps/checkout:
+    dependencies:
+      '@muxledger/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk-js
+      '@stellar/freighter-api':
+        specifier: 6.0.0
+        version: 6.0.0
+      '@stellar/stellar-sdk':
+        specifier: 'catalog:'
+        version: 17.4.0
+    devDependencies:
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
+
   apps/dashboard:
     dependencies:
       '@fontsource-variable/inter':
@@ -2590,6 +2606,9 @@ packages:
   '@smithy/types@4.20.0':
     resolution: {integrity: sha512-lCA6QG22dPk9ecHbv91jDQZsmtPUjdS1aE2Il6NNPqe7DrYc0dZQi6DhcESk2KYXH2sp5xbAcGdYMZDFnuzA2A==}
     engines: {node: '>=18.0.0'}
+
+  '@stellar/freighter-api@6.0.0':
+    resolution: {integrity: sha512-8CTQcKQmTq/wL715ZUzn1x1POpR0eYhYPKEiaeA7AT0WYBOauOGTxfWPFtSidX3ohAlJZP5HFXy1kG29cVjqxw==}
 
   '@stellar/freighter-api@6.0.1':
     resolution: {integrity: sha512-eqwakEqSg+zoLuPpSbKyrX0pG8DQFzL/J5GtbfuMCmJI+h+oiC9pQ5C6QLc80xopZQKdGt8dUAFCmDMNdAG95w==}
@@ -10650,6 +10669,11 @@ snapshots:
     dependencies:
       tslib: 2.9.1
 
+  '@stellar/freighter-api@6.0.0':
+    dependencies:
+      buffer: 6.0.3
+      semver: 7.7.1
+
   '@stellar/freighter-api@6.0.1':
     dependencies:
       buffer: 6.0.3
@@ -11746,7 +11770,7 @@ snapshots:
 
   compressible@2.0.18:
     dependencies:
-      mime-db: 1.52.0
+      mime-db: 1.54.0
 
   compression@1.8.2:
     dependencies:
