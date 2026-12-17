@@ -36,14 +36,15 @@ function render() {
   if (page.done) {
     return main.replaceChildren(header, receipt());
   }
-  main.replaceChildren(
+  const parts = [
     header,
     notice ? h('p', { class: notice.kind, role: 'status' }, notice.text) : null,
     passkeyMethod(),
     walletMethod(),
     anyWalletMethod(),
     page.received.length ? receipt() : null,
-  );
+  ];
+  main.replaceChildren(...parts.filter(Boolean));
 }
 
 /** What arrived at this link. */

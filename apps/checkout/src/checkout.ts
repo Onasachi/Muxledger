@@ -573,10 +573,17 @@ export class Checkout {
     return link.url;
   }
 
-  /** The assets that the business takes. */
+  /**
+   * The assets that the business takes, named as accounts, deposits and payments name them:
+   * `native`, `USDC:G...`. (The list of assets gives the code, and the issuer apart.)
+   */
   async #assetList(): Promise<AssetInfo[]> {
     if (this.#assets && Date.now() - this.#assets.at < ASSETS_TTL_MS) return this.#assets.list;
-    const list = (await this.mux.assets.list()).filter((a) => a.enabled);
+    const list = (await this.mux.assets.list())
+      .filter((a) => a.enabled)
+      .map((a) => ({ ...a, asset: a.issuer ? `${a.asset}:${a.issuer}` : 'native' }))
+      // XLM first: it is what everybody has on Testnet.
+      .sort((a, b) => Number(b.asset === 'native') - Number(a.asset === 'native'));
     this.#assets = { at: Date.now(), list };
     return list;
   }

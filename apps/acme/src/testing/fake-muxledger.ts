@@ -169,9 +169,10 @@ export class FakeMuxLedger {
       return {
         status: 200,
         body: {
+          // As the API gives them: the code, and the issuer apart.
           data: ASSETS.map((asset, i) => ({
             asset_id: `a${i}`,
-            asset,
+            asset: asset === 'native' ? 'XLM' : asset.split(':')[0],
             asset_contract: `C${asset.slice(0, 4).toUpperCase().padEnd(55, 'A')}`,
             issuer: asset === 'native' ? null : USDC_ISSUER,
             decimals: 7,

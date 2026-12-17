@@ -26,7 +26,7 @@ async function load() {
 }
 
 function show(...children) {
-  main.replaceChildren(...children);
+  main.replaceChildren(...children.filter(Boolean));
 }
 
 // ------------------------------------------------------------------ signing in
