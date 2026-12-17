@@ -13,6 +13,10 @@ the network fees, if the business wants it to.
 > **Not audited, and not run on Mainnet yet.** It runs on Testnet. See [what was tested](docs/testing.md) and
 > [what is left before Mainnet](docs/security.md#before-mainnet).
 
+> **Stellar Hacks: Full Orbit.** [Checkout](apps/checkout/README.md), pay links whose money lands straight in the
+> shop's own account, was built on MuxLedger during the hackathon (from 14 December 2026; everything after the tag
+> `hackathon-start`).
+
 ## Contents
 
 1. [In two minutes](#in-two-minutes)
