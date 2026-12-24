@@ -26,6 +26,7 @@ COPY packages/withdrawals/package.json packages/withdrawals/
 COPY apps/muxledger/package.json apps/muxledger/
 COPY apps/dashboard/package.json apps/dashboard/
 COPY apps/acme/package.json apps/acme/
+COPY apps/checkout/package.json apps/checkout/
 COPY test/package.json test/
 
 # Exactly what the lockfile says. Install scripts of dependencies do not run.
@@ -37,12 +38,17 @@ RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
 FROM manifests AS production
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/app..."
-RUN rm -rf apps/dashboard apps/acme test
+RUN rm -rf apps/dashboard apps/acme apps/checkout test
 
 # What the example of a business runs on, exactly as the lockfile says: apps/acme/README.md.
 FROM manifests AS acme-dependencies
 RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/acme..."
+
+# What Checkout runs on, the same way: apps/checkout/README.md.
+FROM manifests AS checkout-dependencies
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts --prod --filter "@muxledger/checkout..."
 
 # ---------------------------------------------------------------- build
 FROM dependencies AS build
@@ -50,6 +56,8 @@ COPY tsconfig.json tsconfig.base.json ./
 COPY packages packages
 COPY apps apps
 RUN pnpm build:ts
+# The wallet's code for Checkout's pay page, bundled: apps/checkout/public/wallet.js.
+RUN cd apps/checkout && node build.mjs
 RUN mkdir /out /empty && tar -c packages/*/dist apps/muxledger/dist | tar -x -C /out
 
 FROM build AS build-dashboard
@@ -92,6 +100,20 @@ COPY --from=build --chown=node:node /empty /data
 WORKDIR /repo/apps/acme
 USER node
 EXPOSE 4000
+CMD ["node", "dist/main.js"]
+
+# ---------------------------------------------------------------- pay links: apps/checkout/README.md
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS checkout
+ENV NODE_ENV=production
+WORKDIR /repo
+COPY --from=checkout-dependencies --chown=root:root /repo ./
+COPY --from=build --chown=root:root /repo/packages/sdk-js/dist ./packages/sdk-js/dist
+COPY --from=build --chown=root:root /repo/apps/checkout/dist ./apps/checkout/dist
+COPY --from=build --chown=root:root /repo/apps/checkout/public ./apps/checkout/public
+COPY --from=build --chown=node:node /empty /data
+WORKDIR /repo/apps/checkout
+USER node
+EXPOSE 4100
 CMD ["node", "dist/main.js"]
 
 # ---------------------------------------------------------------- everything in one process: docs/render.md

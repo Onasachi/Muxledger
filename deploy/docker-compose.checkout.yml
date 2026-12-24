@@ -1,0 +1,58 @@
+# Checkout, pay links on Stellar, next to MuxLedger on one server. For Testnet: apps/checkout/README.md
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.proxy.yml \
+#     -f deploy/docker-compose.checkout.yml --profile pay up -d
+services:
+  checkout:
+    image: muxledger-checkout
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: checkout
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 160m
+    pids_limit: 100
+    environment:
+      MUXLEDGER_URL: http://api:8080
+      # read and write, of a business without a pooled account, on Testnet
+      MUXLEDGER_API_KEY: ${CHECKOUT_API_KEY:?set CHECKOUT_API_KEY}
+      MUXLEDGER_WEBHOOK_SECRET: ${CHECKOUT_WEBHOOK_SECRET:-}
+      CHECKOUT_SECRET: ${CHECKOUT_SECRET:?set CHECKOUT_SECRET}
+      CHECKOUT_FILE: /data/checkout.json
+      CHECKOUT_INVITE: ${CHECKOUT_INVITE:-}
+      # Where browsers reach it: links, and the signing page, lead back here.
+      CHECKOUT_URL: ${CHECKOUT_URL:?set CHECKOUT_URL}
+      # Test XLM that somebody paying with a passkey may have once, from CHECKOUT_GIFT_SECRET's account.
+      CHECKOUT_GIFT: ${CHECKOUT_GIFT:-}
+      CHECKOUT_GIFT_SECRET: ${CHECKOUT_GIFT_SECRET:-}
+      STELLAR_RPC_URL: ${STELLAR_RPC_URL}
+      STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
+      TRUST_PROXY: "1"
+    volumes:
+      - checkout-data:/data
+    networks: [front, out]
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4100/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "5" }
+
+volumes:
+  checkout-data:
