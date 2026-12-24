@@ -1,15 +1,19 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  type AllowanceStatus,
   addPasskey,
   askForDeviceAfterSetUp,
   businessesWithoutFeeAccounts,
+  confirmAllowance,
   confirmDevice,
+  confirmEndAllowance,
   confirmPayment,
   type Database,
-  declinePayment,
+  declineSigningRequest,
   enqueue,
   expireSigningRequests,
   failSigningRequest,
+  getAllowance,
   LedgerError,
   networkFeesPaidBy,
   type OpenSigningRequest,
@@ -29,6 +33,10 @@ import {
 } from '@muxledger/core';
 import {
   ADMIN_RULE_ID,
+  ALLOWANCE_RULE_NAME,
+  type AllowanceTerms,
+  addAllowanceCall,
+  addedRuleId,
   addSignerCall,
   attachPasskeySignature,
   type ContractArtifacts,
@@ -41,6 +49,7 @@ import {
   type ExternalSigner,
   forwardFee,
   keepContracts,
+  ledgerAt,
   PasskeyError,
   type PasskeyPage,
   parseSimulation,
@@ -52,6 +61,7 @@ import {
   readContextRules,
   readHolding,
   readNonce,
+  removeRuleCall,
   type SharedContracts,
   SimulationError,
   sendAndWait,
@@ -60,6 +70,7 @@ import {
   signatureBytes,
   simulateRead,
   simulationTransaction,
+  transactionReturnValue,
   transferCall,
   verifySignedMessage,
 } from '@muxledger/stellar';
@@ -76,9 +87,34 @@ import {
 } from '@stellar/stellar-sdk';
 import type { FastifyBaseLogger } from 'fastify';
 
+/** What the signing page shows of an allowance, to give it or to end it. */
+export interface AllowanceView {
+  asset: { code: string; issuer: string | null; decimals: number };
+  /** The most of one transfer, in the asset's smallest unit. */
+  amount: string;
+  /** The most in any period. */
+  per_period: string;
+  period_seconds: number;
+  /** The one address that it pays to. */
+  destination: string;
+  /** The business's key, G..., which signs what it takes. */
+  spender: string;
+  /** When it ends by itself; null if only the customer ends it. */
+  valid_until: string | null;
+  /** Its rule on the network, once it is active. */
+  rule_id: number | null;
+  status: AllowanceStatus;
+  /**
+   * The shared contracts that it names: the verifier of the spender's signatures, and the payout
+   * policy that keeps its limits. The signing page checks their code on the network itself.
+   */
+  verifier: string | null;
+  policy: string | null;
+}
+
 /** What the signing page shows of a request. */
 export interface RequestView {
-  kind: 'set_up' | 'payment' | 'add_device';
+  kind: 'set_up' | 'payment' | 'add_device' | 'allowance' | 'end_allowance';
   status: SigningRequestStatus;
   business: string;
   expires_at: string;
@@ -103,6 +139,8 @@ export interface RequestView {
      */
     network_fee: { paid_by: 'business' | 'customer'; amount: string | null };
   } | null;
+  /** Of an allowance, and of its end: the allowance. */
+  allowance: AllowanceView | null;
   tx_hash: string | null;
   error: string | null;
 }
@@ -162,6 +200,8 @@ export interface DeskOptions {
 
 /** How long what a customer signs can be used: about ten minutes. */
 const APPROVAL_LEDGERS = 120;
+/** An allowance that would end sooner than this after it is approved is not prepared. */
+const ALLOWANCE_LEAST_SECONDS = 30 * 60;
 /** Ledgers in a day, at five seconds each. */
 const DAY = 17_280;
 /** How long accounts are kept for when they are extended, and how little may be left before. */
@@ -349,8 +389,9 @@ export class SigningDesk {
 
   async #view(open: OpenSigningRequest): Promise<RequestView> {
     const { asset, account } = open;
+    const paying = open.kind === 'payment';
     let balance: string | null = null;
-    if (asset && account.address && open.status === 'waiting') {
+    if (paying && asset && account.address && open.status === 'waiting') {
       balance = await this.#balance(asset.contract, account.address).catch(() => null);
     }
     // Who pays the network fee: as it was signed, or as the business has it now.
@@ -388,7 +429,7 @@ export class SigningDesk {
         devices: open.passkeys.filter((p) => p.signerSince !== null).length,
       },
       payment:
-        asset && open.amount !== null && open.destination !== null
+        paying && asset && open.amount !== null && open.destination !== null
           ? {
               asset: { code: asset.code, issuer: asset.issuer, decimals: asset.decimals },
               amount: open.amount.toString(),
@@ -397,8 +438,32 @@ export class SigningDesk {
               network_fee: fee,
             }
           : null,
+      allowance: await this.#allowanceView(open),
       tx_hash: open.txHash,
       error: open.error,
+    };
+  }
+
+  /** The allowance that a request gives, or ends. */
+  async #allowanceView(open: OpenSigningRequest): Promise<AllowanceView | null> {
+    const id =
+      open.kind === 'allowance' ? open.id : open.kind === 'end_allowance' ? open.allowanceId : null;
+    if (id === null) return null;
+    const a = await getAllowance(this.#o.db, open.tenantId, id);
+    const shared =
+      open.kind === 'allowance' && open.status === 'waiting' ? await this.contracts() : null;
+    return {
+      asset: { code: a.asset.code, issuer: a.asset.issuer, decimals: a.asset.decimals },
+      amount: a.amount.toString(),
+      per_period: a.perPeriod.toString(),
+      period_seconds: a.periodSeconds,
+      destination: a.destination,
+      spender: a.spender,
+      valid_until: a.validUntil?.toISOString() ?? null,
+      rule_id: a.ruleId,
+      status: a.status,
+      verifier: shared?.ed25519Verifier ?? null,
+      policy: shared?.payoutPolicy ?? null,
     };
   }
 
@@ -595,6 +660,21 @@ export class SigningDesk {
     if (open.kind === 'add_device' && open.passkeyId !== null) {
       return this.#preparePasskey(open, open.passkeyId);
     }
+    if (open.kind === 'allowance' || open.kind === 'end_allowance') {
+      if (open.account.kind !== 'passkey') {
+        throw new LedgerError(
+          'invalid_request',
+          'Only an account made with a passkey gives allowances: a wallet approves each payment',
+        );
+      }
+      if (open.kind === 'end_allowance') {
+        const allowance = await getAllowance(this.#o.db, open.tenantId, open.allowanceId!);
+        if (allowance.status !== 'active') {
+          throw new LedgerError('request_closed', `This allowance is ${allowance.status} already`);
+        }
+      }
+      return this.#preparePasskey(open, null);
+    }
     throw new LedgerError('invalid_request', 'There is nothing to approve yet');
   }
 
@@ -619,10 +699,42 @@ export class SigningDesk {
     );
   }
 
+  /** What an allowance adds to the account: its rule, ending at a ledger if it has an end. */
+  async #allowanceTerms(open: OpenSigningRequest, latest: number): Promise<AllowanceTerms> {
+    const shared = await this.contracts();
+    let validUntilLedger: number | null = null;
+    if (open.validUntil !== null) {
+      if (open.validUntil.getTime() - Date.now() < ALLOWANCE_LEAST_SECONDS * 1_000) {
+        throw new LedgerError(
+          'request_closed',
+          `This allowance would end in less than half an hour. Ask ${open.businessName} for a new link`,
+        );
+      }
+      validUntilLedger = ledgerAt(open.validUntil, latest);
+    }
+    return {
+      account: open.account.address!,
+      token: open.asset!.contract,
+      spender: open.spender!,
+      verifier: shared.ed25519Verifier,
+      policy: shared.payoutPolicy,
+      amount: open.amount!,
+      perPeriod: open.perPeriod!,
+      periodSeconds: open.periodSeconds!,
+      destination: open.destination!,
+      validUntilLedger,
+    };
+  }
+
   async #preparePasskey(open: OpenSigningRequest, adding: string | null): Promise<ApprovalOptions> {
     const address = open.account.address!;
+    const latest = await this.#o.rpc.getLatestLedger();
     let call: ContractCall;
-    if (open.kind === 'payment') {
+    if (open.kind === 'allowance') {
+      call = addAllowanceCall(await this.#allowanceTerms(open, latest));
+    } else if (open.kind === 'end_allowance') {
+      call = removeRuleCall(address, open.ruleId!);
+    } else if (open.kind === 'payment') {
       call = transferCall({
         token: open.asset!.contract,
         from: address,
@@ -637,7 +749,7 @@ export class SigningDesk {
         (await this.#signers(address))[0]?.verifier ?? (await this.contracts()).webAuthnVerifier;
       call = addSignerCall(address, { verifier, publicKey: added.keyData });
     }
-    const expirationLedger = (await this.#o.rpc.getLatestLedger()) + APPROVAL_LEDGERS;
+    const expirationLedger = latest + APPROVAL_LEDGERS;
     // A payment of which the customer pays the network fee pays it back in the same approval.
     const forwarded =
       open.kind === 'payment' && (await networkFeesPaidBy(this.#o.db, open.tenantId)) === 'customer'
@@ -857,7 +969,7 @@ export class SigningDesk {
     const submitted = await submitSigningRequest(this.#o.db, open.id, {
       entry: signed.toXDR('base64'),
       // (A backup device keeps the passkey that it adds.)
-      ...(open.kind === 'payment' && { passkeyId: approver.id }),
+      ...(open.kind !== 'add_device' && { passkeyId: approver.id }),
     });
     if (submitted) await this.#send(open.id);
     return this.view(token);
@@ -898,7 +1010,7 @@ export class SigningDesk {
         });
       });
       sent = result.hash;
-      await this.#confirm((await reopenSigningRequest(db, id))!, result.hash);
+      await this.#confirm((await reopenSigningRequest(db, id))!, result.hash, result.returnValue);
     } catch (error) {
       this.#o.logger.warn({ err: error, request: id }, 'sent, not seen through yet');
       const hash = sent ?? (await reopenSigningRequest(db, id))?.txHash ?? null;
@@ -906,12 +1018,56 @@ export class SigningDesk {
     }
   }
 
-  async #confirm(open: OpenSigningRequest, txHash: string): Promise<void> {
-    await this.#o.db.tx((tx) =>
-      open.kind === 'add_device'
-        ? confirmDevice(tx, open, txHash)
-        : confirmPayment(tx, open, txHash),
+  async #confirm(
+    open: OpenSigningRequest,
+    txHash: string,
+    returnValue: xdr.ScVal | null = null,
+  ): Promise<void> {
+    if (open.kind === 'allowance') {
+      const ruleId = await this.#addedRule(open, txHash, returnValue);
+      await this.#o.db.tx((tx) => confirmAllowance(tx, open, txHash, ruleId));
+      return;
+    }
+    await this.#o.db.tx(async (tx) => {
+      if (open.kind === 'add_device') await confirmDevice(tx, open, txHash);
+      else if (open.kind === 'end_allowance') await confirmEndAllowance(tx, open, txHash);
+      else await confirmPayment(tx, open, txHash);
+    });
+  }
+
+  /**
+   * The rule that an allowance added: as its transaction returned it, or else as the account has
+   * it, the newest rule of exactly this allowance that no other allowance has.
+   */
+  async #addedRule(
+    open: OpenSigningRequest,
+    txHash: string,
+    returnValue: xdr.ScVal | null,
+  ): Promise<number> {
+    const { rpc, networkPassphrase, db } = this.#o;
+    const returned =
+      addedRuleId(returnValue) ??
+      addedRuleId(transactionReturnValue(await rpc.getTransaction(txHash).catch(() => null)));
+    if (returned !== null) return returned;
+    const { rows } = await db.query<{ rule_id: number }>(
+      `SELECT rule_id FROM signing_requests
+        WHERE customer_account_id = $1 AND kind = 'allowance' AND rule_id IS NOT NULL`,
+      [open.accountId],
     );
+    const taken = new Set(rows.map((r) => r.rule_id));
+    const spender = StrKey.decodeEd25519PublicKey(open.spender!);
+    const ours = (await readContextRules(rpc, networkPassphrase, open.account.address!)).filter(
+      (r) =>
+        r.name === ALLOWANCE_RULE_NAME &&
+        r.contract === open.asset!.contract &&
+        !taken.has(r.id) &&
+        r.signers.length === 1 &&
+        r.signers[0]!.kind === 'external' &&
+        Buffer.from(r.signers[0]!.publicKey).equals(spender),
+    );
+    const newest = Math.max(...ours.map((r) => r.id));
+    if (!Number.isFinite(newest)) throw new Error(`the rule of allowance ${open.id} is not found`);
+    return newest;
   }
 
   /** What the network says of a transaction, if it says something. True if that settled it. */
@@ -920,7 +1076,7 @@ export class SigningDesk {
     const open = await reopenSigningRequest(this.#o.db, id);
     if (open?.status !== 'submitted') return true;
     if (result.status === 'SUCCESS') {
-      await this.#confirm(open, txHash);
+      await this.#confirm(open, txHash, transactionReturnValue(result));
       return true;
     }
     if (result.status === 'FAILED') {
@@ -935,7 +1091,7 @@ export class SigningDesk {
   async decline(token: string): Promise<RequestView> {
     const open = await this.#open(token);
     this.#waiting(open);
-    await this.#o.db.tx((tx) => declinePayment(tx, open));
+    await this.#o.db.tx((tx) => declineSigningRequest(tx, open));
     return this.view(token);
   }
 

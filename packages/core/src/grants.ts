@@ -161,15 +161,17 @@ const GRANTS: Record<Role, string[]> = {
     ...lock('ledger_accounts'),
     'EXECUTE ON FUNCTION owed(uuid), short_of(bigint), spent_of(bigint)',
     'EXECUTE ON FUNCTION free_nonce(uuid, text), deposit_address(text, numeric)',
-    // Asks customers for their account, for payments and for backup devices; calls off what still
-    // waits. What they do is for the signing service to see through.
+    // Asks customers for their account, for payments, for backup devices and for allowances (and
+    // their end); calls off what still waits. What they do is for the signing service to see
+    // through.
     'SELECT ON customer_accounts, passkeys, signing_requests, account_deposits, account_watch',
     'SELECT (tenant_id, public_key, created_at) ON fee_accounts',
     // Whether the business pays its customers' network fees, or they do: the business's choice.
     'SELECT, INSERT (tenant_id, paid_by), UPDATE (paid_by) ON network_fees',
     'INSERT (tenant_id, external_ref, muxed_id) ON customer_accounts',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, asset_id, amount, destination, ' +
-      'return_url, expires_at) ON signing_requests',
+      'return_url, expires_at, per_period, period_seconds, spender, valid_until, rule_id, ' +
+      'allowance_id) ON signing_requests',
     'UPDATE (status) ON signing_requests',
   ],
   ingestor: [
@@ -270,7 +272,7 @@ const GRANTS: Record<Role, string[]> = {
     'UPDATE (signer_since) ON passkeys',
     'INSERT (tenant_id, customer_account_id, kind, token_hash, expires_at) ON signing_requests',
     'UPDATE (status, passkey_id, challenge, entry, expiration_ledger, tx_hash, error, ' +
-      'network_fee) ON signing_requests',
+      'network_fee, rule_id) ON signing_requests',
     'SELECT ON network_fees',
     ...insert('outbox'),
     'SELECT (event_id) ON outbox',

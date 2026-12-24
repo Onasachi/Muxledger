@@ -329,7 +329,7 @@ const ExpiresIn = Type.Optional(
     maximum: 2_592_000,
     description:
       'How long the link works, in seconds. Set-up: 7 days unless said, 30 at most. Payment: an ' +
-      'hour, 7 days at most. Backup device: a day, 7 days at most.',
+      'hour, 7 days at most. Backup device, allowance, or its end: a day, 7 days at most.',
   }),
 );
 
@@ -431,6 +431,98 @@ export const Payment = Type.Object({
   expires_at: Timestamp,
   created_at: Timestamp,
   updated_at: Timestamp,
+});
+
+export const CreateAllowance = Type.Object(
+  {
+    asset: Type.String({
+      minLength: 1,
+      maxLength: 120,
+      description: 'native, CODE:ISSUER, CODE, or the asset contract.',
+    }),
+    amount: Type.String({
+      pattern: '^[1-9][0-9]{0,38}$',
+      description: "The most of one payment, in the asset's smallest unit.",
+    }),
+    per_period: Type.Optional(
+      Type.String({
+        pattern: '^[1-9][0-9]{0,38}$',
+        description: 'The most in any period: the amount unless said, and at least the amount.',
+      }),
+    ),
+    period_seconds: Type.Integer({
+      minimum: 3_600,
+      maximum: 31_536_000,
+      description: 'The period, in seconds: an hour to a year. 2592000 for 30 days.',
+    }),
+    destination: Type.String({
+      minLength: 56,
+      maxLength: 69,
+      description:
+        'The one address that it pays to: G, M, C or W. M and W count as their base address.',
+    }),
+    spender: Type.String({
+      pattern: '^G[A-Z2-7]{55}$',
+      description:
+        'The public key of your ed25519 key, which signs what you take. Keep its secret yourself: ' +
+        'MuxLedger never sees it.',
+    }),
+    valid_until: Type.Optional(
+      Type.String({
+        format: 'date-time',
+        description:
+          'When it ends by itself: an hour to ten years from now. Without it, it lasts until the ' +
+          'customer ends it.',
+      }),
+    ),
+    return_url: ReturnUrl,
+    expires_in: ExpiresIn,
+  },
+  { additionalProperties: false },
+);
+
+export const Allowance = Type.Object({
+  allowance_id: Uuid,
+  account_id: Uuid,
+  external_ref: Type.String({ description: 'Your own ID of the customer whose account it is.' }),
+  status: Type.String({
+    description:
+      'waiting for the customer; submitted; active, its rule on the network; ended; or ' +
+      'declined, failed, cancelled or expired.',
+  }),
+  url: Url,
+  asset: Type.String(),
+  asset_contract: Type.String(),
+  amount: Amount,
+  per_period: Amount,
+  period_seconds: Type.Integer(),
+  destination: Type.String(),
+  spender: Type.String(),
+  valid_until: Nullable(Timestamp),
+  rule_id: Type.Union([Type.Integer(), Type.Null()], {
+    description:
+      "Its rule on the customer's account, once active: your key signs transfers under it.",
+  }),
+  tx_hash: Nullable(Type.String()),
+  error: Nullable(Type.String()),
+  ended_at: Nullable(Timestamp),
+  end_tx_hash: Nullable(Type.String()),
+  return_url: Nullable(Type.String()),
+  expires_at: Timestamp,
+  created_at: Timestamp,
+  updated_at: Timestamp,
+});
+
+export const EndLink = Type.Object({
+  request_id: Uuid,
+  kind: Type.String({ description: 'end_allowance.' }),
+  allowance_id: Uuid,
+  account_id: Uuid,
+  status: Type.String(),
+  url: Url,
+  return_url: Nullable(Type.String()),
+  expires_at: Timestamp,
+  created_at: Timestamp,
 });
 
 export const FeeAccount = Type.Object({

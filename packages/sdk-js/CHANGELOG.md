@@ -1,5 +1,18 @@
 # Changes
 
+## Unreleased
+
+Allowances: a customer with a passkey account lets your key take up to a limit, to one address, until they end it.
+They approve it once on the signing page; a rule on their own account, under the shared payout policy, enforces it on
+the network.
+
+- `mux.allowances`: `create(accountId, { asset, amount, per_period?, period_seconds, destination, spender,
+  valid_until?, return_url?, expires_in? })` (with the link to send the customer), `get(id)`, `list(accountId)`,
+  `endLink(id, { return_url?, expires_in? })`.
+- Types `Allowance`, `AllowanceStatus`, `EndLink`.
+- Webhook types: `allowance.active`, `allowance.ended`, `allowance.declined`, `allowance.failed`, each with
+  `{ allowance }`.
+
 ## 0.1.0-beta.4 (12 December 2026)
 
 The code is on GitHub now: the package links to https://github.com/Onasachi/Muxledger. No change to the code.

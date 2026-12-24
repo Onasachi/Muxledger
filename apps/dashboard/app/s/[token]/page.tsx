@@ -3,8 +3,15 @@ import { notFound } from 'next/navigation';
 import type { ReactNode } from 'react';
 import { Lockup } from '@/components/logo';
 import { Refresh } from '@/components/refresh';
-import { explorerUrl, formatAmount, networkName, shorten } from '@/lib/format';
-import { networkPassphrase, type RequestView, viewRequest } from '@/lib/sign';
+import {
+  explorerUrl,
+  formatAmount,
+  formatDay,
+  formatPeriod,
+  networkName,
+  shorten,
+} from '@/lib/format';
+import { type AllowanceView, networkPassphrase, type RequestView, viewRequest } from '@/lib/sign';
 import { AccountCheck } from './account-check';
 import { SignFlow } from './sign-flow';
 
@@ -56,6 +63,10 @@ function title(view: RequestView): string {
       return done ? 'Your account is ready' : 'Make your account';
     case 'add_device':
       return done ? 'Backup device added' : 'Add a backup device';
+    case 'allowance':
+      return done ? 'Allowance given' : `Give ${view.business} an allowance`;
+    case 'end_allowance':
+      return done ? 'Allowance ended' : `End ${view.business}’s allowance`;
     default:
       return done ? 'Payment sent' : view.status === 'submitted' ? 'Sending…' : 'Approve a payment';
   }
@@ -74,8 +85,51 @@ const Address = ({ text }: { text: string }) => (
   <code className="font-mono text-[13px] break-all">{text}</code>
 );
 
+/** What an allowance lets the business take, in a sentence. */
+function allowanceWords(business: string, a: AllowanceView, verb = 'can take'): string {
+  const of = (units: string) => `${formatAmount(units, a.asset.decimals)} ${a.asset.code}`;
+  const period = formatPeriod(a.period_seconds);
+  const limit =
+    a.per_period === a.amount
+      ? `up to ${of(a.amount)} every ${period}`
+      : `up to ${of(a.amount)} at a time, and ${of(a.per_period)} every ${period}`;
+  const until = a.valid_until ? `until ${formatDay(a.valid_until)}` : 'until you end it';
+  return `${business} ${verb} ${limit}, paid only to ${shorten(a.destination, 6, 6)}, ${until}.`;
+}
+
+function AllowanceFacts({ view, a }: { view: RequestView; a: AllowanceView }) {
+  const of = (units: string) => `${formatAmount(units, a.asset.decimals)} ${a.asset.code}`;
+  return (
+    <>
+      <Fact label="At most">
+        <span className="text-2xl font-semibold tabular-nums">{of(a.amount)}</span>
+        <span className="mt-1 block text-soft">
+          at a time, and {of(a.per_period)} in any {formatPeriod(a.period_seconds)}
+        </span>
+        {a.asset.issuer && (
+          <span className="mt-1 block text-soft">
+            Issued by <Address text={shorten(a.asset.issuer, 6, 6)} />
+          </span>
+        )}
+      </Fact>
+      <Fact label="Paid only to">
+        <Address text={a.destination} />
+      </Fact>
+      <Fact label="Until">
+        {a.valid_until ? formatDay(a.valid_until) : 'You end it'}
+        <span className="mt-1 block text-soft">You can end it at any time.</span>
+      </Fact>
+      <Fact label={`${view.business}’s key`}>
+        <Address text={a.spender} />
+        <span className="mt-1 block text-soft">The only key that can take anything with it.</span>
+      </Fact>
+      <Fact label="Network fee">Paid by {view.business}</Fact>
+    </>
+  );
+}
+
 function Body({ view, passphrase }: { view: RequestView; passphrase: string }) {
-  const { account, payment } = view;
+  const { account, payment, allowance } = view;
   if (view.kind === 'set_up' && view.status === 'waiting') {
     return (
       <p className="text-lg leading-7">
@@ -94,81 +148,99 @@ function Body({ view, passphrase }: { view: RequestView; passphrase: string }) {
     );
   }
   const tx = view.tx_hash ? explorerUrl(passphrase, 'tx', view.tx_hash) : null;
+  const lead =
+    allowance && view.status === 'waiting' ? (
+      view.kind === 'allowance' ? (
+        <p className="text-lg leading-7">
+          Allow {allowanceWords(view.business, allowance, 'to take')} Nothing else can leave your
+          account this way, and you can end it at any time.
+        </p>
+      ) : (
+        <p className="text-lg leading-7">
+          End {view.business}’s allowance? Now {allowanceWords(view.business, allowance)} Once you
+          end it, {view.business} can take nothing more this way.
+        </p>
+      )
+    ) : null;
   return (
-    <dl className="border-b border-line">
-      {payment && (
-        <>
-          <Fact label="Amount">
-            <span className="text-2xl font-semibold tabular-nums">
-              {formatAmount(payment.amount, payment.asset.decimals)} {payment.asset.code}
-            </span>
-            {payment.asset.issuer && (
-              <span className="mt-1 block text-soft">
-                Issued by <Address text={shorten(payment.asset.issuer, 6, 6)} />
+    <>
+      {lead}
+      <dl className="border-b border-line">
+        {allowance && <AllowanceFacts view={view} a={allowance} />}
+        {payment && (
+          <>
+            <Fact label="Amount">
+              <span className="text-2xl font-semibold tabular-nums">
+                {formatAmount(payment.amount, payment.asset.decimals)} {payment.asset.code}
               </span>
+              {payment.asset.issuer && (
+                <span className="mt-1 block text-soft">
+                  Issued by <Address text={shorten(payment.asset.issuer, 6, 6)} />
+                </span>
+              )}
+            </Fact>
+            <Fact label="To">
+              <Address text={payment.destination} />
+            </Fact>
+          </>
+        )}
+        {account.address && (
+          <Fact label={payment ? 'From your account' : 'Your account'}>
+            <Address text={account.address} />
+            <span className="mt-1 block text-soft">
+              {account.kind === 'passkey'
+                ? `Signs with your passkey${account.devices > 1 ? `, on ${account.devices} devices` : ''}.`
+                : 'Your wallet’s own account. Your wallet signs.'}
+            </span>
+          </Fact>
+        )}
+        {!payment && account.deposit_address && (
+          <Fact label="Your address, to be paid at">
+            <Address text={account.deposit_address} />
+            <span className="mt-1 block text-soft">
+              Your account, with your number at {view.business}. What is paid here arrives in it.
+            </span>
+          </Fact>
+        )}
+        {payment?.balance != null && view.status === 'waiting' && (
+          <Fact label="It holds">
+            {formatAmount(payment.balance, payment.asset.decimals)} {payment.asset.code}
+          </Fact>
+        )}
+        {payment && (
+          <Fact label="Network fee">
+            {payment.network_fee.paid_by === 'business' ? (
+              <>Paid by {view.business}</>
+            ) : payment.network_fee.amount !== null ? (
+              <>
+                {view.status === 'waiting' ? 'About ' : ''}
+                {formatAmount(payment.network_fee.amount, 7)} XLM, from your account
+              </>
+            ) : view.account.kind === 'wallet' ? (
+              <>Paid by you: your wallet shows how much</>
+            ) : (
+              <>Paid by you, in XLM, from your account</>
             )}
           </Fact>
-          <Fact label="To">
-            <Address text={payment.destination} />
+        )}
+        {view.status === 'waiting' && (
+          <Fact label="Link works until">
+            {new Date(view.expires_at).toUTCString().replace(' GMT', ' UTC')}
           </Fact>
-        </>
-      )}
-      {account.address && (
-        <Fact label={payment ? 'From your account' : 'Your account'}>
-          <Address text={account.address} />
-          <span className="mt-1 block text-soft">
-            {account.kind === 'passkey'
-              ? `Signs with your passkey${account.devices > 1 ? `, on ${account.devices} devices` : ''}.`
-              : 'Your wallet’s own account. Your wallet signs.'}
-          </span>
-        </Fact>
-      )}
-      {!payment && account.deposit_address && (
-        <Fact label="Your address, to be paid at">
-          <Address text={account.deposit_address} />
-          <span className="mt-1 block text-soft">
-            Your account, with your number at {view.business}. What is paid here arrives in it.
-          </span>
-        </Fact>
-      )}
-      {payment?.balance != null && view.status === 'waiting' && (
-        <Fact label="It holds">
-          {formatAmount(payment.balance, payment.asset.decimals)} {payment.asset.code}
-        </Fact>
-      )}
-      {payment && (
-        <Fact label="Network fee">
-          {payment.network_fee.paid_by === 'business' ? (
-            <>Paid by {view.business}</>
-          ) : payment.network_fee.amount !== null ? (
-            <>
-              {view.status === 'waiting' ? 'About ' : ''}
-              {formatAmount(payment.network_fee.amount, 7)} XLM, from your account
-            </>
-          ) : view.account.kind === 'wallet' ? (
-            <>Paid by you: your wallet shows how much</>
-          ) : (
-            <>Paid by you, in XLM, from your account</>
-          )}
-        </Fact>
-      )}
-      {view.status === 'waiting' && (
-        <Fact label="Link works until">
-          {new Date(view.expires_at).toUTCString().replace(' GMT', ' UTC')}
-        </Fact>
-      )}
-      {view.tx_hash && (
-        <Fact label="Transaction">
-          {tx ? (
-            <a className="link font-mono text-[13px] break-all" href={tx} rel="noreferrer">
-              {view.tx_hash}
-            </a>
-          ) : (
-            <Address text={view.tx_hash} />
-          )}
-        </Fact>
-      )}
-    </dl>
+        )}
+        {view.tx_hash && (
+          <Fact label="Transaction">
+            {tx ? (
+              <a className="link font-mono text-[13px] break-all" href={tx} rel="noreferrer">
+                {view.tx_hash}
+              </a>
+            ) : (
+              <Address text={view.tx_hash} />
+            )}
+          </Fact>
+        )}
+      </dl>
+    </>
   );
 }
 
@@ -186,24 +258,42 @@ function Closed({ view, token }: { view: RequestView; token: string }) {
     </a>
   );
   const nothing = view.kind === 'payment' ? 'Nothing was sent.' : 'Nothing changed.';
+  const confirmed: Partial<Record<RequestView['kind'], ReactNode>> = {
+    payment: <p className="text-good">Sent, as you approved.</p>,
+    add_device: <p className="text-good">Both devices can approve payments now.</p>,
+    allowance:
+      view.allowance?.status === 'ended' ? (
+        <p>This allowance has ended. {view.business} can take nothing more with it.</p>
+      ) : (
+        <p className="text-good">
+          Allowed, as you approved. {view.business} can take no more than shown, and only to that
+          address. To end it, ask {view.business} for a link.
+        </p>
+      ),
+    end_allowance: (
+      <p className="text-good">Ended. {view.business} can take nothing more this way.</p>
+    ),
+  };
   const said: Record<Exclude<RequestView['status'], 'waiting'>, ReactNode> = {
     submitted: (
       <p className="border border-warn-bg bg-warn-bg px-4 py-3 text-warn">
         Your approval is on its way to the network. This page updates by itself.
       </p>
     ),
-    confirmed:
-      view.kind === 'payment' ? (
-        <p className="text-good">Sent, as you approved.</p>
-      ) : view.kind === 'add_device' ? (
-        <p className="text-good">Both devices can approve payments now.</p>
-      ) : null,
+    confirmed: confirmed[view.kind] ?? null,
     failed: (
       <p>
         <span className="text-bad">This did not go through.</span> {view.error} {nothing}
       </p>
     ),
-    declined: <p>You declined this payment. {nothing}</p>,
+    declined: (
+      <p>
+        {view.kind === 'end_allowance'
+          ? 'You kept this allowance.'
+          : `You declined this ${view.kind === 'allowance' ? 'allowance' : 'payment'}.`}{' '}
+        {nothing}
+      </p>
+    ),
     cancelled: (
       <p>
         {view.business} called this off. {nothing}

@@ -1,26 +1,35 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { buildServer } from '@muxledger/api';
 import {
   accountWatchStore,
   addPasskey,
+  askForAllowance,
   askForDevice,
   askForDeviceAfterSetUp,
   askForPayment,
+  askToEndAllowance,
   askToSetUp,
   businessesWithoutFeeAccounts,
   cancelSigningRequest,
+  confirmAllowance,
   confirmDevice,
+  confirmEndAllowance,
   confirmPayment,
+  createApiKey,
   createAsset,
   createCustomerAccount,
   createTenant,
   type Database,
   declinePayment,
+  declineSigningRequest,
   expireSigningRequests,
   failSigningRequest,
   feeAccountOf,
+  getAllowance,
   getCustomerAccount,
   getSigningRequest,
   listAccountDeposits,
+  listAllowances,
   listCustomerAccounts,
   listSigningRequests,
   networkFeesPaidBy,
@@ -39,6 +48,7 @@ import {
 } from '@muxledger/core';
 import { parseAddress } from '@muxledger/stellar';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { createDatabase, type RoleName } from '../helpers/db.js';
 
@@ -689,6 +699,366 @@ describe('a backup device', () => {
   });
 });
 
+describe('an allowance', () => {
+  const shop = contract();
+  const spender = Keypair.random().publicKey();
+  const asking = (tenantId: string, accountId: string, over: Record<string, unknown> = {}) =>
+    api.tx((tx) =>
+      askForAllowance(tx, tenantId, accountId, {
+        asset: 'USDC',
+        amount: 50_000_000n,
+        periodSeconds: 30 * 86_400,
+        destination: shop,
+        spender,
+        ...over,
+      }),
+    );
+  /** What the signing service does once the customer approved it, up to the network's answer. */
+  const signed = async (id: string) => {
+    expect(
+      await prepareSigningRequest(sign, id, {
+        challenge: randomBytes(32),
+        entry: 'add_context_rule',
+        expirationLedger: 50,
+      }),
+    ).toBe(true);
+    expect(await submitSigningRequest(sign, id, { entry: 'signed' })).toBe(true);
+    return (await reopenSigningRequest(sign, id))!;
+  };
+
+  it('is asked of a passkey account, with limits that the network takes', async () => {
+    const { tenant, usdc } = await business();
+    const waiting = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'not yet'));
+    expect(await code(asking(tenant.id, waiting.id))).toBe('not_set_up');
+    const wallet = await api.tx((tx) => createCustomerAccount(tx, tenant.id, 'wallet'));
+    const opened = (await openSigningRequest(
+      sign,
+      (
+        await api.tx((tx) => askToSetUp(tx, tenant.id, wallet.id))
+      ).token,
+    ))!;
+    await sign.tx((tx) =>
+      setUpAccount(tx, opened, { kind: 'wallet', address: Keypair.random().publicKey() }),
+    );
+    expect(await message(asking(tenant.id, wallet.id))).toMatch(/passkey accounts/);
+    expect(await code(asking(tenant.id, wallet.id))).toBe('invalid_request');
+
+    const { account } = await accountOf(tenant.id);
+    const hour = 3_600_000;
+    for (const [over, expected] of [
+      [{ amount: 0n }, 'invalid_amount'],
+      [{ perPeriod: 49_999_999n }, 'invalid_amount'],
+      [{ periodSeconds: 3_599 }, 'invalid_request'],
+      [{ periodSeconds: 31_536_001 }, 'invalid_request'],
+      [{ periodSeconds: 3_600.5 }, 'invalid_request'],
+      [{ spender: contract() }, 'invalid_request'],
+      [{ spender: 'G123' }, 'invalid_request'],
+      [{ validUntil: new Date(Date.now() + hour / 2) }, 'invalid_request'],
+      [{ validUntil: new Date(Date.now() + 11 * 365 * 24 * hour) }, 'invalid_request'],
+      [{ destination: account.address }, 'invalid_destination'],
+      [{ destination: usdc.contract }, 'invalid_destination'],
+      [{ asset: 'EURC' }, 'asset_not_found'],
+    ] as const) {
+      expect(
+        await code(asking(tenant.id, account.id, over)),
+        JSON.stringify(Object.keys(over)),
+      ).toBe(expected);
+    }
+
+    const until = new Date(Date.now() + 30 * 24 * hour);
+    const { request, token } = await asking(tenant.id, account.id, { validUntil: until });
+    expect(request).toMatchObject({
+      kind: 'allowance',
+      status: 'waiting',
+      amount: 50_000_000n,
+      perPeriod: 50_000_000n,
+      periodSeconds: 2_592_000,
+      destination: shop,
+      spender,
+      validUntil: until,
+      ruleId: null,
+    });
+    expect((request.expiresAt.getTime() - request.createdAt.getTime()) / hour).toBeCloseTo(24, 3);
+    expect(await getAllowance(api, tenant.id, request.id)).toMatchObject({
+      status: 'waiting',
+      perPeriod: 50_000_000n,
+      ruleId: null,
+      endedAt: null,
+    });
+    const second = await asking(tenant.id, account.id, { perPeriod: 100_000_000n });
+    expect(
+      (await listAllowances(api, tenant.id, account.id, { limit: 10 })).map((a) => a.id),
+    ).toEqual([second.request.id, request.id]);
+    // A payment is none, and an allowance of another business is none of this one's.
+    const other = await business('Other');
+    expect(await code(getAllowance(api, other.tenant.id, request.id))).toBe('request_not_found');
+    const paid = await api.tx((tx) =>
+      askForPayment(tx, tenant.id, account.id, {
+        asset: 'USDC',
+        amount: 1n,
+        destination: Keypair.random().publicKey(),
+      }),
+    );
+    expect(await code(getAllowance(api, tenant.id, paid.request.id))).toBe('request_not_found');
+    expect((await openSigningRequest(sign, token))?.kind).toBe('allowance');
+  });
+
+  it('is active once its rule is on the network, and ended once the customer ends it', async () => {
+    const { tenant } = await business();
+    const { account } = await accountOf(tenant.id);
+    const { request } = await asking(tenant.id, account.id);
+    expect(await code(api.tx((tx) => askToEndAllowance(tx, tenant.id, request.id)))).toBe(
+      'request_closed',
+    );
+    const open = await signed(request.id);
+    // Confirmed only with its rule.
+    expect(
+      await message(
+        sign.query(`UPDATE signing_requests SET status = 'confirmed' WHERE id = $1`, [request.id]),
+      ),
+    ).toMatch(/signing_requests_payment/);
+    const active = await sign.tx((tx) => confirmAllowance(tx, open, 'ab'.repeat(32), 3));
+    expect(active).toMatchObject({ status: 'active', ruleId: 3, txHash: 'ab'.repeat(32) });
+    expect((await webhooks(tenant.id)).at(-1)).toMatchObject({
+      event_type: 'allowance.active',
+      payload: {
+        allowance: {
+          allowance_id: request.id,
+          account_id: account.id,
+          status: 'active',
+          asset: expect.stringMatching(/^USDC:G/),
+          amount: '50000000',
+          per_period: '50000000',
+          period_seconds: 2_592_000,
+          destination: shop,
+          spender,
+          valid_until: null,
+          rule_id: 3,
+          tx_hash: 'ab'.repeat(32),
+        },
+      },
+    });
+    // The rule stays what the network said.
+    expect(
+      await message(
+        sign.query('UPDATE signing_requests SET rule_id = 4 WHERE id = $1', [request.id]),
+      ),
+    ).toMatch(/does not go from confirmed|written down once/);
+
+    // The business cannot ask to remove any other rule, nor have a request start out with one.
+    const insert = (kind: string, rule: number, allowanceId: string | null) =>
+      message(
+        api.query(
+          `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash, rule_id,
+                                         allowance_id, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now() + interval '1 hour')`,
+          [tenant.id, account.id, kind, randomBytes(32), rule, allowanceId],
+        ),
+      );
+    expect(await insert('end_allowance', 0, request.id)).not.toBe('done');
+    expect(await insert('end_allowance', 4, request.id)).toBe(
+      'only an allowance that is active is ended, by removing its own rule',
+    );
+    expect(await insert('add_device', 3, null)).toBe(
+      'a request starts out waiting, and nothing done',
+    );
+    const elsewhere = await accountOf(tenant.id);
+    expect(
+      await message(
+        api.query(
+          `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash, rule_id,
+                                         allowance_id, expires_at)
+           VALUES ($1, $2, 'end_allowance', $3, 3, $4, now() + interval '1 hour')`,
+          [tenant.id, elsewhere.account.id, randomBytes(32), request.id],
+        ),
+      ),
+    ).toBe('only an allowance that is active is ended, by removing its own rule');
+
+    // Ending it: declined, it stays; confirmed, it is ended.
+    const kept = await api.tx((tx) => askToEndAllowance(tx, tenant.id, request.id));
+    expect(kept.request).toMatchObject({
+      kind: 'end_allowance',
+      ruleId: 3,
+      allowanceId: request.id,
+    });
+    const before = (await webhooks(tenant.id)).length;
+    await sign.tx(async (tx) =>
+      declineSigningRequest(tx, (await openSigningRequest(tx, kept.token))!),
+    );
+    expect(await webhooks(tenant.id)).toHaveLength(before);
+    expect((await getAllowance(api, tenant.id, request.id)).status).toBe('active');
+
+    const { request: end } = await api.tx((tx) =>
+      askToEndAllowance(tx, tenant.id, request.id, { returnUrl: 'https://acme.example/x' }),
+    );
+    const ending = await signed(end.id);
+    await sign.tx((tx) => confirmEndAllowance(tx, ending, 'cd'.repeat(32)));
+    const ended = await getAllowance(api, tenant.id, request.id);
+    expect(ended).toMatchObject({ status: 'ended', endTxHash: 'cd'.repeat(32), ruleId: 3 });
+    expect(ended.endedAt).toBeInstanceOf(Date);
+    expect((await webhooks(tenant.id)).at(-1)).toMatchObject({
+      event_type: 'allowance.ended',
+      payload: { allowance: { allowance_id: request.id, status: 'ended', rule_id: 3 } },
+    });
+    expect(await code(api.tx((tx) => askToEndAllowance(tx, tenant.id, request.id)))).toBe(
+      'request_closed',
+    );
+    expect(await insert('end_allowance', 3, request.id)).toBe(
+      'only an allowance that is active is ended, by removing its own rule',
+    );
+  });
+
+  it('is declined, or fails, and the business is told', async () => {
+    const { tenant } = await business();
+    const { account } = await accountOf(tenant.id);
+    const declined = await asking(tenant.id, account.id);
+    await sign.tx(async (tx) =>
+      declineSigningRequest(tx, (await openSigningRequest(tx, declined.token))!),
+    );
+    expect((await getAllowance(api, tenant.id, declined.request.id)).status).toBe('declined');
+    expect((await webhooks(tenant.id)).at(-1)).toMatchObject({
+      event_type: 'allowance.declined',
+      payload: { allowance: { allowance_id: declined.request.id, status: 'declined' } },
+    });
+    const failed = await asking(tenant.id, account.id);
+    const open = await signed(failed.request.id);
+    await sign.tx((tx) => failSigningRequest(tx, open, 'The network refused it'));
+    expect((await webhooks(tenant.id)).at(-1)).toMatchObject({
+      event_type: 'allowance.failed',
+      payload: {
+        allowance: {
+          allowance_id: failed.request.id,
+          status: 'failed',
+          error: 'The network refused it',
+          rule_id: null,
+        },
+      },
+    });
+    // A payment is declined as before, and nothing else is declined that asks for nothing.
+    expect(await code(sign.tx(async (tx) => declinePayment(tx, open)))).toBe('invalid_request');
+    const setUp = await api.tx(async (tx) =>
+      askToSetUp(tx, tenant.id, (await createCustomerAccount(tx, tenant.id, 'new')).id),
+    );
+    expect(
+      await code(
+        sign.tx(async (tx) =>
+          declineSigningRequest(tx, (await openSigningRequest(tx, setUp.token))!),
+        ),
+      ),
+    ).toBe('invalid_request');
+  });
+
+  it('is asked for, read and ended through the API', async () => {
+    const { tenant } = await business();
+    const { account } = await accountOf(tenant.id);
+    const { key } = await createApiKey(owner, {
+      tenantId: tenant.id,
+      name: 't',
+      scopes: ['read', 'write'],
+    });
+    const app = await buildServer({
+      db: api,
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      logger: pino({ level: 'silent' }),
+      signingPageUrl: 'https://sign.example.com',
+    });
+    try {
+      const call = async (method: 'GET' | 'POST', url: string, body?: unknown, idem?: string) => {
+        const r = await app.inject({
+          method,
+          url,
+          headers: {
+            authorization: `Bearer ${key}`,
+            ...(idem && { 'idempotency-key': idem }),
+          },
+          ...(body !== undefined && { payload: body as Record<string, unknown> }),
+        });
+        return { status: r.statusCode, body: r.json() };
+      };
+      const asked = {
+        asset: 'USDC',
+        amount: '50000000',
+        period_seconds: 2_592_000,
+        destination: shop,
+        spender,
+        valid_until: '2027-06-01T00:00:00Z',
+        return_url: 'https://acme.example/back',
+      };
+      const made = await call('POST', `/v1/accounts/${account.id}/allowances`, asked, 'sub-1');
+      expect(made).toMatchObject({
+        status: 201,
+        body: {
+          account_id: account.id,
+          status: 'waiting',
+          url: expect.stringMatching(/^https:\/\/sign\.example\.com\/s\/[A-Za-z0-9_-]{43}$/),
+          asset: expect.stringMatching(/^USDC:G/),
+          amount: '50000000',
+          per_period: '50000000',
+          period_seconds: 2_592_000,
+          destination: shop,
+          spender,
+          valid_until: '2027-06-01T00:00:00.000Z',
+          rule_id: null,
+          tx_hash: null,
+        },
+      });
+      const id = made.body.allowance_id as string;
+      // Asked again with the same key: the same allowance, without its link.
+      expect(
+        await call('POST', `/v1/accounts/${account.id}/allowances`, asked, 'sub-1'),
+      ).toMatchObject({
+        status: 201,
+        body: { allowance_id: id, url: null },
+      });
+      for (const wrong of [
+        { ...asked, period_seconds: 60 },
+        { ...asked, spender: contract() },
+        { ...asked, valid_until: 'tomorrow' },
+        { ...asked, amount: '0' },
+        { ...asked, extra: 1 },
+      ]) {
+        expect(
+          (await call('POST', `/v1/accounts/${account.id}/allowances`, wrong, `w${Math.random()}`))
+            .status,
+        ).toBe(400);
+      }
+      expect(await call('GET', `/v1/allowances/${id}`)).toMatchObject({
+        status: 200,
+        body: { allowance_id: id, status: 'waiting', url: null },
+      });
+      expect(await call('GET', `/v1/accounts/${account.id}/allowances`)).toMatchObject({
+        status: 200,
+        body: { data: [{ allowance_id: id }], next_cursor: null },
+      });
+      expect(await call('POST', `/v1/allowances/${id}/end-links`, {}, 'end-0')).toMatchObject({
+        status: 409,
+        body: { error: { code: 'request_closed' } },
+      });
+      await sign.tx(async (tx) => confirmAllowance(tx, await signed(id), 'ab'.repeat(32), 1));
+      expect((await call('GET', `/v1/allowances/${id}`)).body).toMatchObject({
+        status: 'active',
+        rule_id: 1,
+        tx_hash: 'ab'.repeat(32),
+      });
+      expect(await call('POST', `/v1/allowances/${id}/end-links`, {}, 'end-1')).toMatchObject({
+        status: 201,
+        body: {
+          kind: 'end_allowance',
+          allowance_id: id,
+          account_id: account.id,
+          status: 'waiting',
+          url: expect.stringMatching(/^https:\/\/sign\.example\.com\/s\//),
+        },
+      });
+      expect((await call('GET', `/v1/allowances/${randomBytes(16).toString('hex')}`)).status).toBe(
+        404,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('the signing service', () => {
   it('reports what customers did, and nothing else', async () => {
     const { tenant } = await business();
@@ -703,6 +1073,14 @@ describe('the signing service', () => {
       expect(await report(type), type).toBe(`${type} cannot be reported from here`);
     }
     expect(await report('payment.confirmed')).toBe('done');
+    for (const type of [
+      'allowance.active',
+      'allowance.ended',
+      'allowance.declined',
+      'allowance.failed',
+    ]) {
+      expect(await report(type), type).toBe('done');
+    }
     // It reads nothing of the books, nor any secret.
     for (const sql of [
       'SELECT 1 FROM ledger_entries',

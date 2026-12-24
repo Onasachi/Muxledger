@@ -167,6 +167,18 @@ describe('idempotency', () => {
         { asset: 'USDC', amount: '1', destination: accountAddress() },
       ],
       ['POST', `/v1/payments/${id}/cancel`, undefined],
+      [
+        'POST',
+        `/v1/accounts/${id}/allowances`,
+        {
+          asset: 'USDC',
+          amount: '1',
+          period_seconds: 3_600,
+          destination: accountAddress(),
+          spender: accountAddress(),
+        },
+      ],
+      ['POST', `/v1/allowances/${id}/end-links`, {}],
       ['PATCH', '/v1/fee-account', { paid_by: 'customer' }],
     ];
     for (const [method, url, body] of mutations) {

@@ -12,22 +12,34 @@ import { AccountWatch } from '@muxledger/ingestor';
 import {
   AccountCheckError,
   ADMIN_RULE_ID,
+  ALLOWANCE_CODE,
+  allowanceTransfer,
+  allowanceValidUntil,
   chainReader,
   checkNewAccount,
   checkPasskeyApproval,
+  hostFunction,
   keepContracts,
+  LocalSigner,
+  ledgerAt,
   parseAddress,
   RpcEventSource,
+  randomNonce,
   readContextRules,
   readContractInstance,
   readHolding,
+  sendAndWait,
+  signAuthEntry,
   simulateRead,
   sleep,
+  transferCall,
+  unsignedAuthEntry,
 } from '@muxledger/stellar';
 import {
   Address,
   Asset,
   Keypair,
+  Operation,
   StrKey,
   scValToNative,
   TransactionBuilder,
@@ -185,6 +197,9 @@ async function makeWithPasskey(token: string, passkey: TestPasskey) {
  */
 async function checkAsShown(token: string, approval: { challenge: string; entry: string }) {
   const { body: view } = await page('view', { token });
+  if (view.kind === 'allowance' || view.kind === 'end_allowance') {
+    return checkAllowanceAsShown(view, approval);
+  }
   if (view.kind !== 'payment') return;
   const { payment, account } = view;
   const asset =
@@ -204,6 +219,73 @@ async function checkAsShown(token: string, approval: { challenge: string; entry:
       fee: fee.paid_by === 'customer' && fee.amount !== null ? BigInt(fee.amount) : null,
     },
     networkPassphrase: chain.networkPassphrase,
+  });
+}
+
+/**
+ * As the signing page checks an allowance (apps/dashboard/lib/sign-check.ts): the verifier and
+ * policy that it names run this build's code, it ends no later than shown, and the entry is exactly
+ * the rule shown; or, to end one, the removal of its rule and nothing else.
+ */
+async function checkAllowanceAsShown(
+  view: {
+    kind: string;
+    account: { address: string };
+    allowance: {
+      asset: { code: string; issuer: string | null };
+      amount: string;
+      per_period: string;
+      period_seconds: number;
+      destination: string;
+      spender: string;
+      valid_until: string | null;
+      rule_id: number | null;
+      verifier: string;
+      policy: string;
+    };
+  },
+  approval: { challenge: string; entry: string },
+) {
+  const { allowance: a, account } = view;
+  const challenge = Buffer.from(approval.challenge, 'base64url');
+  const { networkPassphrase } = chain;
+  if (view.kind === 'end_allowance') {
+    checkPasskeyApproval({
+      entry: approval.entry,
+      challenge,
+      shown: { kind: 'end_allowance', account: account.address, ruleId: a.rule_id! },
+      networkPassphrase,
+    });
+    return;
+  }
+  const network = chainReader(chain.rpc, networkPassphrase);
+  expect(await network.code(a.verifier)).toBe(ALLOWANCE_CODE.verifier);
+  expect(await network.code(a.policy)).toBe(ALLOWANCE_CODE.policy);
+  const until = allowanceValidUntil(approval.entry);
+  expect(until === null).toBe(a.valid_until === null);
+  if (until !== null) {
+    const latest = await chain.rpc.getLatestLedger();
+    expect(until).toBeGreaterThan(latest);
+    expect(until).toBeLessThanOrEqual(ledgerAt(new Date(a.valid_until!), latest) + 120);
+  }
+  const asset = a.asset.issuer === null ? Asset.native() : new Asset(a.asset.code, a.asset.issuer);
+  checkPasskeyApproval({
+    entry: approval.entry,
+    challenge,
+    shown: {
+      kind: 'allowance',
+      account: account.address,
+      token: asset.contractId(networkPassphrase),
+      spender: a.spender,
+      verifier: a.verifier,
+      policy: a.policy,
+      amount: BigInt(a.amount),
+      perPeriod: BigInt(a.per_period),
+      periodSeconds: a.period_seconds,
+      destination: a.destination,
+      validUntilLedger: until,
+    },
+    networkPassphrase,
   });
 }
 
@@ -813,4 +895,158 @@ describe('a business whose customers pay the network fees', () => {
     expect(spent).toBeLessThanOrEqual(BigInt(tx.fee));
     expect(await xlmOf(feeAccount)).toBe(businessBefore);
   }, 600_000);
+});
+
+describe('an allowance that a customer gives a business', () => {
+  it('lets the business key take up to its limits, to its address only, until it is ended', async () => {
+    // A customer with a passkey account and money in it; a shop that is paid at its W... address.
+    const makeAccount = async (ref: string, passkey: TestPasskey) => {
+      const asked = await business('POST', '/v1/accounts', { external_ref: ref });
+      expect(asked.status, JSON.stringify(asked.body)).toBe(201);
+      const made = await makeWithPasskey(tokenOf(asked.body.set_up.url), passkey);
+      expect(made.status, JSON.stringify(made.body)).toBe(200);
+      return {
+        id: asked.body.account.account_id as string,
+        address: made.body.view.account.address as string,
+        deposit: made.body.view.account.deposit_address as string,
+      };
+    };
+    const phone = new TestPasskey();
+    const customer = await makeAccount('subscriber', phone);
+    const shop = await makeAccount('the-shop', new TestPasskey());
+    expect(shop.deposit).toMatch(/^W/);
+    const payer = await chain.holder(usd, 500_000_000n);
+    await chain.transfer(payer, usd.contract, customer.address, 300_000_000n);
+
+    // The business asks for it, with its own key, which MuxLedger never sees.
+    const spender = Keypair.random();
+    const validUntil = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const asked = await business('POST', `/v1/accounts/${customer.id}/allowances`, {
+      asset: usd.contract,
+      amount: '50000000',
+      per_period: '80000000',
+      period_seconds: 3_600,
+      destination: shop.deposit,
+      spender: spender.publicKey(),
+      valid_until: validUntil,
+    });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(201);
+    expect(asked.body).toMatchObject({ status: 'waiting', rule_id: null, tx_hash: null });
+    const allowanceId = asked.body.allowance_id as string;
+    const token = tokenOf(asked.body.url);
+    const { body: view } = await page('view', { token });
+    expect(view).toMatchObject({
+      kind: 'allowance',
+      payment: null,
+      allowance: {
+        asset: { code: 'USDC', issuer: usd.issuer.publicKey(), decimals: 7 },
+        amount: '50000000',
+        per_period: '80000000',
+        period_seconds: 3_600,
+        destination: shop.deposit,
+        spender: spender.publicKey(),
+        status: 'waiting',
+        rule_id: null,
+      },
+    });
+    // Nobody else gives it.
+    expect((await approveWith(token, new TestPasskey())).body.error.code).toBe('signature_invalid');
+
+    // The customer allows it with their passkey (approveWith checks it as the page does).
+    const given = await approveWith(token, phone);
+    expect(given.status, JSON.stringify(given.body)).toBe(200);
+    expect(given.body).toMatchObject({ status: 'confirmed', allowance: { status: 'active' } });
+    const active = (await business('GET', `/v1/allowances/${allowanceId}`)).body;
+    expect(active).toMatchObject({ status: 'active', tx_hash: given.body.tx_hash });
+    const ruleId = active.rule_id as number;
+    expect(ruleId).toBeGreaterThan(ADMIN_RULE_ID);
+    const rule = (
+      await readContextRules(chain.rpc, chain.networkPassphrase, customer.address)
+    ).find((r) => r.id === ruleId);
+    expect(rule).toMatchObject({ name: 'allowance', contract: usd.contract });
+    expect(rule!.validUntil).toBeGreaterThan(await chain.rpc.getLatestLedger());
+
+    // What the business's key signs, under that rule. Anybody sends it.
+    const sender = await chain.fundedAccount();
+    const verifier = view.allowance.verifier as string;
+    const take = async (to: string, amount: bigint, key = spender) => {
+      const call = transferCall({ token: usd.contract, from: customer.address, to, amount });
+      const entry = await signAuthEntry({
+        entry: unsignedAuthEntry({
+          account: customer.address,
+          call,
+          nonce: randomNonce(),
+          expirationLedger: (await chain.rpc.getLatestLedger()) + 60,
+        }),
+        contextRuleId: ruleId,
+        verifier,
+        signer: new LocalSigner(key.secret()),
+        networkPassphrase: chain.networkPassphrase,
+      });
+      return sendAndWait({
+        rpc: chain.rpc,
+        networkPassphrase: chain.networkPassphrase,
+        source: sender,
+        operation: Operation.invokeHostFunction({ func: hostFunction(call), auth: [entry] }),
+      });
+    };
+    // Within the limit, to the shop's W... address, with the helper that a business uses.
+    const first = await allowanceTransfer({
+      rpc: chain.rpc,
+      networkPassphrase: chain.networkPassphrase,
+      account: customer.address,
+      ruleId,
+      token: usd.contract,
+      to: shop.deposit,
+      amount: 50_000_000n,
+      spender: new LocalSigner(spender.secret()),
+    });
+    await sendAndWait({
+      rpc: chain.rpc,
+      networkPassphrase: chain.networkPassphrase,
+      source: sender,
+      operation: Operation.invokeHostFunction({
+        func: hostFunction(first.call),
+        auth: [first.entry],
+      }),
+    });
+    expect(await balance(shop.address)).toBe(50_000_000n);
+    // More at once than allowed, to anybody else, or signed by another key: refused.
+    await expect(take(shop.deposit, 50_000_001n)).rejects.toThrow();
+    await expect(take(Keypair.random().publicKey(), 1_000_000n)).rejects.toThrow();
+    await expect(take(shop.deposit, 1_000_000n, Keypair.random())).rejects.toThrow();
+    // To the shop's own address, which is the same, up to what is left of the period.
+    await take(shop.address, 30_000_000n);
+    expect(await balance(shop.address)).toBe(80_000_000n);
+    await expect(take(shop.deposit, 1n)).rejects.toThrow();
+    expect(await balance(customer.address)).toBe(220_000_000n);
+
+    // The customer ends it.
+    const end = await business('POST', `/v1/allowances/${allowanceId}/end-links`, {});
+    expect(end.status, JSON.stringify(end.body)).toBe(201);
+    expect(end.body).toMatchObject({ kind: 'end_allowance', allowance_id: allowanceId });
+    const endToken = tokenOf(end.body.url);
+    expect((await page('view', { token: endToken })).body).toMatchObject({
+      kind: 'end_allowance',
+      allowance: { status: 'active', rule_id: ruleId },
+    });
+    const ended = await approveWith(endToken, phone);
+    expect(ended.status, JSON.stringify(ended.body)).toBe(200);
+    expect(ended.body).toMatchObject({ status: 'confirmed', allowance: { status: 'ended' } });
+    expect((await business('GET', `/v1/allowances/${allowanceId}`)).body).toMatchObject({
+      status: 'ended',
+      end_tx_hash: ended.body.tx_hash,
+    });
+    const rules = await readContextRules(chain.rpc, chain.networkPassphrase, customer.address);
+    expect(rules.map((r) => r.id)).toEqual([ADMIN_RULE_ID]);
+    // Nothing more can be taken with it, even within its limits.
+    await expect(take(shop.deposit, 1n)).rejects.toThrow();
+    expect(await balance(customer.address)).toBe(220_000_000n);
+    const { rows } = await owner.query<{ event_type: string }>(
+      `SELECT event_type FROM outbox WHERE tenant_id = $1 AND event_type LIKE 'allowance.%'
+        ORDER BY id`,
+      [tenantId],
+    );
+    expect(rows.map((r) => r.event_type)).toEqual(['allowance.active', 'allowance.ended']);
+  }, 900_000);
 });

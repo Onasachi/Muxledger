@@ -1,7 +1,9 @@
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 import {
+  askForAllowance,
   askForDevice,
   askForPayment,
+  askToEndAllowance,
   askToSetUp,
   assetTotals,
   assignSuspense,
@@ -12,6 +14,7 @@ import {
   customerEntries,
   feeAccountOf,
   findByMuxedId,
+  getAllowance,
   getCursor,
   getCustomer,
   getCustomerAccount,
@@ -25,6 +28,7 @@ import {
   LedgerError,
   latestReconciliations,
   listAccountDeposits,
+  listAllowances,
   listAssets,
   listCustomerAccounts,
   listCustomers,
@@ -577,6 +581,131 @@ export function registerRoutes(app: App, options: ApiOptions): void {
           body: present.payment(await cancelSigningRequest(tx, request.apiKey.tenantId, found.id)),
         };
       }),
+  );
+
+  // ------------------------------------------------------------ allowances
+
+  app.post(
+    '/v1/accounts/:id/allowances',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'Ask a customer for an allowance: what your key may take, to one address',
+        description:
+          'Returns the allowance, which waits for the customer, and the link where they approve ' +
+          'or decline it. Once they approve it with their passkey, a rule on their account lets ' +
+          'your key `spender` move up to `amount` at a time, and `per_period` in any ' +
+          '`period_seconds`, of this asset, to `destination` only, until they end it or ' +
+          '`valid_until`. The network enforces it. Passkey accounts only.',
+        tags: ['allowances'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        body: s.CreateAllowance,
+        response: { 201: s.Allowance, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const b = request.body;
+          const tenantId = request.apiKey.tenantId;
+          const asked = await askForAllowance(tx, tenantId, request.params.id, {
+            asset: b.asset,
+            amount: parseAmount(b.amount),
+            perPeriod: b.per_period === undefined ? null : parseAmount(b.per_period),
+            periodSeconds: b.period_seconds,
+            destination: b.destination,
+            spender: b.spender,
+            validUntil: b.valid_until === undefined ? null : timeOf(b.valid_until),
+            returnUrl: b.return_url ?? null,
+            ...(b.expires_in !== undefined && { expiresIn: b.expires_in }),
+          });
+          return {
+            body: present.allowance(await getAllowance(tx, tenantId, asked.request.id)),
+            token: asked.token,
+          };
+        },
+        (body, url) => {
+          body['url'] = url;
+        },
+      ),
+  );
+
+  app.get(
+    '/v1/accounts/:id/allowances',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'The allowances asked of a customer, newest first',
+        tags: ['allowances'],
+        params: s.IdParams,
+        querystring: Type.Object(s.PageQuery),
+        response: { 200: s.page(s.Allowance), ...errors },
+      },
+    },
+    async (request) => {
+      const { limit, cursor } = paging(request.query, /^[0-9a-f-]{36}$/);
+      const allowances = await listAllowances(db, request.apiKey.tenantId, request.params.id, {
+        limit,
+        ...(cursor && { before: cursor }),
+      });
+      return paged(
+        allowances,
+        limit,
+        (a) => present.allowance(a),
+        (a) => a.id,
+      );
+    },
+  );
+
+  app.get(
+    '/v1/allowances/:id',
+    {
+      config: requires('read'),
+      schema: {
+        summary: 'An allowance asked of a customer',
+        tags: ['allowances'],
+        params: s.IdParams,
+        response: { 200: s.Allowance, ...errors },
+      },
+    },
+    async (request) =>
+      present.allowance(await getAllowance(db, request.apiKey.tenantId, request.params.id)),
+  );
+
+  app.post(
+    '/v1/allowances/:id/end-links',
+    {
+      config: requires('write'),
+      schema: {
+        summary: 'A link for the customer to end an allowance that is active',
+        description:
+          'They approve the removal of its rule with their passkey; then it is ended, and your ' +
+          'key can take nothing more.',
+        tags: ['allowances'],
+        headers: idempotencyHeader,
+        params: s.IdParams,
+        body: s.AskCustomer,
+        response: { 201: s.EndLink, ...errors },
+      },
+    },
+    (request, reply) =>
+      ask(
+        request,
+        reply,
+        async (tx) => {
+          const asked = await askToEndAllowance(tx, request.apiKey.tenantId, request.params.id, {
+            returnUrl: request.body.return_url ?? null,
+            ...(request.body.expires_in !== undefined && { expiresIn: request.body.expires_in }),
+          });
+          return { body: present.endLink(asked.request), token: asked.token };
+        },
+        (body, url) => {
+          body['url'] = url;
+        },
+      ),
   );
 
   // ------------------------------------------------------------ customers
@@ -1301,4 +1430,13 @@ function paged<T, U>(
 ) {
   const last = items.length === limit ? items.at(-1) : undefined;
   return { data: items.map(map), next_cursor: last === undefined ? null : cursorOf(last) };
+}
+
+/** A time as the API takes it: ISO 8601. */
+function timeOf(text: string): Date {
+  const time = new Date(text);
+  if (Number.isNaN(time.getTime())) {
+    throw new LedgerError('invalid_request', 'valid_until is not an ISO 8601 time');
+  }
+  return time;
 }

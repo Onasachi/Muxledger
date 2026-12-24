@@ -1,21 +1,23 @@
 /** Turns ledger objects into API bodies. Big integers become strings. */
-import type {
-  AccountDeposit,
-  Asset,
-  AssetTotals,
-  Balance,
-  Customer,
-  CustomerAccount,
-  Delivery,
-  Entry,
-  IgnoredEvent,
-  Reconciliation,
-  SigningRequest,
-  SuspenseItem,
-  Tenant,
-  Transfer,
-  UnlistedToken,
-  Withdrawal,
+import {
+  type AccountDeposit,
+  type Allowance,
+  type Asset,
+  type AssetTotals,
+  allowancePayload,
+  type Balance,
+  type Customer,
+  type CustomerAccount,
+  type Delivery,
+  type Entry,
+  type IgnoredEvent,
+  type Reconciliation,
+  type SigningRequest,
+  type SuspenseItem,
+  type Tenant,
+  type Transfer,
+  type UnlistedToken,
+  type Withdrawal,
 } from '@muxledger/core';
 
 const text = (n: bigint | null) => (n === null ? null : n.toString());
@@ -210,6 +212,23 @@ export const payment = (r: SigningRequest, url: string | null = null) => ({
   expires_at: r.expiresAt.toISOString(),
   created_at: r.createdAt.toISOString(),
   updated_at: r.updatedAt.toISOString(),
+});
+
+export const allowance = (a: Allowance, url: string | null = null) => {
+  const { allowance_id, account_id, external_ref, status, ...rest } = allowancePayload(a);
+  return { allowance_id, account_id, external_ref, status, url, ...rest };
+};
+
+export const endLink = (r: SigningRequest, url: string | null = null) => ({
+  request_id: r.id,
+  kind: r.kind,
+  allowance_id: r.allowanceId!,
+  account_id: r.accountId,
+  status: r.status,
+  url,
+  return_url: r.returnUrl,
+  expires_at: r.expiresAt.toISOString(),
+  created_at: r.createdAt.toISOString(),
 });
 
 export const accountDeposit = (d: AccountDeposit) => ({

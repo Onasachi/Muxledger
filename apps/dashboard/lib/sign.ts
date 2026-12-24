@@ -8,8 +8,31 @@ import { headers } from 'next/headers';
  * browser is a signature, and the signing service checks every one.
  */
 
+/** An allowance: what a business's key may take from the account, to one address. */
+export interface AllowanceView {
+  asset: { code: string; issuer: string | null; decimals: number };
+  amount: string;
+  per_period: string;
+  period_seconds: number;
+  destination: string;
+  spender: string;
+  valid_until: string | null;
+  rule_id: number | null;
+  status:
+    | 'waiting'
+    | 'submitted'
+    | 'active'
+    | 'ended'
+    | 'declined'
+    | 'failed'
+    | 'cancelled'
+    | 'expired';
+  verifier: string | null;
+  policy: string | null;
+}
+
 export interface RequestView {
-  kind: 'set_up' | 'payment' | 'add_device';
+  kind: 'set_up' | 'payment' | 'add_device' | 'allowance' | 'end_allowance';
   status: 'waiting' | 'submitted' | 'confirmed' | 'failed' | 'declined' | 'cancelled' | 'expired';
   business: string;
   expires_at: string;
@@ -28,6 +51,8 @@ export interface RequestView {
     balance: string | null;
     network_fee: { paid_by: 'business' | 'customer'; amount: string | null };
   } | null;
+  /** Of an allowance, and of its end: the allowance. */
+  allowance: AllowanceView | null;
   tx_hash: string | null;
   error: string | null;
 }

@@ -12,6 +12,7 @@ import {
   TransactionBuilder,
   xdr,
 } from '@stellar/stellar-sdk';
+import { parseAddress } from './address.js';
 import { readContractInstance } from './asset.js';
 import {
   type ContractArtifacts,
@@ -23,6 +24,7 @@ import {
   uploadWasm,
 } from './deploy.js';
 import type { RpcClient } from './rpc.js';
+import type { Ed25519Signer } from './signer/types.js';
 import {
   type ContractCall,
   hostFunction,
@@ -36,10 +38,13 @@ import {
   type ContextRule,
   type ExternalSigner,
   externalSignerScVal,
+  type PayoutLimits,
+  payoutLimitsScVal,
   randomNonce,
   readContextRules,
   readGuardians,
   readThreshold,
+  signAuthEntry,
   transferCall,
   unsignedAuthEntry,
   v2Credentials,
@@ -216,6 +221,195 @@ export function addSignerCall(account: string, signer: ExternalSigner): Contract
     method: 'add_signer',
     args: [xdr.ScVal.scvU32(ADMIN_RULE_ID), externalSignerScVal(signer)],
   };
+}
+
+// ---------------------------------------------------------------- allowances
+
+/**
+ * An allowance: a rule that the owner adds to their own account, with which one key of a
+ * business's (the spender) can move up to `amount` of one token at a time, and `perPeriod` in any
+ * `periodSeconds`, to one address only, until it ends. The shared payout policy enforces that on
+ * the network (contracts/payout-policy); the owner can end it whenever they like.
+ */
+export interface AllowanceTerms {
+  /** The owner's account, C... */
+  account: string;
+  /** The contract of the asset. */
+  token: string;
+  /** The business's ed25519 public key, G...: it signs transfers under the rule. */
+  spender: string;
+  /** The shared ed25519 verifier, which checks the spender's signatures. */
+  verifier: string;
+  /** The shared payout policy, which holds the limits. */
+  policy: string;
+  /** The most of one transfer, in the asset's smallest unit. */
+  amount: bigint;
+  /** The most in any `periodSeconds`. */
+  perPeriod: bigint;
+  periodSeconds: number;
+  /** The one address that it pays to: G, C, M or W. M and W count as their base address. */
+  destination: string;
+  /** The last ledger at which it works; null for no end but the owner's. */
+  validUntilLedger: number | null;
+}
+
+/** The name of an allowance's rule, on the network. */
+export const ALLOWANCE_RULE_NAME = 'allowance';
+/** What the payout policy takes, at least and at most (contracts/payout-policy). */
+const MIN_PERIOD = 3_600;
+const MAX_PERIOD = 31_536_000;
+
+/** Ledgers close about every five seconds. */
+export const LEDGER_SECONDS = 5;
+
+/** The ledger that closes at about `time`, reckoned from the latest one, at five seconds each. */
+export function ledgerAt(time: Date, latestLedger: number, now = Date.now()): number {
+  const seconds = (time.getTime() - now) / 1_000;
+  return latestLedger + Math.max(0, Math.ceil(seconds / LEDGER_SECONDS));
+}
+
+/** The limits of an allowance, as the payout policy keeps them. */
+export function allowanceLimits(terms: AllowanceTerms): PayoutLimits {
+  if (terms.amount <= 0n || terms.perPeriod < terms.amount || terms.perPeriod >= 2n ** 127n) {
+    throw new Error('an allowance takes a positive amount, and at least as much per period');
+  }
+  if (
+    !Number.isInteger(terms.periodSeconds) ||
+    terms.periodSeconds < MIN_PERIOD ||
+    terms.periodSeconds > MAX_PERIOD
+  ) {
+    throw new Error(`an allowance's period is ${MIN_PERIOD} to ${MAX_PERIOD} seconds`);
+  }
+  return {
+    maxPerTransfer: terms.amount,
+    maxPerWindow: terms.perPeriod,
+    windowSeconds: BigInt(terms.periodSeconds),
+    // The policy keeps base addresses, and compares M... and W... destinations by theirs.
+    allowedDestinations: [parseAddress(terms.destination).base],
+  };
+}
+
+/** Adds an allowance's rule to the owner's account: `add_context_rule`. The owner approves it. */
+export function addAllowanceCall(terms: AllowanceTerms): ContractCall {
+  if (!StrKey.isValidEd25519PublicKey(terms.spender)) {
+    throw new Error('the spender is the G... public key of an ed25519 key');
+  }
+  if (
+    terms.validUntilLedger !== null &&
+    (!Number.isInteger(terms.validUntilLedger) ||
+      terms.validUntilLedger < 1 ||
+      terms.validUntilLedger > 0xffffffff)
+  ) {
+    throw new Error('valid_until is a ledger number');
+  }
+  const limits = allowanceLimits(terms);
+  return {
+    contract: terms.account,
+    method: 'add_context_rule',
+    args: [
+      xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('CallContract'), new Address(terms.token).toScVal()]),
+      xdr.ScVal.scvString(ALLOWANCE_RULE_NAME),
+      terms.validUntilLedger === null
+        ? xdr.ScVal.scvVoid()
+        : xdr.ScVal.scvU32(terms.validUntilLedger),
+      xdr.ScVal.scvVec([
+        externalSignerScVal({
+          verifier: terms.verifier,
+          publicKey: StrKey.decodeEd25519PublicKey(terms.spender),
+        }),
+      ]),
+      xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: new Address(terms.policy).toScVal(),
+          val: payoutLimitsScVal(limits),
+        }),
+      ]),
+    ],
+  };
+}
+
+/** Removes a rule of the owner's account, which ends an allowance: `remove_context_rule`. */
+export function removeRuleCall(account: string, ruleId: number): ContractCall {
+  if (!Number.isInteger(ruleId) || ruleId <= ADMIN_RULE_ID || ruleId > 0xffffffff) {
+    throw new Error("an allowance's rule is a number above 0");
+  }
+  return { contract: account, method: 'remove_context_rule', args: [xdr.ScVal.scvU32(ruleId)] };
+}
+
+/** The ID of the rule that `add_context_rule` returned, from a transaction's return value. */
+export function addedRuleId(returnValue: xdr.ScVal | null): number | null {
+  if (!returnValue) return null;
+  try {
+    const rule = scValToNative(returnValue) as { id?: unknown };
+    return typeof rule?.id === 'number' && Number.isInteger(rule.id) ? rule.id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The ledger until which an entry's `add_context_rule` works: null for none. Throws if it is none. */
+export function allowanceValidUntil(entry: string): number | null {
+  const root = xdr.SorobanAuthorizationEntry.fromXDR(entry, 'base64').rootInvocation.function;
+  if (root.type !== 'sorobanAuthorizedFunctionTypeContractFn') throw new Error('not a call');
+  const { functionName, args } = root.contractFn;
+  if (functionName.toString() !== 'add_context_rule' || args.length !== 5) {
+    throw new Error('it adds no rule');
+  }
+  const until = args[2]!;
+  if (until.type === 'scvVoid') return null;
+  if (until.type !== 'scvU32') throw new Error('its end is not a ledger');
+  return scValToNative(until) as number;
+}
+
+/**
+ * For the business: its spender key's signature of a transfer under an allowance, rule `ruleId`
+ * of the customer's account, from that account to `to`. Anybody can then send it, with
+ * `Operation.invokeHostFunction({ func: hostFunction(call), auth: [entry] })` (as `sendAndWait`
+ * does). The network refuses it beyond the allowance's limits, to any other address, or once the
+ * allowance ended.
+ */
+export async function allowanceTransfer(params: {
+  rpc: RpcClient;
+  networkPassphrase: string;
+  account: string;
+  ruleId: number;
+  token: string;
+  to: string;
+  amount: bigint;
+  spender: Ed25519Signer;
+  /** How many ledgers from now the signature can be used: 60 (about five minutes) unless said. */
+  ledgers?: number;
+}): Promise<{ call: ContractCall; entry: xdr.SorobanAuthorizationEntry }> {
+  const { rpc, networkPassphrase } = params;
+  const key = Buffer.from(await params.spender.publicKey());
+  const rule = (await readContextRules(rpc, networkPassphrase, params.account)).find(
+    (r) => r.id === params.ruleId,
+  );
+  const signer = rule?.signers.find(
+    (s) => s.kind === 'external' && Buffer.from(s.publicKey).equals(key),
+  );
+  if (!rule || signer?.kind !== 'external') {
+    throw new Error(`rule ${params.ruleId} of ${params.account} is no allowance of this key`);
+  }
+  const call = transferCall({
+    token: params.token,
+    from: params.account,
+    to: params.to,
+    amount: params.amount,
+  });
+  const entry = await signAuthEntry({
+    entry: unsignedAuthEntry({
+      account: params.account,
+      call,
+      nonce: randomNonce(),
+      expirationLedger: (await rpc.getLatestLedger()) + (params.ledgers ?? 60),
+    }),
+    contextRuleId: params.ruleId,
+    verifier: signer.verifier,
+    signer: params.spender,
+    networkPassphrase,
+  });
+  return { call, entry };
 }
 
 /**
@@ -521,7 +715,8 @@ export async function sendSponsored(params: {
 
 /**
  * What a customer is shown, and so all that their passkey may be asked to sign: a payment out of
- * their account, with the network fee that they pay back if they do; or a new signer for it.
+ * their account, with the network fee that they pay back if they do; a new signer for it; an
+ * allowance for a business; or the end of one.
  */
 export type ShownApproval =
   | {
@@ -537,7 +732,9 @@ export type ShownApproval =
        */
       fee: bigint | null;
     }
-  | { kind: 'add_device'; account: string; signer: ExternalSigner };
+  | { kind: 'add_device'; account: string; signer: ExternalSigner }
+  | ({ kind: 'allowance' } & AllowanceTerms)
+  | { kind: 'end_allowance'; account: string; ruleId: number };
 
 /** The forwarder, fee and collector of a forwarded call, or null if it is not one. */
 function forwardedBy(
@@ -592,6 +789,12 @@ export function checkPasskeyApproval(params: {
     if (!is(invocation(addSignerCall(shown.account, shown.signer)))) {
       throw new Error('it adds another signer than the new device');
     }
+  } else if (shown.kind === 'allowance') {
+    if (!is(invocation(addAllowanceCall(shown)))) throw new Error('it is not the allowance shown');
+  } else if (shown.kind === 'end_allowance') {
+    if (!is(invocation(removeRuleCall(shown.account, shown.ruleId)))) {
+      throw new Error('it does not end the allowance shown, and nothing else');
+    }
   } else {
     const call = transferCall({
       token: shown.token,
@@ -631,6 +834,16 @@ export const ACCOUNT_CODE = {
   account: '4077e61267e3e8ecdb0f743b1531f6773a4f7d6477a367977b7a44c2aa0e0191',
   verifier: '8d180314a1829cb9f7818888dee629567b0ad98fe8eb4f8c53d84322af2f5173',
   threshold: '25702c88798d1a8dc0dd5ff934197acd438042d1ee409530b5299a03e5fca5fb',
+} as const;
+
+/**
+ * The code of the shared contracts that an allowance names, in this build (as SHA256SUMS has
+ * them): its spender's signatures are checked by this ed25519 verifier, and its limits kept by
+ * this payout policy, the shared ones that this build deploys.
+ */
+export const ALLOWANCE_CODE = {
+  verifier: 'e322eb2edc9ec43ccacbe3a78430878054002f5f5f5f931cf203eccd6e7bd67a',
+  policy: 'bb8b25704a1a8cd3379c6986f2be6dbb38121e1d6909a70460c88cf90b56919a',
 } as const;
 
 /** What the check of a new account reads of the network. */

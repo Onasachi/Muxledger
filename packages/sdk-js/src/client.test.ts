@@ -258,6 +258,52 @@ describe('accounts that customers hold', () => {
     ]);
   });
 
+  it('asks for allowances, reads them, and asks for links to end them', async () => {
+    const { mux, requests, header } = client(
+      { status: 201, body: { allowance_id: 'al1', status: 'waiting', url: 'https://s/x' } },
+      { body: { allowance_id: 'al1', status: 'active', rule_id: 3 } },
+      { body: { data: [], next_cursor: null } },
+      { status: 201, body: { kind: 'end_allowance', allowance_id: 'al1', url: 'https://s/y' } },
+    );
+    const asked = await mux.allowances.create(
+      'a1',
+      {
+        asset: 'native',
+        amount: 50_000_000n,
+        per_period: '50000000',
+        period_seconds: 2_592_000,
+        destination: 'W...',
+        spender: 'G...',
+        valid_until: '2027-01-24T00:00:00Z',
+        return_url: 'https://shop.test/back',
+      },
+      { idempotencyKey: 'sub-42' },
+    );
+    expect(asked.url).toBe('https://s/x');
+    expect(header(0, 'idempotency-key')).toBe('sub-42');
+    expect((await mux.allowances.get('al1')).rule_id).toBe(3);
+    await mux.allowances.list('a/1', { limit: 10 });
+    expect((await mux.allowances.endLink('al1', { return_url: 'https://shop.test/x' })).url).toBe(
+      'https://s/y',
+    );
+    expect(requests.map((r) => [r.init.method, r.url, r.init.body ?? null])).toEqual([
+      [
+        'POST',
+        'https://mux.test/v1/accounts/a1/allowances',
+        '{"asset":"native","amount":"50000000","per_period":"50000000","period_seconds":2592000,' +
+          '"destination":"W...","spender":"G...","valid_until":"2027-01-24T00:00:00Z",' +
+          '"return_url":"https://shop.test/back"}',
+      ],
+      ['GET', 'https://mux.test/v1/allowances/al1', null],
+      ['GET', 'https://mux.test/v1/accounts/a%2F1/allowances?limit=10', null],
+      [
+        'POST',
+        'https://mux.test/v1/allowances/al1/end-links',
+        '{"return_url":"https://shop.test/x"}',
+      ],
+    ]);
+  });
+
   it('waits for a payment until it is done with, whichever way', async () => {
     const { mux } = client(
       { body: { payment_id: 'p1', status: 'waiting' } },

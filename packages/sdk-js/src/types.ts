@@ -291,6 +291,63 @@ export interface Payment {
   updated_at: string;
 }
 
+export type AllowanceStatus =
+  | 'waiting'
+  | 'submitted'
+  | 'active'
+  | 'ended'
+  | 'declined'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+/**
+ * An allowance: once `active`, your key `spender` can move up to `amount` at a time, and
+ * `per_period` in any `period_seconds`, of `asset`, from the customer's account to `destination`
+ * only, signing under rule `rule_id` of their account, until it is `ended`.
+ */
+export interface Allowance {
+  allowance_id: string;
+  account_id: string;
+  /** Your own ID of the customer whose account it is. */
+  external_ref: string;
+  status: AllowanceStatus;
+  /** In the answer to the call that made it, and nowhere else. Send your customer there. */
+  url: string | null;
+  asset: string;
+  asset_contract: string;
+  amount: Amount;
+  per_period: Amount;
+  period_seconds: number;
+  destination: string;
+  spender: string;
+  valid_until: string | null;
+  /** Its rule on the customer's account, once active. */
+  rule_id: number | null;
+  tx_hash: string | null;
+  error: string | null;
+  ended_at: string | null;
+  end_tx_hash: string | null;
+  return_url: string | null;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A link for the customer to end an allowance. */
+export interface EndLink {
+  request_id: string;
+  kind: 'end_allowance';
+  allowance_id: string;
+  account_id: string;
+  status: PaymentStatus;
+  /** In the answer to the call that made it, and nowhere else. Send your customer there. */
+  url: string | null;
+  return_url: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
 /** Where the network fees of your customers come from. */
 export interface FeeAccount {
   address: string;
@@ -375,12 +432,19 @@ interface PaymentData {
   network_fee: Amount | null;
 }
 
+/** An allowance, as webhooks report it: as the API has it, without the link. */
+type AllowanceData = Omit<Allowance, 'url'>;
+
 export type WebhookEvent =
   | Event<'account.ready', { account: AccountData }>
   | Event<'payment.confirmed', { payment: PaymentData }>
   | Event<'payment.failed', { payment: PaymentData }>
   | Event<'payment.declined', { payment: PaymentData }>
   | Event<'device.added', { account: AccountData; passkeys: number }>
+  | Event<'allowance.active', { allowance: AllowanceData }>
+  | Event<'allowance.ended', { allowance: AllowanceData }>
+  | Event<'allowance.declined', { allowance: AllowanceData }>
+  | Event<'allowance.failed', { allowance: AllowanceData }>
   | Event<
       'deposit.received',
       {

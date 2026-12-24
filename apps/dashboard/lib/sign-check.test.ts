@@ -3,12 +3,15 @@ import {
   ACCOUNT_CODE,
   AccountCheckError,
   type AccountReader,
+  ALLOWANCE_CODE,
+  addAllowanceCall,
   addSignerCall,
   hostFunction,
   passkeyAuthorization,
   passkeyForwardAuthorization,
   passkeyKeyData,
   passkeyPublicKey,
+  removeRuleCall,
   transferCall,
 } from '@muxledger/stellar';
 import {
@@ -24,7 +27,15 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 
-const { assetContract, checkAccount, checkDevice, checkPayment } = await import('./sign-check.js');
+const {
+  assetContract,
+  CannotRead,
+  checkAccount,
+  checkAllowance,
+  checkDevice,
+  checkEndAllowance,
+  checkPayment,
+} = await import('./sign-check.js');
 
 const PASSPHRASE = Networks.TESTNET;
 const usdc = { code: 'USDC', issuer: Keypair.random().publicKey() };
@@ -250,5 +261,159 @@ describe('the check of a new account, after a set-up with a passkey', () => {
     await expect(check(network(keyOf(domain)), 'other.example.com')).rejects.toBeInstanceOf(
       AccountCheckError,
     );
+  });
+});
+
+describe('the check of what a customer is to sign for an allowance', () => {
+  const verifier = StrKey.encodeContract(randomBytes(32));
+  const policy = StrKey.encodeContract(randomBytes(32));
+  const spender = Keypair.random().publicKey();
+  const now = Date.parse('2026-12-24T12:00:00Z');
+  const latest = 500_000;
+  const validUntil = '2027-01-24T12:00:00.000Z';
+  const ledger = latest + (Date.parse(validUntil) - now) / 5_000;
+  const read = (code: Record<string, string | null> = {}) => ({
+    code: async (contract: string) =>
+      contract in code
+        ? code[contract]!
+        : contract === verifier
+          ? ALLOWANCE_CODE.verifier
+          : contract === policy
+            ? ALLOWANCE_CODE.policy
+            : null,
+    latestLedger: async () => latest,
+  });
+  const terms = {
+    account,
+    token,
+    spender,
+    verifier,
+    policy,
+    amount: 50_000_000n,
+    perPeriod: 50_000_000n,
+    periodSeconds: 2_592_000,
+    destination,
+    validUntilLedger: ledger as number | null,
+  };
+  const allow = (changes: Partial<typeof terms> = {}) =>
+    passkey(
+      passkeyAuthorization({
+        account,
+        call: addAllowanceCall({ ...terms, ...changes }),
+        expirationLedger: latest + 120,
+        networkPassphrase: PASSPHRASE,
+      }),
+    );
+  const shownAllowance = (changes: object = {}) => ({
+    account,
+    asset: usdc,
+    amount: '50000000',
+    per_period: '50000000',
+    period_seconds: 2_592_000,
+    destination,
+    spender,
+    valid_until: validUntil as string | null,
+    verifier,
+    policy,
+    ...changes,
+  });
+  const check = (
+    approval: ReturnType<typeof allow>,
+    shown = shownAllowance(),
+    reader: ReturnType<typeof read> = read(),
+  ) => checkAllowance({ approval, shown, networkPassphrase: PASSPHRASE, read: reader, now });
+
+  it('passes the allowance shown, in the shared contracts of this build', async () => {
+    await expect(check(allow())).resolves.toBeUndefined();
+    await expect(
+      check(allow({ validUntilLedger: null }), shownAllowance({ valid_until: null })),
+    ).resolves.toBeUndefined();
+    // A little earlier than shown is no harm, and a few minutes later is time going by.
+    await expect(check(allow({ validUntilLedger: ledger - 1_000 }))).resolves.toBeUndefined();
+    await expect(check(allow({ validUntilLedger: ledger + 120 }))).resolves.toBeUndefined();
+  });
+
+  it('refuses another spender, destination, limit, token or end', async () => {
+    for (const changes of [
+      { spender: Keypair.random().publicKey() },
+      { destination: Keypair.random().publicKey() },
+      { amount: 50_000_001n, perPeriod: 50_000_001n },
+      { perPeriod: 100_000_000n },
+      { periodSeconds: 86_400 },
+      { token: assetContract({ code: 'XLM', issuer: null }, PASSPHRASE) },
+    ]) {
+      await expect(check(allow(changes)), JSON.stringify(Object.keys(changes))).rejects.toThrow(
+        'not the allowance shown',
+      );
+    }
+    await expect(check(allow({ validUntilLedger: ledger + 121 }))).rejects.toThrow(
+      'another time than shown',
+    );
+    await expect(check(allow({ validUntilLedger: latest }))).rejects.toThrow(
+      'another time than shown',
+    );
+    await expect(check(allow({ validUntilLedger: null }))).rejects.toThrow('otherwise than shown');
+    await expect(check(allow(), shownAllowance({ valid_until: null }))).rejects.toThrow(
+      'otherwise than shown',
+    );
+    await expect(
+      check(allow(), shownAllowance({ spender: Keypair.random().publicKey() })),
+    ).rejects.toThrow('not the allowance shown');
+    const ending = passkey(
+      passkeyAuthorization({
+        account,
+        call: removeRuleCall(account, 2),
+        expirationLedger: latest + 120,
+        networkPassphrase: PASSPHRASE,
+      }),
+    );
+    await expect(check(ending)).rejects.toThrow('adds no rule');
+  });
+
+  it('refuses a verifier or payout policy that runs other code, and says when it cannot read', async () => {
+    const other = randomBytes(32).toString('hex');
+    await expect(check(allow(), shownAllowance(), read({ [verifier]: other }))).rejects.toThrow(
+      'verifier runs other code',
+    );
+    await expect(check(allow(), shownAllowance(), read({ [policy]: null }))).rejects.toThrow(
+      'policy runs other code',
+    );
+    // What the signing service names is checked, not taken: a policy of its own, said to be ours.
+    const theirs = StrKey.encodeContract(randomBytes(32));
+    await expect(
+      check(allow({ policy: theirs }), shownAllowance({ policy: theirs })),
+    ).rejects.toThrow('policy runs other code');
+    const down = {
+      code: async () => {
+        throw new Error('down');
+      },
+      latestLedger: async () => latest,
+    };
+    await expect(check(allow(), shownAllowance(), down)).rejects.toBeInstanceOf(CannotRead);
+  });
+
+  it('passes the end of the allowance shown, and nothing else', () => {
+    const ending = (call = removeRuleCall(account, 3)) =>
+      passkey(
+        passkeyAuthorization({
+          account,
+          call,
+          expirationLedger: latest + 120,
+          networkPassphrase: PASSPHRASE,
+        }),
+      );
+    const end = { account, rule_id: 3 };
+    expect(() => checkEndAllowance(ending(), end, PASSPHRASE)).not.toThrow();
+    expect(() => checkEndAllowance(ending(removeRuleCall(account, 4)), end, PASSPHRASE)).toThrow(
+      'does not end the allowance',
+    );
+    expect(() =>
+      checkEndAllowance(
+        ending(transferCall({ token, from: account, to: destination, amount: 1n })),
+        end,
+        PASSPHRASE,
+      ),
+    ).toThrow('does not end the allowance');
+    expect(() => checkEndAllowance(ending(), { account, rule_id: 0 }, PASSPHRASE)).toThrow();
   });
 });

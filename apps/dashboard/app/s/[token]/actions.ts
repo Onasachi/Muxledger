@@ -10,9 +10,13 @@ import {
   signCall,
 } from '@/lib/sign';
 import {
+  CannotRead,
   checkAccount,
+  checkAllowance,
   checkDevice,
+  checkEndAllowance,
   checkPayment,
+  type ShownAllowance,
   type ShownPayment,
   verifierOnChain,
 } from '@/lib/sign-check';
@@ -53,6 +57,32 @@ function shownOf(shown: ShownPayment | null): ShownPayment | null {
     amount: text(shown.amount, 40),
     destination: text(shown.destination, 69),
     fee: shown.fee === null ? null : text(shown.fee, 40),
+  };
+}
+
+/** What the page shows, and so all that the customer may be asked to sign. */
+export type Shown =
+  | { payment: ShownPayment }
+  | { allowance: ShownAllowance }
+  | { end: { account: string; rule_id: number } };
+
+/** The allowance that the browser showed, as it hands it back. */
+function allowanceOf(shown: ShownAllowance | undefined): ShownAllowance | null {
+  if (!shown || typeof shown !== 'object' || !shown.asset) return null;
+  return {
+    account: text(shown.account, 56),
+    asset: {
+      code: text(shown.asset.code, 12),
+      issuer: shown.asset.issuer === null ? null : text(shown.asset.issuer, 56),
+    },
+    amount: text(shown.amount, 40),
+    per_period: text(shown.per_period, 40),
+    period_seconds: Number(shown.period_seconds),
+    destination: text(shown.destination, 69),
+    spender: text(shown.spender, 56),
+    valid_until: shown.valid_until === null ? null : text(shown.valid_until, 40),
+    verifier: text(shown.verifier, 56),
+    policy: text(shown.policy, 56),
   };
 }
 
@@ -150,15 +180,55 @@ export async function finishWallet(
 
 export async function beginApproval(
   token: string,
-  /** The payment that the page shows, as the browser has it. */
-  shown: ShownPayment | null,
+  /** What the page shows, as the browser has it. */
+  shown: Shown | null,
 ): Promise<Result<{ approval: ApprovalOptions }>> {
   return guarded(async () => {
     const approval = await signCall<ApprovalOptions>('/v1/approve/begin', {
       token: text(token, 64),
     });
+    if (shown && 'allowance' in shown) {
+      try {
+        const allowance = allowanceOf(shown.allowance);
+        if (!allowance) throw new Error('no allowance is shown');
+        await checkAllowance({
+          approval,
+          shown: allowance,
+          networkPassphrase: networkPassphrase(),
+        });
+      } catch (error) {
+        if (error instanceof CannotRead) {
+          console.error('the signing page cannot read the network:', error.message);
+          throw new SignError(
+            503,
+            'unavailable',
+            'This page could not read the network, to check what you would allow. Nothing was signed: try again in a moment.',
+          );
+        }
+        throw refused(
+          error,
+          'What you would sign is not exactly the allowance shown here, so nothing was signed. Reload the page, and allow it again if it is right.',
+        );
+      }
+      return { approval };
+    }
+    if (shown && 'end' in shown) {
+      try {
+        checkEndAllowance(
+          approval,
+          { account: text(shown.end?.account, 56), rule_id: Number(shown.end?.rule_id) },
+          networkPassphrase(),
+        );
+      } catch (error) {
+        throw refused(
+          error,
+          'What you would sign does not just end this allowance, so nothing was signed. Reload the page, and try again.',
+        );
+      }
+      return { approval };
+    }
     try {
-      const payment = shownOf(shown);
+      const payment = shownOf(shown && 'payment' in shown ? shown.payment : null);
       if (!payment) throw new Error('no payment is shown');
       checkPayment(approval, payment, networkPassphrase());
     } catch (error) {

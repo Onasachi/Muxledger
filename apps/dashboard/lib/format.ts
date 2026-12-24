@@ -38,6 +38,26 @@ function plainNumber(typed: string): string | null {
   return null;
 }
 
+/** A period, for people: "30 days", "week", "2 hours". */
+export function formatPeriod(seconds: number): string {
+  const plural = (n: number, unit: string) => (n === 1 ? unit : `${n} ${unit}s`);
+  if (seconds % 604_800 === 0 && seconds / 604_800 <= 4) return plural(seconds / 604_800, 'week');
+  if (seconds % 86_400 === 0) return plural(seconds / 86_400, 'day');
+  if (seconds % 3_600 === 0) return plural(seconds / 3_600, 'hour');
+  if (seconds % 60 === 0) return plural(seconds / 60, 'minute');
+  return plural(seconds, 'second');
+}
+
+/** A day, for people: "24 Jan 2027", in UTC. */
+export function formatDay(iso: string): string {
+  return new Date(iso).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 export function shorten(text: string, head = 6, tail = 6): string {
   return text.length <= head + tail + 1 ? text : `${text.slice(0, head)}…${text.slice(-tail)}`;
 }

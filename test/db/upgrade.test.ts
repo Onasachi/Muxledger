@@ -9,7 +9,9 @@ import {
   bookEvent,
   checkInvariants,
   createApiKey,
+  createAsset,
   createCustomer,
+  createTenant,
   customerBalances,
   Database,
   derivedUuid,
@@ -1702,4 +1704,105 @@ it('a database does not take itself for another one, because it says differently
   await db.close();
   await admin.query(`DROP DATABASE ${same} WITH (FORCE)`);
   await admin.end();
+});
+
+it('requests from before allowances stay as they were, and allowances can be asked for after', async () => {
+  const name = `upgrade_${randomUUID().slice(0, 8)}`;
+  const admin = new pg.Client({ connectionString: inject('databaseUrl') });
+  await admin.connect();
+  await admin.query(`CREATE DATABASE ${name}`);
+  const url = new URL(inject('databaseUrl'));
+  url.pathname = `/${name}`;
+  const db = new Database(url.href);
+  try {
+    // As 0030 had it. (What this build grants is about columns that come later.)
+    await expect(migrate(db, await only(30))).rejects.toThrow('per_period');
+    const tenant = await db.tx((tx) =>
+      createTenant(tx, { name: 'Acme', account: contractId(), startLedger: 1_000 }),
+    );
+    const asset = await db.tx((tx) =>
+      createAsset(tx, {
+        tenantId: tenant.id,
+        contract: contractId(),
+        code: 'USDC',
+        issuer: Keypair.random().publicKey(),
+        decimals: 7,
+        openingBalance: 0n,
+        openingLedger: 1_000,
+      }),
+    );
+    const b = { tenant, asset };
+    const upgrade = async () => void (await migrate(db, MIGRATIONS));
+    const { rows } = await db.query<{ id: string }>(
+      `INSERT INTO customer_accounts (tenant_id, external_ref, muxed_id)
+       VALUES ($1, 'ada', 1000000042) RETURNING id`,
+      [b.tenant.id],
+    );
+    const account = rows[0]!.id;
+    await db.query(`UPDATE customer_accounts SET kind = 'passkey', address = $2 WHERE id = $1`, [
+      account,
+      contractId(),
+    ]);
+    const ask = (kind: string, columns: string[] = [], values: unknown[] = []) =>
+      db.query<{ id: string }>(
+        `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash,
+                                       expires_at${columns.map((c) => `, ${c}`).join('')})
+         VALUES ($1, $2, $3, sha256(random()::text::bytea), now() + interval '1 hour'
+                 ${values.map((_, i) => `, $${i + 4}`).join('')})
+         RETURNING id`,
+        [b.tenant.id, account, kind, ...values],
+      );
+    await ask('set_up');
+    await ask('add_device');
+    const paid = (
+      await ask(
+        'payment',
+        ['asset_id', 'amount', 'destination'],
+        [b.asset.id, '25', Keypair.random().publicKey()],
+      )
+    ).rows[0]!.id;
+    await db.query(
+      `UPDATE signing_requests SET status = 'submitted', challenge = sha256('c'),
+              entry = 'e', expiration_ledger = 9 WHERE id = $1`,
+      [paid],
+    );
+    await db.query(`UPDATE signing_requests SET status = 'confirmed' WHERE id = $1`, [paid]);
+    const was = (await db.query('SELECT * FROM signing_requests ORDER BY id')).rows;
+
+    await upgrade();
+    const now = (await db.query('SELECT * FROM signing_requests ORDER BY id')).rows;
+    expect(now).toEqual(
+      was.map((r) => ({
+        ...r,
+        per_period: null,
+        period_seconds: null,
+        spender: null,
+        valid_until: null,
+        rule_id: null,
+        allowance_id: null,
+      })),
+    );
+    // An allowance carries its limits; a payment carries none of them; there is no other kind.
+    const spender = Keypair.random().publicKey();
+    const limits = ['asset_id', 'amount', 'destination', 'per_period', 'period_seconds', 'spender'];
+    const to = Keypair.random().publicKey();
+    await expect(
+      ask('allowance', limits, [b.asset.id, '25', to, '50', 3_600, spender]),
+    ).resolves.toBeTruthy();
+    await expect(
+      ask('allowance', limits, [b.asset.id, '25', to, '24', 3_600, spender]),
+    ).rejects.toThrow('signing_requests_payment');
+    await expect(
+      ask(
+        'payment',
+        ['asset_id', 'amount', 'destination', 'spender'],
+        [b.asset.id, '25', to, spender],
+      ),
+    ).rejects.toThrow('signing_requests_payment');
+    await expect(ask('wire')).rejects.toThrow('signing_requests_kind_check');
+  } finally {
+    await db.close();
+    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+    await admin.end();
+  }
 });

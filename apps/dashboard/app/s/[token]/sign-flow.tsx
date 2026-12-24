@@ -4,7 +4,6 @@ import { isConnected, requestAccess, signMessage, signTransaction } from '@stell
 import { useRouter } from 'next/navigation';
 import { useState, useTransition } from 'react';
 import type { ApprovalOptions, PasskeyOptions, RequestView } from '@/lib/sign';
-import type { ShownPayment } from '@/lib/sign-check';
 import { madeKey } from './account-check';
 import {
   askForBackup,
@@ -15,6 +14,7 @@ import {
   finishApproval,
   finishPasskey,
   finishWallet,
+  type Shown,
 } from './actions';
 
 // ---------------------------------------------------------------- passkeys, as browsers have them
@@ -131,16 +131,38 @@ async function connectWallet(): Promise<string> {
   return access.address;
 }
 
-/** The payment as this page shows it: what the customer may be asked to sign, and no more. */
-function shownPayment(view: RequestView): ShownPayment | null {
-  const { payment, account } = view;
-  if (!payment || !account.address) return null;
+/** What this page shows: what the customer may be asked to sign, and no more. */
+function shownOf(view: RequestView): Shown | null {
+  const { payment, allowance, account } = view;
+  if (!account.address) return null;
+  if (view.kind === 'allowance' && allowance?.verifier && allowance.policy) {
+    return {
+      allowance: {
+        account: account.address,
+        asset: { code: allowance.asset.code, issuer: allowance.asset.issuer },
+        amount: allowance.amount,
+        per_period: allowance.per_period,
+        period_seconds: allowance.period_seconds,
+        destination: allowance.destination,
+        spender: allowance.spender,
+        valid_until: allowance.valid_until,
+        verifier: allowance.verifier,
+        policy: allowance.policy,
+      },
+    };
+  }
+  if (view.kind === 'end_allowance' && allowance?.rule_id != null) {
+    return { end: { account: account.address, rule_id: allowance.rule_id } };
+  }
+  if (!payment) return null;
   return {
-    account: account.address,
-    asset: { code: payment.asset.code, issuer: payment.asset.issuer },
-    amount: payment.amount,
-    destination: payment.destination,
-    fee: payment.network_fee.paid_by === 'customer' ? payment.network_fee.amount : null,
+    payment: {
+      account: account.address,
+      asset: { code: payment.asset.code, issuer: payment.asset.issuer },
+      amount: payment.amount,
+      destination: payment.destination,
+      fee: payment.network_fee.paid_by === 'customer' ? payment.network_fee.amount : null,
+    },
   };
 }
 
@@ -236,7 +258,7 @@ export function SignFlow({
   const approve = (prepared: Extract<ApprovalOptions, { method: 'passkey' }> | null = null) =>
     run(async () => {
       setStep('Preparing…');
-      const options = prepared ?? ok(await beginApproval(token, shownPayment(view))).approval;
+      const options = prepared ?? ok(await beginApproval(token, shownOf(view))).approval;
       if (options.method === 'passkey') {
         setStep('Confirm with your passkey…');
         const answer = await signWithPasskey(options);
@@ -364,6 +386,33 @@ export function SignFlow({
             </button>
           </li>
         </ol>
+        {status}
+      </section>
+    );
+  }
+
+  if (view.kind === 'allowance' || view.kind === 'end_allowance') {
+    const ending = view.kind === 'end_allowance';
+    return (
+      <section className="grid gap-4">
+        <p className="text-sm text-soft">
+          {ending
+            ? `Once it is ended, ${view.business} can take nothing more from your account this way.`
+            : `Only allow this if you expect it. ${view.business} cannot take anything without it.`}
+        </p>
+        <div className="grid gap-3 sm:grid-cols-[2fr_1fr]">
+          <button
+            type="button"
+            className="button py-3"
+            disabled={pending}
+            onClick={() => approve()}
+          >
+            {ending ? 'End it with my passkey' : 'Allow with my passkey'}
+          </button>
+          <button type="button" className="button-quiet py-3" disabled={pending} onClick={refuse}>
+            {ending ? 'Keep it' : 'Decline'}
+          </button>
+        </div>
         {status}
       </section>
     );

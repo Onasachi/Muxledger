@@ -2,11 +2,13 @@ import type {
   Account,
   AccountBalance,
   AccountDeposit,
+  Allowance,
   AssetInfo,
   Balance,
   CreatedAccount,
   Customer,
   Delivery,
+  EndLink,
   Entry,
   FeeAccount,
   IgnoredEvent,
@@ -174,6 +176,51 @@ export class MuxLedger {
         await sleep(options.pollMs ?? 2_000);
       }
     },
+  };
+
+  /**
+   * Allowances: what a customer with a passkey account lets your key take, to one address, up to
+   * a limit, until they end it. They approve it once; the network enforces it.
+   */
+  readonly allowances = {
+    /** Asks the customer for an allowance. The link to send them to is in this answer only. */
+    create: (
+      accountId: string,
+      params: {
+        /** `native`, `CODE:ISSUER`, or the asset contract. */
+        asset: string;
+        /** The most of one payment, in the asset's smallest unit. */
+        amount: string | bigint;
+        /** The most in any period; `amount` unless said. */
+        per_period?: string | bigint;
+        /** 3600 to 31536000. */
+        period_seconds: number;
+        /** The one address that it pays to: G, M, C or W (M and W count as their base address). */
+        destination: string;
+        /** The G... public key of your own ed25519 key, which signs what you take. */
+        spender: string;
+        /** ISO 8601: when it ends by itself. */
+        valid_until?: string;
+        return_url?: string;
+        expires_in?: number;
+      },
+      options?: MutationOptions,
+    ): Promise<Allowance> =>
+      this.#mutate('POST', `/v1/accounts/${enc(accountId)}/allowances`, params, options),
+
+    get: (id: string): Promise<Allowance> => this.#get(`/v1/allowances/${enc(id)}`),
+
+    /** The allowances of an account, newest first. */
+    list: (accountId: string, params: PageOptions = {}): Promise<Page<Allowance>> =>
+      this.#get(`/v1/accounts/${enc(accountId)}/allowances`, { ...params }),
+
+    /** A link for the customer to end an allowance that is active. */
+    endLink: (
+      id: string,
+      params: { return_url?: string; expires_in?: number } = {},
+      options?: MutationOptions,
+    ): Promise<EndLink> =>
+      this.#mutate('POST', `/v1/allowances/${enc(id)}/end-links`, params, options),
   };
 
   /** Where the network fees of your customers come from, and who pays them. */

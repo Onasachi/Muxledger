@@ -2,9 +2,12 @@ import 'server-only';
 import {
   type AccountReader,
   ADMIN_RULE_ID,
+  ALLOWANCE_CODE,
+  allowanceValidUntil,
   chainReader,
   checkNewAccount,
   checkPasskeyApproval,
+  ledgerAt,
   passkeyKeyData,
   passkeyPublicKey,
   RpcClient,
@@ -119,6 +122,124 @@ export async function checkDevice(params: {
     },
     networkPassphrase: params.networkPassphrase,
   });
+}
+
+/** An allowance, as the page shows it to the customer, and as their browser hands it back. */
+export interface ShownAllowance {
+  /** Their account. */
+  account: string;
+  asset: { code: string; issuer: string | null };
+  /** The most of one payment, in the asset's smallest unit. */
+  amount: string;
+  /** The most in any period. */
+  per_period: string;
+  period_seconds: number;
+  destination: string;
+  /** The business's key. */
+  spender: string;
+  /** When it ends by itself, as shown; null for when the customer ends it. */
+  valid_until: string | null;
+  /** The shared contracts that it names, as the signing service said: checked on the network. */
+  verifier: string;
+  policy: string;
+}
+
+/** What the check of an allowance reads of the network itself. */
+export interface AllowanceReader {
+  /** The SHA-256 of the code that a contract runs, in hex; null when there is none. */
+  code(contract: string): Promise<string | null>;
+  latestLedger(): Promise<number>;
+}
+
+/** The network could not be read, to check what the customer would sign: nothing is signed. */
+export class CannotRead extends Error {}
+
+async function reading<T>(what: () => Promise<T>): Promise<T> {
+  try {
+    return await what();
+  } catch (error) {
+    throw new CannotRead(String(error));
+  }
+}
+
+/** How much later than shown an allowance may end, in ledgers: ten minutes, as time goes by. */
+const END_LEEWAY = 120;
+
+/**
+ * Throws unless what the customer's passkey would sign is exactly the allowance shown: a rule for
+ * this asset, with this key of the business's alone, under limits no bigger than shown and to
+ * this address only, and that ends no later than shown (reckoned on the network now, at five
+ * seconds a ledger, give or take ten minutes). Its verifier and payout policy have to run this
+ * build's code, on the network: a policy of somebody else's might let the key take anything.
+ */
+export async function checkAllowance(params: {
+  approval: ApprovalOptions;
+  shown: ShownAllowance;
+  networkPassphrase: string;
+  read?: AllowanceReader;
+  now?: number;
+}): Promise<void> {
+  const { approval, shown, networkPassphrase } = params;
+  if (approval.method !== 'passkey') throw new Error('an allowance is given with a passkey');
+  const read = params.read ?? (await reading(async () => allowanceReader(networkPassphrase)));
+  if ((await reading(() => read.code(shown.verifier))) !== ALLOWANCE_CODE.verifier) {
+    throw new Error('its verifier runs other code than this build’s');
+  }
+  if ((await reading(() => read.code(shown.policy))) !== ALLOWANCE_CODE.policy) {
+    throw new Error('its payout policy runs other code than this build’s');
+  }
+  const until = allowanceValidUntil(approval.entry);
+  if ((until === null) !== (shown.valid_until === null))
+    throw new Error('it ends otherwise than shown');
+  if (until !== null) {
+    const latest = await reading(() => read.latestLedger());
+    const time = new Date(shown.valid_until!);
+    if (Number.isNaN(time.getTime())) throw new Error('its end is no time');
+    if (until <= latest || until > ledgerAt(time, latest, params.now) + END_LEEWAY) {
+      throw new Error('it ends at another time than shown');
+    }
+  }
+  if (!Number.isInteger(shown.period_seconds)) throw new Error('not a period');
+  checkPasskeyApproval({
+    entry: approval.entry,
+    challenge: bytes(approval.challenge),
+    shown: {
+      kind: 'allowance',
+      account: shown.account,
+      token: assetContract(shown.asset, networkPassphrase),
+      spender: shown.spender,
+      verifier: shown.verifier,
+      policy: shown.policy,
+      amount: amount(shown.amount),
+      perPeriod: amount(shown.per_period),
+      periodSeconds: shown.period_seconds,
+      destination: shown.destination,
+      validUntilLedger: until,
+    },
+    networkPassphrase,
+  });
+}
+
+/** Throws unless what the customer's passkey would sign ends the allowance shown, and does nothing else. */
+export function checkEndAllowance(
+  approval: ApprovalOptions,
+  shown: { account: string; rule_id: number },
+  networkPassphrase: string,
+): void {
+  if (approval.method !== 'passkey') throw new Error('an allowance is ended with a passkey');
+  checkPasskeyApproval({
+    entry: approval.entry,
+    challenge: bytes(approval.challenge),
+    shown: { kind: 'end_allowance', account: shown.account, ruleId: shown.rule_id },
+    networkPassphrase,
+  });
+}
+
+/** Reads what the check of an allowance needs, of the network, itself. */
+function allowanceReader(networkPassphrase: string): AllowanceReader {
+  const client = rpc();
+  const chain = chainReader(client, networkPassphrase);
+  return { code: (contract) => chain.code(contract), latestLedger: () => client.getLatestLedger() };
 }
 
 /** The network, as this page reads it itself. */

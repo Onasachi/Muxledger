@@ -44,8 +44,8 @@ yours included (`contracts/webauthn-verifier`).
    time: `POST /v1/accounts/:id/device-links`. The customer makes a passkey on the new device and approves it with a
    passkey that the account has already. You get `device.added`.
 
-A link works once, and for a while: a set-up link for 7 days, a payment link for an hour, a device link for a day,
-unless you say otherwise (`expires_in`, in seconds). It is in the answer to the call that made it and nowhere else:
+A link works once, and for a while: a set-up link for 7 days, a payment link for an hour, a device link (or one for an
+allowance, or to end one) for a day, unless you say otherwise (`expires_in`, in seconds). It is in the answer to the call that made it and nowhere else:
 MuxLedger keeps only a hash of its secret, and a repeated call (with the same `Idempotency-Key`) answers without it.
 Whoever has a set-up link decides who controls the account, so send it only to the customer, as you would a sign-in
 link.
@@ -65,6 +65,42 @@ A `W...` or `M...` address is not another account: it is the same one, with the 
 is paid there to the account, and says the number; MuxLedger reports it as `to_muxed_id`. Wallets that know Protocol
 30 can pay a `W...` address; most can pay an `M...` address. The account's own address works as well, without a
 number.
+
+## Allowances
+
+A customer with a passkey account can give your business an **allowance**: your own key may take payments from their
+account without asking them each time, up to a limit, to one address, until they end it. For subscriptions, for
+example. They approve it once, on the signing page, with their passkey; they end it in the same way.
+
+1. Make an ed25519 key of your own, and keep its secret on your server. MuxLedger never sees it.
+2. Ask: `POST /v1/accounts/:id/allowances` with the asset, `amount` (the most of one payment), `per_period` (the most
+   in any `period_seconds`, an hour to a year; `amount` unless said), `destination` (the one address that it pays:
+   `G`, `C`, `M` or `W`; `M` and `W` count as their base address), `spender` (your key's `G...` public key) and, if
+   it should end by itself, `valid_until`. The answer has a link; send the customer there.
+3. They see it in words ("Allow Acme to take up to 5.00 XLM every 30 days, paid only to W…, until 24 Jan 2027") and
+   allow it with their passkey, or decline it. Allowing it adds a rule to their own account: for that asset only,
+   whose only signer is your key, under the shared payout policy with those limits and that address. You get
+   `allowance.active`, with its `rule_id`.
+4. To take a payment, your server signs a transfer from their account with your key, under that rule, and sends it
+   to the network itself, from any account: `allowanceTransfer` in `@muxledger/stellar` signs it. MuxLedger is not in
+   the way, and cannot take anything with it either.
+5. The customer ends it when they like: send them a link from `POST /v1/allowances/:id/end-links`. Approving it
+   removes the rule. You get `allowance.ended`, and your key can take nothing more. One with `valid_until` ends by
+   itself then (its rule ends at the ledger closest to that time, at five seconds a ledger), and reads `ended`.
+
+What that means, plainly: while it is active, whoever holds your key can move up to the limits to that one address,
+and nowhere else, without the customer approving each payment. The network enforces it, not MuxLedger: the payout
+policy refuses more in one payment or in any period, another address, another asset, or any other call
+(`contracts/payout-policy`). Nothing else of their account changes: their passkeys still alone control everything
+else, and can end it at any moment. If your key is stolen, the thief can take what you could, to your address; end
+the allowances, or have your customers end them.
+
+The network fees of giving and ending one your fee account pays, as for a backup device. Wallet accounts have no
+allowances: a wallet approves each payment.
+
+Before the customer's passkey signs, the signing page checks that what it signs is exactly the allowance shown, and
+that the verifier and payout policy that it names run this build's code, on the network (`checkPasskeyApproval`,
+`apps/dashboard/lib/sign-check.ts`).
 
 ## Who pays the fees
 
@@ -95,21 +131,25 @@ admin and keeps no state.
 
 ## The API
 
-| Method | Path                            | Scope |                                                                                                                                    |
-| ------ | ------------------------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link                                                 |
-| GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)                                                           |
-| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind`, `address`, `deposit_address` and `muxed_id`                              |
-| GET    | `/v1/accounts/:id/balances`     | read  | What it holds of each asset that you list, read from the network now. `trustline: false`: a wallet that cannot hold that asset yet |
-| GET    | `/v1/accounts/:id/deposits`     | read  | What arrived, newest first: the same as the `deposit.received` webhooks                                                            |
-| POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                                                                      |
-| POST   | `/v1/accounts/:id/device-links` | write | A link to add a backup device to a passkey account                                                                                 |
-| POST   | `/v1/accounts/:id/payments`     | write | `{"asset", "amount", "destination", "return_url"?, "expires_in"?}`                                                                 |
-| GET    | `/v1/payments`                  | read  | List; filter with `account_id`                                                                                                     |
-| GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired`                                                |
-| POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                                                                 |
-| GET    | `/v1/fee-account`               | read  | Your fee account: `address`, and `balance` in stroops of XLM                                                                       |
-| PATCH  | `/v1/fee-account`               | write | `{"paid_by": "business" \| "customer"}`: who pays the network fees of payments                                                     |
+| Method | Path                            | Scope |                                                                                                                                                           |
+| ------ | ------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/v1/accounts`                  | write | `{"external_ref", "return_url"?, "expires_in"?}`: the account, and its set-up link                                                                        |
+| GET    | `/v1/accounts`                  | read  | List; filter with `external_ref`, `kind` (`passkey`, `wallet` or `none`)                                                                                  |
+| GET    | `/v1/accounts/:id`              | read  | `status` is `waiting_for_customer`, then `ready`; `kind`, `address`, `deposit_address` and `muxed_id`                                                     |
+| GET    | `/v1/accounts/:id/balances`     | read  | What it holds of each asset that you list, read from the network now. `trustline: false`: a wallet that cannot hold that asset yet                        |
+| GET    | `/v1/accounts/:id/deposits`     | read  | What arrived, newest first: the same as the `deposit.received` webhooks                                                                                   |
+| POST   | `/v1/accounts/:id/set-up-links` | write | A new set-up link, when the first one expired                                                                                                             |
+| POST   | `/v1/accounts/:id/device-links` | write | A link to add a backup device to a passkey account                                                                                                        |
+| POST   | `/v1/accounts/:id/payments`     | write | `{"asset", "amount", "destination", "return_url"?, "expires_in"?}`                                                                                        |
+| GET    | `/v1/payments`                  | read  | List; filter with `account_id`                                                                                                                            |
+| GET    | `/v1/payments/:id`              | read  | `waiting`, `submitted`, `confirmed`, `failed`, `declined`, `cancelled` or `expired`                                                                       |
+| POST   | `/v1/payments/:id/cancel`       | write | Calls off a payment that still waits. What the customer did stands                                                                                        |
+| POST   | `/v1/accounts/:id/allowances`   | write | `{"asset", "amount", "per_period"?, "period_seconds", "destination", "spender", "valid_until"?, "return_url"?, "expires_in"?}`: [Allowances](#allowances) |
+| GET    | `/v1/accounts/:id/allowances`   | read  | Its allowances, newest first                                                                                                                              |
+| GET    | `/v1/allowances/:id`            | read  | `waiting`, `submitted`, `active` (with `rule_id`), `ended`, `declined`, `failed`, `cancelled` or `expired`                                                |
+| POST   | `/v1/allowances/:id/end-links`  | write | `{"return_url"?, "expires_in"?}`: a link for the customer to end one that is active                                                                       |
+| GET    | `/v1/fee-account`               | read  | Your fee account: `address`, and `balance` in stroops of XLM                                                                                              |
+| PATCH  | `/v1/fee-account`               | write | `{"paid_by": "business" \| "customer"}`: who pays the network fees of payments                                                                            |
 
 `return_url` is where the signing page sends the customer back to: `https://`, or `http://localhost` while you build.
 Amounts are strings of digits in the asset's smallest unit, as everywhere in this API.
@@ -149,15 +189,19 @@ curl -X POST "$MUXLEDGER_URL/v1/accounts" \
 
 ### Webhooks
 
-| Type                | When                                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `account.ready`     | The customer made their account: `account.kind`, `account.address`, `account.deposit_address`              |
-| `payment.confirmed` | A payment that the customer approved landed: `payment.tx_hash`                                             |
-| `payment.failed`    | It will not happen, and nothing moved: `payment.error`                                                     |
-| `payment.declined`  | The customer said no                                                                                       |
-| `device.added`      | A backup device signs for the account now: `passkeys`, how many do                                         |
-| `deposit.received`  | Something arrived in a customer's account: `deposit.amount`, `asset`, `from` (null when minted), `tx_hash` |
-| `fees.low`          | Your fee account holds less than 50 XLM: `fee_account.address`, `spendable`                                |
+| Type                 | When                                                                                                       |
+| -------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `account.ready`      | The customer made their account: `account.kind`, `account.address`, `account.deposit_address`              |
+| `payment.confirmed`  | A payment that the customer approved landed: `payment.tx_hash`                                             |
+| `payment.failed`     | It will not happen, and nothing moved: `payment.error`                                                     |
+| `payment.declined`   | The customer said no                                                                                       |
+| `device.added`       | A backup device signs for the account now: `passkeys`, how many do                                         |
+| `deposit.received`   | Something arrived in a customer's account: `deposit.amount`, `asset`, `from` (null when minted), `tx_hash` |
+| `fees.low`           | Your fee account holds less than 50 XLM: `fee_account.address`, `spendable`                                |
+| `allowance.active`   | The customer gave an allowance, and its rule is on their account: `allowance.rule_id`, `allowance.tx_hash` |
+| `allowance.ended`    | The customer ended it: `allowance.ended_at`, `allowance.end_tx_hash`                                       |
+| `allowance.declined` | The customer said no to it                                                                                 |
+| `allowance.failed`   | It will not happen, and nothing changed: `allowance.error`                                                 |
 
 They are signed and retried like every webhook ([guides/webhooks.md](webhooks.md)), and each has the ID of
 the request as its subject: a repeated one has the same `id`.

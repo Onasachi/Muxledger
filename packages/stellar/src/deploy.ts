@@ -118,6 +118,11 @@ export async function sendSigned(
   throw new Error(`transaction ${txHash} was not included in time`);
 }
 
+/** What a Soroban call returned, from the result of `getTransaction`. */
+export function transactionReturnValue(result: unknown): xdr.ScVal | null {
+  return returnValueOf(result);
+}
+
 function returnValueOf(result: unknown): xdr.ScVal | null {
   const metaXdr = (result as { resultMetaXdr?: string }).resultMetaXdr;
   if (!metaXdr) return null;

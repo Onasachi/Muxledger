@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatAmount, parseUnits } from './format.js';
+import { formatAmount, formatDay, formatPeriod, parseUnits } from './format.js';
 
 describe('an amount that somebody typed', () => {
   it.each([
@@ -53,5 +53,18 @@ describe('an amount that somebody typed', () => {
     for (const typed of ['1250.5', '1,250.50', '1250,50']) {
       expect(formatAmount(parseUnits(typed, 7)!, 7)).toBe('1,250.50');
     }
+  });
+});
+
+describe('a period and a day, for people', () => {
+  it('say it in the largest unit that fits', () => {
+    expect(formatPeriod(2_592_000)).toBe('30 days');
+    expect(formatPeriod(86_400)).toBe('day');
+    expect(formatPeriod(604_800)).toBe('week');
+    expect(formatPeriod(1_209_600)).toBe('2 weeks');
+    expect(formatPeriod(3_600)).toBe('hour');
+    expect(formatPeriod(5_400)).toBe('90 minutes');
+    expect(formatPeriod(31_536_000)).toBe('365 days');
+    expect(formatDay('2027-01-24T23:59:00Z')).toBe('24 Jan 2027');
   });
 });

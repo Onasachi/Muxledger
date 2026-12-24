@@ -14,15 +14,23 @@ import {
   ACCOUNT_CODE,
   AccountCheckError,
   type AccountReader,
+  ALLOWANCE_CODE,
+  type AllowanceTerms,
+  addAllowanceCall,
+  addedRuleId,
   addSignerCall,
+  allowanceLimits,
+  allowanceValidUntil,
   checkNewAccount,
   checkPasskeyApproval,
+  ledgerAt,
   ownerRules,
   passkeyAuthorization,
   passkeyForwardAuthorization,
   passkeyKeyData,
   passkeyPublicKey,
   rawLowS,
+  removeRuleCall,
   type ShownApproval,
   webAuthnSignature,
 } from './self-custody.js';
@@ -294,6 +302,159 @@ describe('what the signing page checks before a passkey signs', () => {
     });
     expect(check(adding({ verifier, publicKey: other }), shown)).toThrow('another signer');
     expect(check(direct(), shown)).toThrow('another signer');
+  });
+});
+
+describe('an allowance', () => {
+  const passphrase = Networks.TESTNET;
+  const contract = () => StrKey.encodeContract(randomBytes(32));
+  const account = contract();
+  const shop = contract();
+  const terms: AllowanceTerms = {
+    account,
+    token: contract(),
+    spender: Keypair.random().publicKey(),
+    verifier: contract(),
+    policy: contract(),
+    amount: 50_000_000n,
+    perPeriod: 50_000_000n,
+    periodSeconds: 30 * 86_400,
+    destination: StrKey.encodeMuxedContract(
+      Buffer.concat([StrKey.decodeContract(shop), Buffer.alloc(8, 1)]),
+    ),
+    validUntilLedger: 2_000_000,
+  };
+  const shown: ShownApproval = { kind: 'allowance', ...terms };
+  const made = (call = addAllowanceCall(terms), from = account) =>
+    passkeyAuthorization({
+      account: from,
+      call,
+      expirationLedger: 1_000,
+      networkPassphrase: passphrase,
+    });
+  const check =
+    (m: ReturnType<typeof made>, what: ShownApproval = shown, networkPassphrase = passphrase) =>
+    () =>
+      checkPasskeyApproval({
+        entry: m.entry.toXDR('base64'),
+        challenge: m.challenge,
+        shown: what,
+        networkPassphrase,
+      });
+
+  it('adds a rule for the token, with the spender, under the payout policy, to the base address', () => {
+    const call = addAllowanceCall(terms);
+    expect(call.contract).toBe(account);
+    expect(call.method).toBe('add_context_rule');
+    const [type, name, until, signers, policies] = call.args.map((a) => scValToNative(a));
+    expect(type).toEqual(['CallContract', terms.token]);
+    expect(name).toBe('allowance');
+    expect(until).toBe(2_000_000);
+    expect(signers).toEqual([
+      ['External', terms.verifier, new Uint8Array(StrKey.decodeEd25519PublicKey(terms.spender))],
+    ]);
+    expect(policies).toEqual({
+      [terms.policy]: {
+        allowed_destinations: [shop],
+        max_per_transfer: 50_000_000n,
+        max_per_window: 50_000_000n,
+        window_seconds: 2_592_000n,
+      },
+    });
+    expect(scValToNative(addAllowanceCall({ ...terms, validUntilLedger: null }).args[2]!)).toBe(
+      null,
+    );
+    expect(allowanceLimits({ ...terms, destination: shop }).allowedDestinations).toEqual([shop]);
+  });
+
+  it('refuses limits that the policy would refuse', () => {
+    expect(() => addAllowanceCall({ ...terms, perPeriod: terms.amount - 1n })).toThrow(
+      'per period',
+    );
+    expect(() => addAllowanceCall({ ...terms, amount: 0n })).toThrow('positive');
+    expect(() => addAllowanceCall({ ...terms, periodSeconds: 3_599 })).toThrow('period');
+    expect(() => addAllowanceCall({ ...terms, periodSeconds: 31_536_001 })).toThrow('period');
+    expect(() => addAllowanceCall({ ...terms, spender: contract() })).toThrow('spender');
+    expect(() => addAllowanceCall({ ...terms, validUntilLedger: 0 })).toThrow('ledger');
+    expect(() => removeRuleCall(account, 0)).toThrow('above 0');
+    expect(() => removeRuleCall(account, 1.5)).toThrow('above 0');
+  });
+
+  it('is signed when it is exactly the one shown', () => {
+    expect(check(made())).not.toThrow();
+    expect(allowanceValidUntil(made().entry.toXDR('base64'))).toBe(2_000_000);
+    const forever = { ...terms, validUntilLedger: null };
+    expect(allowanceValidUntil(made(addAllowanceCall(forever)).entry.toXDR('base64'))).toBe(null);
+    expect(() =>
+      allowanceValidUntil(made(removeRuleCall(account, 3)).entry.toXDR('base64')),
+    ).toThrow('adds no rule');
+  });
+
+  it('refuses another spender, destination, limit, token, policy, verifier, end or account', () => {
+    const other = (changes: Partial<AllowanceTerms>) =>
+      made(addAllowanceCall({ ...terms, ...changes }));
+    for (const changes of [
+      { spender: Keypair.random().publicKey() },
+      { destination: Keypair.random().publicKey() },
+      { amount: terms.amount + 1n, perPeriod: terms.perPeriod + 1n },
+      { perPeriod: terms.perPeriod * 2n },
+      { periodSeconds: 3_600 },
+      { token: contract() },
+      { policy: contract() },
+      { verifier: contract() },
+      { validUntilLedger: 2_000_001 },
+      { validUntilLedger: null },
+    ] satisfies Partial<AllowanceTerms>[]) {
+      expect(
+        check(other(changes)),
+        JSON.stringify(changes, (_, v) => String(v)),
+      ).toThrow('not the allowance shown');
+    }
+    expect(check(made(addAllowanceCall({ ...terms, account: contract() }), contract()))).toThrow(
+      'not for the account shown',
+    );
+    expect(check(made(removeRuleCall(account, 1)))).toThrow('not the allowance shown');
+    expect(check(made(), shown, Networks.PUBLIC)).toThrow('challenge');
+  });
+
+  it('is ended by removing its rule, and no other', () => {
+    const end: ShownApproval = { kind: 'end_allowance', account, ruleId: 3 };
+    expect(check(made(removeRuleCall(account, 3)), end)).not.toThrow();
+    expect(check(made(removeRuleCall(account, 4)), end)).toThrow('does not end the allowance');
+    expect(check(made(), end)).toThrow('does not end the allowance');
+    expect(
+      check(made(transferCall({ token: terms.token, from: account, to: shop, amount: 1n })), end),
+    ).toThrow('does not end the allowance');
+  });
+
+  it('ends at a ledger reckoned at five seconds each, and says the rule it added', () => {
+    const now = Date.parse('2027-01-01T00:00:00Z');
+    expect(ledgerAt(new Date(now + 86_400_000), 1_000, now)).toBe(1_000 + 17_280);
+    expect(ledgerAt(new Date(now + 1), 1_000, now)).toBe(1_001);
+    expect(ledgerAt(new Date(now - 60_000), 1_000, now)).toBe(1_000);
+    const rule = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('id'), val: xdr.ScVal.scvU32(7) }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('name'), val: xdr.ScVal.scvString('a') }),
+    ]);
+    expect(addedRuleId(rule)).toBe(7);
+    expect(addedRuleId(null)).toBe(null);
+    expect(addedRuleId(xdr.ScVal.scvVoid())).toBe(null);
+  });
+
+  it('names the shared contracts of this build', () => {
+    const sums = readFileSync(
+      new URL('../../../contracts/artifacts/SHA256SUMS', import.meta.url),
+      'utf8',
+    );
+    const of = (file: string) =>
+      sums
+        .split('\n')
+        .find((line) => line.endsWith(file))
+        ?.split(/\s+/)[0];
+    expect(ALLOWANCE_CODE).toEqual({
+      verifier: of('muxledger_ed25519_verifier.wasm'),
+      policy: of('muxledger_payout_policy.wasm'),
+    });
   });
 });
 

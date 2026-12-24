@@ -14,8 +14,10 @@ import { enqueue } from './outbox.js';
  * A business asks for a customer's account and gets a link to the signing page, where the customer
  * makes it: with a passkey (a smart account that only their passkeys control) or with their own
  * wallet. A business asks for payments in the same way, and the customer approves each one there.
- * The API asks; the signing service sees through what the customer did. Neither moves anything
- * without the customer.
+ * A customer with a passkey account can also give a business an allowance: a rule on their own
+ * account with which a key of the business's moves up to a limit, to one address, until the
+ * customer ends it. The API asks; the signing service sees through what the customer did. Neither
+ * moves anything without the customer.
  */
 
 export type CustomerAccountKind = 'passkey' | 'wallet';
@@ -41,7 +43,12 @@ export interface CustomerAccount {
   createdAt: Date;
 }
 
-export type SigningRequestKind = 'set_up' | 'payment' | 'add_device';
+export type SigningRequestKind =
+  | 'set_up'
+  | 'payment'
+  | 'add_device'
+  | 'allowance'
+  | 'end_allowance';
 export type SigningRequestStatus =
   | 'waiting'
   | 'submitted'
@@ -61,10 +68,19 @@ export interface SigningRequest {
   kind: SigningRequestKind;
   /** One that still waits past its time has expired, whether or not that was written down. */
   status: SigningRequestStatus;
-  /** Of a payment. */
+  /** Of a payment, and of an allowance (`amount` is then the most of one transfer). */
   asset: Pick<Asset, 'id' | 'code' | 'issuer' | 'contract' | 'decimals'> | null;
   amount: bigint | null;
   destination: string | null;
+  /** Of an allowance: the most in any `periodSeconds`, the business's key, and its end if any. */
+  perPeriod: bigint | null;
+  periodSeconds: number | null;
+  spender: string | null;
+  validUntil: Date | null;
+  /** The rule on the network: of an allowance once confirmed; of an end, the one it removes. */
+  ruleId: number | null;
+  /** Of an end: the allowance that it ends. */
+  allowanceId: string | null;
   returnUrl: string | null;
   passkeyId: string | null;
   txHash: string | null;
@@ -109,7 +125,12 @@ export const REQUEST_LIFETIME: Record<SigningRequestKind, { usual: number; most:
   set_up: { usual: 7 * DAY, most: 30 * DAY },
   payment: { usual: HOUR, most: 7 * DAY },
   add_device: { usual: DAY, most: 7 * DAY },
+  allowance: { usual: DAY, most: 7 * DAY },
+  end_allowance: { usual: DAY, most: 7 * DAY },
 };
+/** An allowance's period, in seconds, as the payout policy takes it; and how far off its end may be. */
+const PERIOD = { least: HOUR, most: 365 * DAY };
+const ALLOWANCE_ENDS_WITHIN = 10 * 365 * DAY;
 /** A backup device that the signing page asks for, right after the account was made. */
 const DEVICE_AFTER_SET_UP = HOUR;
 
@@ -241,6 +262,12 @@ interface RequestRow {
   tx_hash: string | null;
   error: string | null;
   network_fee: string | null;
+  per_period: string | null;
+  period_seconds: number | null;
+  spender: string | null;
+  valid_until: Date | null;
+  rule_id: number | null;
+  allowance_id: string | null;
   expires_at: Date;
   created_at: Date;
   updated_at: Date;
@@ -251,8 +278,9 @@ const REQUEST = `r.id, r.tenant_id, r.customer_account_id, ca.external_ref AS ac
     AS status,
   r.asset_id, s.code AS asset_code, s.issuer AS asset_issuer, s.contract_c AS asset_contract,
   s.decimals AS asset_decimals, r.amount::text AS amount, r.destination, r.return_url,
-  r.passkey_id, r.tx_hash, r.error, r.network_fee::text AS network_fee, r.expires_at, r.created_at,
-  r.updated_at`;
+  r.passkey_id, r.tx_hash, r.error, r.network_fee::text AS network_fee,
+  r.per_period::text AS per_period, r.period_seconds, r.spender, r.valid_until, r.rule_id,
+  r.allowance_id, r.expires_at, r.created_at, r.updated_at`;
 const FROM_REQUESTS = `signing_requests r
   JOIN customer_accounts ca ON ca.tenant_id = r.tenant_id AND ca.id = r.customer_account_id
   LEFT JOIN assets s ON s.tenant_id = r.tenant_id AND s.id = r.asset_id`;
@@ -281,6 +309,12 @@ const request = (r: RequestRow): SigningRequest => ({
   txHash: r.tx_hash,
   error: r.error,
   networkFee: r.network_fee === null ? null : BigInt(r.network_fee),
+  perPeriod: r.per_period === null ? null : BigInt(r.per_period),
+  periodSeconds: r.period_seconds,
+  spender: r.spender,
+  validUntil: r.valid_until,
+  ruleId: r.rule_id,
+  allowanceId: r.allowance_id,
   expiresAt: r.expires_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -336,18 +370,7 @@ export async function askForPayment(
     throw new LedgerError('invalid_amount', 'amount must be positive');
   }
   const asset = await resolveAsset(tx, tenantId, params.asset);
-  let base: string;
-  try {
-    base = parseAddress(params.destination).base;
-  } catch {
-    throw new LedgerError('invalid_destination', 'destination must be a G, M, C or W address');
-  }
-  if (base === found.address) {
-    throw new LedgerError('invalid_destination', 'destination is the account itself');
-  }
-  if (base === asset.contract) {
-    throw new LedgerError('invalid_destination', 'destination is the token contract itself');
-  }
+  checkDestination(params.destination, found, asset);
   return insertRequest(tx, tenantId, found.id, 'payment', params, {
     assetId: asset.id,
     amount: params.amount,
@@ -374,13 +397,267 @@ export async function askForDevice(
   return insertRequest(tx, tenantId, found.id, 'add_device', options);
 }
 
+/** A passkey account, set up: only one of those gives allowances. */
+function passkeyAccount(found: CustomerAccount, what: string): void {
+  if (found.kind === null) {
+    throw new LedgerError('not_set_up', 'the customer has not made this account yet');
+  }
+  if (found.kind !== 'passkey') {
+    throw new LedgerError(
+      'invalid_request',
+      `${what} is for passkey accounts: a wallet account approves each payment in its wallet`,
+    );
+  }
+}
+
+/**
+ * Asks the customer to give the business an allowance: a rule on their own passkey account with
+ * which the business's key `spender` moves up to `amount` at a time, and `perPeriod` in any
+ * `periodSeconds`, of one asset, to `destination` only, until they end it (or `validUntil`).
+ */
+export async function askForAllowance(
+  tx: Tx,
+  tenantId: string,
+  accountId: string,
+  params: AskOptions & {
+    asset: string;
+    amount: bigint;
+    /** The amount, unless said. */
+    perPeriod?: bigint | null;
+    periodSeconds: number;
+    destination: string;
+    spender: string;
+    validUntil?: Date | null;
+  },
+): Promise<Asked> {
+  const found = await getCustomerAccount(tx, tenantId, accountId);
+  passkeyAccount(found, 'An allowance');
+  const perPeriod = params.perPeriod ?? params.amount;
+  if (params.amount <= 0n || params.amount >= 2n ** 127n) {
+    throw new LedgerError('invalid_amount', 'amount must be positive');
+  }
+  if (perPeriod < params.amount || perPeriod >= 2n ** 127n) {
+    throw new LedgerError('invalid_amount', 'per_period must be at least the amount');
+  }
+  if (
+    !Number.isInteger(params.periodSeconds) ||
+    params.periodSeconds < PERIOD.least ||
+    params.periodSeconds > PERIOD.most
+  ) {
+    throw new LedgerError(
+      'invalid_request',
+      `period_seconds must be ${PERIOD.least} to ${PERIOD.most}`,
+    );
+  }
+  let spender: string;
+  try {
+    const parsed = parseAddress(params.spender);
+    if (parsed.kind !== 'account') throw new Error('not G');
+    spender = parsed.address;
+  } catch {
+    throw new LedgerError('invalid_request', 'spender must be the G... public key of your key');
+  }
+  const validUntil = params.validUntil ?? null;
+  if (validUntil !== null) {
+    const left = (validUntil.getTime() - Date.now()) / 1_000;
+    if (!Number.isFinite(left) || left < HOUR || left > ALLOWANCE_ENDS_WITHIN) {
+      throw new LedgerError(
+        'invalid_request',
+        'valid_until must be at least an hour from now, and at most ten years',
+      );
+    }
+  }
+  const asset = await resolveAsset(tx, tenantId, params.asset);
+  const destination = checkDestination(params.destination, found, asset);
+  return insertRequest(tx, tenantId, found.id, 'allowance', params, {
+    assetId: asset.id,
+    amount: params.amount,
+    destination,
+    perPeriod,
+    periodSeconds: params.periodSeconds,
+    spender,
+    validUntil,
+  });
+}
+
+/** Where a payment or an allowance pays to: an address, and not the account or its token. */
+function checkDestination(text: string, found: CustomerAccount, asset: Asset): string {
+  let base: string;
+  try {
+    base = parseAddress(text).base;
+  } catch {
+    throw new LedgerError('invalid_destination', 'destination must be a G, M, C or W address');
+  }
+  if (base === found.address) {
+    throw new LedgerError('invalid_destination', 'destination is the account itself');
+  }
+  if (base === asset.contract) {
+    throw new LedgerError('invalid_destination', 'destination is the token contract itself');
+  }
+  return text;
+}
+
+/** Asks the customer to end an allowance that they gave: to remove its rule from their account. */
+export async function askToEndAllowance(
+  tx: Tx,
+  tenantId: string,
+  allowanceId: string,
+  options: AskOptions = {},
+): Promise<Asked & { allowance: Allowance }> {
+  const allowance = await getAllowance(tx, tenantId, allowanceId);
+  if (allowance.status !== 'active' || allowance.ruleId === null) {
+    throw new LedgerError('request_closed', `this allowance is ${allowance.status}, not active`, {
+      status: allowance.status,
+    });
+  }
+  const asked = await insertRequest(tx, tenantId, allowance.accountId, 'end_allowance', options, {
+    ruleId: allowance.ruleId,
+    allowanceId: allowance.id,
+  });
+  return { ...asked, allowance };
+}
+
+export type AllowanceStatus =
+  | 'waiting'
+  | 'submitted'
+  | 'active'
+  | 'ended'
+  | 'declined'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+/**
+ * An allowance, as the business sees it: the request that gave it, active once its rule is on the
+ * network, and ended once the customer ended it, or its time is up.
+ */
+export interface Allowance {
+  id: string;
+  tenantId: string;
+  accountId: string;
+  accountRef: string;
+  status: AllowanceStatus;
+  asset: Pick<Asset, 'id' | 'code' | 'issuer' | 'contract' | 'decimals'>;
+  /** The most of one transfer. */
+  amount: bigint;
+  /** The most in any period. */
+  perPeriod: bigint;
+  periodSeconds: number;
+  destination: string;
+  spender: string;
+  validUntil: Date | null;
+  ruleId: number | null;
+  txHash: string | null;
+  error: string | null;
+  returnUrl: string | null;
+  /** When it ended: as the customer ended it, or as its time was up. */
+  endedAt: Date | null;
+  /** The transaction that ended it, if the customer did. */
+  endTxHash: string | null;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface AllowanceRow extends RequestRow {
+  ended_at: Date | null;
+  end_tx_hash: string | null;
+  over: boolean;
+}
+
+const FROM_ALLOWANCES = `${FROM_REQUESTS}
+  LEFT JOIN LATERAL (SELECT e.updated_at, e.tx_hash FROM signing_requests e
+                      WHERE e.allowance_id = r.id AND e.kind = 'end_allowance'
+                        AND e.status = 'confirmed'
+                      LIMIT 1) ended ON true`;
+const ALLOWANCE = `${REQUEST}, ended.updated_at AS ended_at, ended.tx_hash AS end_tx_hash,
+  (r.valid_until IS NOT NULL AND r.valid_until <= now()) AS over`;
+
+function allowanceOf(r: AllowanceRow): Allowance {
+  const q = request(r);
+  const ended = r.status === 'confirmed' && (r.ended_at !== null || r.over);
+  return {
+    id: q.id,
+    tenantId: q.tenantId,
+    accountId: q.accountId,
+    accountRef: q.accountRef,
+    status: ended ? 'ended' : q.status === 'confirmed' ? 'active' : q.status,
+    asset: q.asset!,
+    amount: q.amount!,
+    perPeriod: q.perPeriod!,
+    periodSeconds: q.periodSeconds!,
+    destination: q.destination!,
+    spender: q.spender!,
+    validUntil: q.validUntil,
+    ruleId: q.ruleId,
+    txHash: q.txHash,
+    error: q.error,
+    returnUrl: q.returnUrl,
+    endedAt: !ended ? null : (r.ended_at ?? q.validUntil),
+    endTxHash: r.end_tx_hash,
+    expiresAt: q.expiresAt,
+    createdAt: q.createdAt,
+    updatedAt: q.updatedAt,
+  };
+}
+
+export async function getAllowance(
+  db: Queryable,
+  tenantId: string,
+  id: string,
+): Promise<Allowance> {
+  if (!isUuid(id)) throw new LedgerError('request_not_found', 'no such allowance');
+  const { rows } = await db.query<AllowanceRow>(
+    `SELECT ${ALLOWANCE} FROM ${FROM_ALLOWANCES}
+      WHERE r.tenant_id = $1 AND r.id = $2 AND r.kind = 'allowance'`,
+    [tenantId, id],
+  );
+  if (!rows[0]) throw new LedgerError('request_not_found', 'no such allowance');
+  return allowanceOf(rows[0]);
+}
+
+/** The allowances of an account, newest first. */
+export async function listAllowances(
+  db: Queryable,
+  tenantId: string,
+  accountId: string,
+  params: { limit: number; before?: string },
+): Promise<Allowance[]> {
+  const found = await getCustomerAccount(db, tenantId, accountId);
+  const { rows } = await db.query<AllowanceRow>(
+    `SELECT ${ALLOWANCE} FROM ${FROM_ALLOWANCES}
+      WHERE r.tenant_id = $1 AND r.customer_account_id = $2 AND r.kind = 'allowance'
+        AND ($3::uuid IS NULL OR (r.created_at, r.id) < (SELECT b.created_at, b.id
+                                                          FROM signing_requests b
+                                                         WHERE b.tenant_id = $1 AND b.id = $3))
+      ORDER BY r.created_at DESC, r.id DESC LIMIT $4`,
+    [
+      tenantId,
+      found.id,
+      params.before && isUuid(params.before) ? params.before : null,
+      params.limit,
+    ],
+  );
+  return rows.map(allowanceOf);
+}
+
 async function insertRequest(
   tx: Queryable,
   tenantId: string,
   accountId: string,
   kind: SigningRequestKind,
   options: AskOptions,
-  payment?: { assetId: string; amount: bigint; destination: string },
+  asked: {
+    assetId?: string;
+    amount?: bigint;
+    destination?: string;
+    perPeriod?: bigint;
+    periodSeconds?: number;
+    spender?: string;
+    validUntil?: Date | null;
+    ruleId?: number;
+    allowanceId?: string;
+  } = {},
 ): Promise<Asked> {
   const lifetime = REQUEST_LIFETIME[kind];
   const seconds = options.expiresIn ?? lifetime.usual;
@@ -395,19 +672,27 @@ async function insertRequest(
   const token = randomBytes(32).toString('base64url');
   const { rows } = await tx.query<{ id: string }>(
     `INSERT INTO signing_requests (tenant_id, customer_account_id, kind, token_hash, asset_id,
-                                   amount, destination, return_url, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9))
+                                   amount, destination, return_url, expires_at, per_period,
+                                   period_seconds, spender, valid_until, rule_id, allowance_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9), $10, $11, $12,
+             $13, $14, $15)
      RETURNING id`,
     [
       tenantId,
       accountId,
       kind,
       tokenHash(token),
-      payment?.assetId ?? null,
-      payment?.amount.toString() ?? null,
-      payment?.destination ?? null,
+      asked.assetId ?? null,
+      asked.amount?.toString() ?? null,
+      asked.destination ?? null,
       returnUrl,
       seconds,
+      asked.perPeriod?.toString() ?? null,
+      asked.periodSeconds ?? null,
+      asked.spender ?? null,
+      asked.validUntil ?? null,
+      asked.ruleId ?? null,
+      asked.allowanceId ?? null,
     ],
   );
   return { request: await getSigningRequest(tx, tenantId, rows[0]!.id), token };
@@ -733,10 +1018,51 @@ export async function confirmDevice(tx: Tx, open: OpenSigningRequest, txHash: st
   );
 }
 
-/** What was asked will not happen. A payment that fails is reported. */
+/**
+ * An allowance that the customer approved is on the network, as rule `ruleId` of their account.
+ * Reported to the business in the same transaction.
+ */
+export async function confirmAllowance(
+  tx: Tx,
+  open: OpenSigningRequest,
+  txHash: string,
+  ruleId: number,
+): Promise<Allowance> {
+  if (open.kind !== 'allowance') throw new Error('not an allowance');
+  await close(tx, open.id, 'confirmed', { txHash, ruleId });
+  return reportAllowance(tx, open.tenantId, open.id, 'allowance.active');
+}
+
+/** The customer ended an allowance: its rule is gone from their account. */
+export async function confirmEndAllowance(
+  tx: Tx,
+  open: OpenSigningRequest,
+  txHash: string,
+): Promise<Allowance> {
+  if (open.kind !== 'end_allowance' || open.allowanceId === null) {
+    throw new Error('not the end of an allowance');
+  }
+  await close(tx, open.id, 'confirmed', { txHash });
+  return reportAllowance(tx, open.tenantId, open.allowanceId, 'allowance.ended');
+}
+
+async function reportAllowance(
+  tx: Tx,
+  tenantId: string,
+  allowanceId: string,
+  type: 'allowance.active' | 'allowance.ended' | 'allowance.declined' | 'allowance.failed',
+): Promise<Allowance> {
+  const allowance = await getAllowance(tx, tenantId, allowanceId);
+  await enqueue(tx, tenantId, type, { allowance: allowancePayload(allowance) }, allowanceId);
+  return allowance;
+}
+
+/** What was asked will not happen. A payment or an allowance that fails is reported. */
 export async function failSigningRequest(tx: Tx, open: OpenSigningRequest, error: string) {
   const reason = error.slice(0, 1_000);
   await close(tx, open.id, 'failed', { error: reason, from: ['waiting', 'submitted'] });
+  if (open.kind === 'allowance')
+    await reportAllowance(tx, open.tenantId, open.id, 'allowance.failed');
   if (open.kind === 'payment') {
     await enqueue(
       tx,
@@ -745,6 +1071,18 @@ export async function failSigningRequest(tx: Tx, open: OpenSigningRequest, error
       { payment: paymentPayload({ ...open, status: 'failed', error: reason }) },
       open.id,
     );
+  }
+}
+
+/** The customer said no: to a payment, to an allowance, or to ending one (which then stays). */
+export async function declineSigningRequest(tx: Tx, open: OpenSigningRequest) {
+  if (open.kind === 'payment') return declinePayment(tx, open);
+  if (open.kind !== 'allowance' && open.kind !== 'end_allowance') {
+    throw new LedgerError('invalid_request', 'There is nothing to decline here');
+  }
+  await close(tx, open.id, 'declined', { from: ['waiting'] });
+  if (open.kind === 'allowance') {
+    await reportAllowance(tx, open.tenantId, open.id, 'allowance.declined');
   }
 }
 
@@ -770,12 +1108,14 @@ async function close(
     passkeyId?: string | null | undefined;
     error?: string;
     from?: SigningRequestStatus[];
+    /** The rule that a confirmed allowance added. */
+    ruleId?: number;
   },
 ): Promise<void> {
   const { rowCount } = await tx.query(
     `UPDATE signing_requests
         SET status = $2, tx_hash = COALESCE($3, tx_hash), passkey_id = COALESCE($4, passkey_id),
-            error = $5
+            error = $5, rule_id = COALESCE($7, rule_id)
       WHERE id = $1 AND status = ANY($6)
         AND (status = 'submitted' OR expires_at > now() OR $2 = 'failed')`,
     [
@@ -785,6 +1125,7 @@ async function close(
       how.passkeyId ?? null,
       how.error ?? null,
       how.from ?? ['waiting', 'submitted'],
+      how.ruleId ?? null,
     ],
   );
   if (rowCount !== 1) throw new LedgerError('request_closed', 'this request is closed already');
@@ -871,6 +1212,33 @@ export function paymentPayload(r: SigningRequest & { account?: CustomerAccount }
     tx_hash: r.txHash,
     error: r.error,
     network_fee: r.networkFee?.toString() ?? null,
+  };
+}
+
+/** An allowance, as the API and its webhooks show it. */
+export function allowancePayload(a: Allowance) {
+  return {
+    allowance_id: a.id,
+    account_id: a.accountId,
+    external_ref: a.accountRef,
+    status: a.status,
+    asset: a.asset.issuer ? `${a.asset.code}:${a.asset.issuer}` : 'native',
+    asset_contract: a.asset.contract,
+    amount: a.amount.toString(),
+    per_period: a.perPeriod.toString(),
+    period_seconds: a.periodSeconds,
+    destination: a.destination,
+    spender: a.spender,
+    valid_until: a.validUntil?.toISOString() ?? null,
+    rule_id: a.ruleId,
+    tx_hash: a.txHash,
+    error: a.error,
+    ended_at: a.endedAt?.toISOString() ?? null,
+    end_tx_hash: a.endTxHash,
+    return_url: a.returnUrl,
+    expires_at: a.expiresAt.toISOString(),
+    created_at: a.createdAt.toISOString(),
+    updated_at: a.updatedAt.toISOString(),
   };
 }
 
