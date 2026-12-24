@@ -47,14 +47,14 @@ customers, most of whom have never had a Stellar wallet.
   | sees PAID  <---------------- matches n to its link <------------- webhook, or read every 10 s
 ```
 
-| What                                                                     | Where                                                       |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| A link's address: the shop's account with its number (`W...` or `M...`) | [`src/links.ts`](src/links.ts)                              |
-| Shops, links, paying with a passkey, matching what arrived to its link   | [`src/checkout.ts`](src/checkout.ts)                        |
-| Paying from Varial: the server writes it, the wallet signs, the server checks it is the same transaction and sends it | [`src/wallet.ts`](src/wallet.ts), [`browser/wallet.js`](browser/wallet.js) |
-| The HTTP server: sessions, limits, a strict content security policy       | [`src/server.ts`](src/server.ts)                            |
-| The pages                                                                 | [`public/shop.js`](public/shop.js), [`public/pay.js`](public/pay.js) |
-| Tests, against a fake MuxLedger                                           | [`src/checkout.test.ts`](src/checkout.test.ts), [`src/links.test.ts`](src/links.test.ts) |
+| What                                                                                                                  | Where                                                                                    |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| A link's address: the shop's account with its number (`W...` or `M...`)                                               | [`src/links.ts`](src/links.ts)                                                           |
+| Shops, links, paying with a passkey, matching what arrived to its link                                                | [`src/checkout.ts`](src/checkout.ts)                                                     |
+| Paying from Varial: the server writes it, the wallet signs, the server checks it is the same transaction and sends it | [`src/wallet.ts`](src/wallet.ts), [`browser/wallet.js`](browser/wallet.js)               |
+| The HTTP server: sessions, limits, a strict content security policy                                                   | [`src/server.ts`](src/server.ts)                                                         |
+| The pages                                                                                                             | [`public/shop.js`](public/shop.js), [`public/pay.js`](public/pay.js)                     |
+| Tests, against a fake MuxLedger                                                                                       | [`src/checkout.test.ts`](src/checkout.test.ts), [`src/links.test.ts`](src/links.test.ts) |
 
 What MuxLedger already did, and Checkout uses: accounts that customers hold (passkey smart accounts and wallets), the
 signing page, payments that the holder approves, network fees paid by the business, deposits read from the network
@@ -99,31 +99,31 @@ MUXLEDGER_URL=https://... MUXLEDGER_API_KEY=mxl_... CHECKOUT_SECRET=$(openssl ra
 
 and open http://localhost:4100.
 
-| Variable                                                     |                                                                                                    |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `MUXLEDGER_URL`, `MUXLEDGER_API_KEY`                         | The API, and the key of the business                                                               |
-| `MUXLEDGER_WEBHOOK_SECRET`                                   | `whsec_...`. Without it, payments are seen within `CHECKOUT_SYNC_SECONDS` (10) instead of at once   |
-| `CHECKOUT_SECRET`                                            | 32 characters or more. Signs sessions                                                              |
-| `CHECKOUT_URL`                                               | Where browsers reach this app: links and the signing page lead here. `http://localhost:4100` by default |
-| `CHECKOUT_GIFT`, `CHECKOUT_GIFT_SECRET`                      | Test XLM that somebody paying with a passkey may have once (`50`), and the Testnet key (`S...`) it comes from |
-| `CHECKOUT_INVITE`                                            | A code that a shop has to know to sign up. Without it, every shop can                              |
-| `CHECKOUT_FILE`                                              | Where shops and links are kept. `checkout.json` by default                                         |
-| `STELLAR_RPC_URL`, `STELLAR_NETWORK_PASSPHRASE`              | Testnet by default                                                                                 |
-| `CHECKOUT_EXPLORER_URL`                                      | Where transactions are looked up. stellar.expert on Testnet by default                             |
-| `PORT`, `HOST`, `TRUST_PROXY=1`, `CHECKOUT_INSECURE_COOKIE`  | 4100, 0.0.0.0; behind one proxy; only without TLS, on your own machine                             |
+| Variable                                                    |                                                                                                               |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `MUXLEDGER_URL`, `MUXLEDGER_API_KEY`                        | The API, and the key of the business                                                                          |
+| `MUXLEDGER_WEBHOOK_SECRET`                                  | `whsec_...`. Without it, payments are seen within `CHECKOUT_SYNC_SECONDS` (10) instead of at once             |
+| `CHECKOUT_SECRET`                                           | 32 characters or more. Signs sessions                                                                         |
+| `CHECKOUT_URL`                                              | Where browsers reach this app: links and the signing page lead here. `http://localhost:4100` by default       |
+| `CHECKOUT_GIFT`, `CHECKOUT_GIFT_SECRET`                     | Test XLM that somebody paying with a passkey may have once (`50`), and the Testnet key (`S...`) it comes from |
+| `CHECKOUT_INVITE`                                           | A code that a shop has to know to sign up. Without it, every shop can                                         |
+| `CHECKOUT_FILE`                                             | Where shops and links are kept. `checkout.json` by default                                                    |
+| `STELLAR_RPC_URL`, `STELLAR_NETWORK_PASSPHRASE`             | Testnet by default                                                                                            |
+| `CHECKOUT_EXPLORER_URL`                                     | Where transactions are looked up. stellar.expert on Testnet by default                                        |
+| `PORT`, `HOST`, `TRUST_PROXY=1`, `CHECKOUT_INSECURE_COOKIE` | 4100, 0.0.0.0; behind one proxy; only without TLS, on your own machine                                        |
 
 ## On Testnet
 
 Walked through on 17 December 2026 against the hosted MuxLedger, in headless Chrome with stand-in passkeys (a
 virtual authenticator) and a local key standing in for Varial:
 
-| What                                                                  | On Stellar Testnet                                                                                                                       |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| The shop's passkey account                                            | [`CCQ2Z4I5…57U4VP7`](https://stellar.expert/explorer/testnet/contract/CCQ2Z4I5JE7ICSAI76NDWGYSPH3UK5GT5ZVAFYCMU3UFPKHJQ57U4VP7)          |
-| On the live site, 24 December: a customer with no wallet pays a 5 XLM link, and the webhook says so at once | [`7f942008…`](https://stellar.expert/explorer/testnet/tx/7f942008ad5b03035e014c3c080617fd9d063853b589a5a7cad4c43f56c53a5f): paid 1 second after the customer came back from approving |
-| The same on 17 December, on a laptop, without a webhook | [`8fd2bc04…`](https://stellar.expert/explorer/testnet/tx/8fd2bc0411204fc9e8207c0fac8f5e3ff7010d468225fcb718a771176cc09819): both pages said paid within 15 seconds |
-| A 2.50 XLM price tag, paid twice from a wallet                        | [`e11ff1c8…`](https://stellar.expert/explorer/testnet/tx/e11ff1c86bc716d12c7b46e3e5b92e3745355963635d3bc8b7f679cde49693d3), [`fdc86e33…`](https://stellar.expert/explorer/testnet/tx/fdc86e33c8c5f1d12a4a4a5f9d7ed93cffebc17cb8e6064ba677055c2859f045) |
-| The assets' contracts                                                 | XLM `CDLZFC3S…HHGCYSC`, USDC `CBIELTK6…HMXQDAMA` (issuer `GBBD47IF…FLA5`)                                                                 |
+| What                                                                                                        | On Stellar Testnet                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The shop's passkey account                                                                                  | [`CCQ2Z4I5…57U4VP7`](https://stellar.expert/explorer/testnet/contract/CCQ2Z4I5JE7ICSAI76NDWGYSPH3UK5GT5ZVAFYCMU3UFPKHJQ57U4VP7)                                                                                                                        |
+| On the live site, 24 December: a customer with no wallet pays a 5 XLM link, and the webhook says so at once | [`7f942008…`](https://stellar.expert/explorer/testnet/tx/7f942008ad5b03035e014c3c080617fd9d063853b589a5a7cad4c43f56c53a5f): paid 1 second after the customer came back from approving                                                                  |
+| The same on 17 December, on a laptop, without a webhook                                                     | [`8fd2bc04…`](https://stellar.expert/explorer/testnet/tx/8fd2bc0411204fc9e8207c0fac8f5e3ff7010d468225fcb718a771176cc09819): both pages said paid within 15 seconds                                                                                     |
+| A 2.50 XLM price tag, paid twice from a wallet                                                              | [`e11ff1c8…`](https://stellar.expert/explorer/testnet/tx/e11ff1c86bc716d12c7b46e3e5b92e3745355963635d3bc8b7f679cde49693d3), [`fdc86e33…`](https://stellar.expert/explorer/testnet/tx/fdc86e33c8c5f1d12a4a4a5f9d7ed93cffebc17cb8e6064ba677055c2859f045) |
+| The assets' contracts                                                                                       | XLM `CDLZFC3S…HHGCYSC`, USDC `CBIELTK6…HMXQDAMA` (issuer `GBBD47IF…FLA5`)                                                                                                                                                                              |
 
 ## What is not done
 

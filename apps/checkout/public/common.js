@@ -97,3 +97,14 @@ export function qrCode(text, label) {
 
 /** A UUID for one click: the server makes one payment of it, however often it arrives. */
 export const requestId = () => crypto.randomUUID();
+
+/** How often a subscription is paid, in words: "every 30 days". */
+export function every(seconds) {
+  const words = {
+    3600: 'every hour',
+    86400: 'every day',
+    604800: 'every week',
+    2592000: 'every 30 days',
+  };
+  return words[seconds] ?? `every ${Math.round(seconds / 3600)} hours`;
+}

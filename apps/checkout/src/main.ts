@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { MuxLedger } from '@muxledger/sdk';
 import { Checkout } from './checkout.js';
+import { networkCollector } from './collector.js';
 import { loadConfig } from './config.js';
 import { networkGifter } from './gift.js';
 import { serve } from './server.js';
@@ -21,7 +22,14 @@ const wallets = networkWallets({
   rpcUrl: config.rpcUrl,
   networkPassphrase: config.networkPassphrase,
 });
-const checkout = new Checkout(mux, new Store(config.file), config, gifter, wallets);
+const collector = config.collectorSecret
+  ? networkCollector({
+      secret: config.collectorSecret,
+      rpcUrl: config.rpcUrl,
+      networkPassphrase: config.networkPassphrase,
+    })
+  : null;
+const checkout = new Checkout(mux, new Store(config.file), config, gifter, wallets, collector);
 const server = serve(checkout, fileURLToPath(new URL('../public', import.meta.url)));
 
 server.listen(config.port, config.host, () =>
@@ -38,6 +46,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 if (gifter) console.log(`Test money is sent from ${gifter.address}, on Testnet`);
+if (collector) console.log(`Subscriptions are taken by ${collector.publicKey}`);
 // MuxLedger may be slower to start than this is.
 for (let wait = 1_000; ; wait = Math.min(wait * 2, 30_000)) {
   try {

@@ -164,6 +164,12 @@ main.narrow {
   font: 500 40px / 48px var(--mono);
 }
 
+.price .per {
+  font-size: 0.5em;
+  font-weight: 400;
+  color: var(--muted);
+}
+
 .error {
   color: var(--failure);
 }

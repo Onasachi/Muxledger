@@ -46,6 +46,23 @@ export interface FakePayment {
   updated_at: string;
 }
 
+export interface FakeAllowance {
+  allowance_id: string;
+  account_id: string;
+  status: string;
+  url: string | null;
+  asset: string;
+  amount: string;
+  per_period: string;
+  period_seconds: number;
+  destination: string;
+  spender: string;
+  valid_until: string | null;
+  rule_id: number | null;
+  tx_hash: string | null;
+  created_at: string;
+}
+
 /**
  * As much of MuxLedger's API as this app uses, for a business whose customers hold their own
  * accounts, with the same rules about keys, and about links: in the first answer only.
@@ -55,6 +72,7 @@ export class FakeMuxLedger {
   readonly apiKey = 'mxl_the_key_of_acme';
   readonly accounts = new Map<string, FakeAccount>();
   readonly payments: FakePayment[] = [];
+  readonly allowances: FakeAllowance[] = [];
   /** What was asked, with its idempotency key. */
   readonly calls: { method: string; path: string; key: string | null; body: unknown }[] = [];
   down = false;
@@ -260,6 +278,45 @@ export class FakeMuxLedger {
       this.payments.unshift(payment);
       return { status: 201, body: payment };
     }
+    if (kind === 'accounts' && account && sub === 'allowances' && method === 'POST') {
+      if (account.kind === null) return refuse(409, 'not_set_up');
+      if (account.kind === 'wallet') return refuse(400, 'invalid_request');
+      if (!ASSETS.includes(body['asset']!)) return refuse(404, 'asset_not_found');
+      const allowance: FakeAllowance = {
+        allowance_id: randomUUID(),
+        account_id: account.id,
+        status: 'waiting',
+        url: `https://sign.test/s/${randomBytes(32).toString('base64url')}`,
+        asset: body['asset']!,
+        amount: String(body['amount']),
+        per_period: String(body['per_period'] ?? body['amount']),
+        period_seconds: Number(body['period_seconds']),
+        destination: body['destination']!,
+        spender: body['spender']!,
+        valid_until: body['valid_until'] ?? null,
+        rule_id: null,
+        tx_hash: null,
+        created_at: this.#now(),
+      };
+      this.allowances.unshift(allowance);
+      return { status: 201, body: allowance };
+    }
+    if (kind === 'accounts' && account && sub === 'allowances' && method === 'GET') {
+      const data = this.allowances.filter((a) => a.account_id === account.id);
+      return { status: 200, body: { data: data.map((a) => ({ ...a, url: null })) } };
+    }
+    if (kind === 'allowances' && id) {
+      const found = this.allowances.find((a) => a.allowance_id === id);
+      if (!found) return refuse(404, 'not_found');
+      if (method === 'GET') return { status: 200, body: { ...found, url: null } };
+      if (sub === 'end-links' && method === 'POST') {
+        if (found.status !== 'active') return refuse(409, 'request_closed');
+        return {
+          status: 201,
+          body: { ...found, url: `https://sign.test/s/${randomBytes(32).toString('base64url')}` },
+        };
+      }
+    }
     if (kind === 'payments' && method === 'GET') {
       if (id) {
         const found = this.payments.find((p) => p.payment_id === id);
@@ -355,6 +412,20 @@ export class FakeMuxLedger {
         network_fee: payment.network_fee,
       },
     });
+  }
+
+  /** How an allowance goes, on the signing page and the network. Returns what the business is told. */
+  allow(
+    allowance: FakeAllowance,
+    outcome: 'active' | 'ended' | 'declined' | 'failed',
+    ruleId = 1,
+  ): WebhookEvent {
+    allowance.status = outcome;
+    if (outcome === 'active') {
+      allowance.rule_id = ruleId;
+      allowance.tx_hash = 'ab'.repeat(32);
+    }
+    return this.#event(`allowance.${outcome}`, { allowance: { ...allowance, url: null } });
   }
 
   #hooked(a: FakeAccount) {

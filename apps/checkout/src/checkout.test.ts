@@ -9,6 +9,7 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeMuxLedger, USDC } from '../../acme/src/testing/fake-muxledger.js';
 import { Checkout, type LinkView, type PageView, type ShopView } from './checkout.js';
+import { CollectError, type Collector } from './collector.js';
 import { type Config, loadConfig } from './config.js';
 import type { Gifter } from './gift.js';
 import { payAddress } from './links.js';
@@ -50,7 +51,30 @@ class FakeWallets implements WalletPayments {
   }
 }
 
+/** What a subscriber allowed, as their account on the network would see it. */
+class FakeCollector implements Collector {
+  readonly publicKey = Keypair.random().publicKey();
+  readonly taken: { account: string; ruleId: number; to: string; amount: bigint }[] = [];
+  /** Rules taken off accounts, by `account/rule`. */
+  readonly gone = new Set<string>();
+  /** What the window still allows; unlimited if unset. */
+  remaining: bigint | null = null;
+  failNext: Error | null = null;
+  async allowed({ account, ruleId }: { account: string; ruleId: number }) {
+    if (this.gone.has(`${account}/${ruleId}`)) return null;
+    return { remaining: this.remaining ?? 10n ** 30n };
+  }
+  async collect(p: { account: string; ruleId: number; token: string; to: string; amount: bigint }) {
+    const error = this.failNext;
+    this.failNext = null;
+    if (error) throw error;
+    this.taken.push({ account: p.account, ruleId: p.ruleId, to: p.to, amount: p.amount });
+    return `${this.taken.length}`.padStart(64, 'a');
+  }
+}
+
 let fake: FakeMuxLedger;
+let collector: FakeCollector;
 let directory: string;
 let config: Config;
 let checkout: Checkout;
@@ -65,6 +89,7 @@ beforeEach(async () => {
   fake = await new FakeMuxLedger().start();
   gifter = new FakeGifter(fake);
   wallets = new FakeWallets();
+  collector = new FakeCollector();
   directory = mkdtempSync(join(tmpdir(), 'checkout-'));
   config = loadConfig({
     MUXLEDGER_URL: fake.url,
@@ -77,7 +102,7 @@ beforeEach(async () => {
     CHECKOUT_INSECURE_COOKIE: 'true',
   });
   const mux = new MuxLedger({ baseUrl: config.muxledgerUrl, apiKey: config.apiKey });
-  checkout = new Checkout(mux, new Store(config.file), config, gifter, wallets);
+  checkout = new Checkout(mux, new Store(config.file), config, gifter, wallets, collector);
   server = serve(checkout, fileURLToPath(new URL('../public', import.meta.url)));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -124,7 +149,7 @@ async function hook(event: WebhookEvent): Promise<number> {
 
 /** A shop whose account is made, with one link. */
 async function shopWithLink(
-  link: { title?: string; asset?: string; amount?: string; reusable?: string } = {},
+  link: { title?: string; asset?: string; amount?: string; reusable?: string; every?: string } = {},
 ): Promise<{ cookie: string; ref: string; link: LinkView }> {
   const { cookie } = await post('/api/signup', {
     name: 'lagos_prints',
@@ -364,6 +389,196 @@ describe('paying from a wallet', () => {
     const { link } = await shopWithLink();
     const answer = await post(`/api/p/${link.slug}/wallet`, { from: 'not an address' });
     expect(answer).toMatchObject({ status: 409, body: { error: 'not an account' } });
+  });
+});
+
+describe('a subscription', () => {
+  const DAY = 86_400;
+
+  /** A shop with a subscription link, and a payer whose account is made. */
+  async function subscriber(every = String(DAY)) {
+    const { cookie: shop, ref, link } = await shopWithLink({ amount: '5', every });
+    const first = await post(`/api/p/${link.slug}/subscribe`, { requestId: crypto.randomUUID() });
+    expect(first.body).toMatchObject({ next: 'set_up' });
+    const payer = first.cookie;
+    const payerId = payerIdOf(payer);
+    gifter.ref = `payer_${payerId}`;
+    await hook(fake.makeAccount(`payer_${payerId}`));
+    return { cookie: shop, ref, link, payer, address: fake.byRef(`payer_${payerId}`).address! };
+  }
+
+  /** They allowed it, on the signing page: rule 3 on their account. */
+  async function allowed(payer: string, link: LinkView) {
+    const asked = await post(
+      `/api/p/${link.slug}/subscribe`,
+      { requestId: crypto.randomUUID() },
+      payer,
+    );
+    expect(asked.body).toMatchObject({ next: 'approve' });
+    await hook(fake.allow(fake.allowances[0]!, 'active', 3));
+    await checkout.collect();
+  }
+
+  /** As if its period were over. */
+  const due = () => {
+    for (const s of checkout.store.liveSubscriptions)
+      s.nextAt = new Date(Date.now() - 1).toISOString();
+  };
+
+  it('is offered for an hour, a day, a week or 30 days', async () => {
+    const { cookie, link } = await shopWithLink({ every: String(DAY) });
+    expect(link).toMatchObject({ every: DAY, reusable: true, subscribers: [] });
+    const odd = await post(
+      '/api/links',
+      { title: 'x', asset: 'native', amount: '1', every: '100' },
+      cookie,
+    );
+    expect(odd.status).toBe(400);
+    const page = await get<PageView>(`/api/p/${link.slug}`);
+    expect(page).toMatchObject({ every: DAY, subscribe: true, subscription: null });
+  });
+
+  it('asks them to allow exactly the link: its amount, each period, to the shop, for this key', async () => {
+    const { ref, link, payer } = await subscriber();
+    const requestId = crypto.randomUUID();
+    const asked = await post(`/api/p/${link.slug}/subscribe`, { requestId }, payer);
+    expect(asked.body).toMatchObject({
+      next: 'approve',
+      url: expect.stringMatching(/^https:\/\/sign/),
+    });
+    expect(fake.allowances).toHaveLength(1);
+    expect(fake.allowances[0]).toMatchObject({
+      asset: 'native',
+      amount: String(5n * XLM),
+      per_period: String(5n * XLM),
+      period_seconds: DAY,
+      // The shop's account: what is taken goes to the link's number at it.
+      destination: fake.byRef(ref).address,
+      spender: collector.publicKey,
+    });
+    // Enough for the first payment: test XLM, once.
+    expect(gifter.sent).toHaveLength(1);
+    // The same click twice is one allowance.
+    const again = await post(`/api/p/${link.slug}/subscribe`, { requestId }, payer);
+    expect(again.body).toMatchObject({ url: asked.body['url'] });
+    expect(fake.allowances).toHaveLength(1);
+    const page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription).toMatchObject({ status: 'waiting', approve: asked.body['url'] });
+    // Nothing is taken before they allowed it.
+    await checkout.collect();
+    expect(collector.taken).toEqual([]);
+  });
+
+  it('is paid at once when they allowed it, then once each period, at the link’s address', async () => {
+    const { link, payer, address } = await subscriber();
+    await allowed(payer, link);
+    expect(collector.taken).toEqual([
+      { account: address, ruleId: 3, to: link.payTo, amount: 5n * XLM },
+    ]);
+    let page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription).toMatchObject({ status: 'active', ruleId: 3, approve: null });
+    expect(page.subscription!.collected).toHaveLength(1);
+    const next = Date.parse(page.subscription!.nextAt!);
+    expect(next - Date.now()).toBeGreaterThan((DAY - 60) * 1_000);
+    // Not again before it is due.
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(1);
+    due();
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(2);
+    // Once is enough to subscribe.
+    const twice = await post(
+      `/api/p/${link.slug}/subscribe`,
+      { requestId: crypto.randomUUID() },
+      payer,
+    );
+    expect(twice.status).toBe(409);
+    page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription!.collected).toHaveLength(2);
+  });
+
+  it('is tried again later when their account says no, and the shop sees why', async () => {
+    const { cookie, link, payer } = await subscriber();
+    collector.failNext = new CollectError('The subscriber’s account holds less than that.');
+    await allowed(payer, link);
+    expect(collector.taken).toEqual([]);
+    const shop = await get<ShopView>('/api/shop', cookie);
+    expect(shop.links[0]!.subscribers[0]).toMatchObject({
+      status: 'active',
+      paid: 0,
+      lastError: 'The subscriber’s account holds less than that.',
+    });
+    expect(Date.parse(shop.links[0]!.subscribers[0]!.nextAt!) - Date.now()).toBeLessThanOrEqual(
+      15 * 60_000,
+    );
+    // When the network's window is not quite over, nothing is tried, and nothing is said.
+    collector.remaining = 1n;
+    due();
+    await checkout.collect();
+    expect(collector.taken).toEqual([]);
+    collector.remaining = null;
+    due();
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(1);
+  });
+
+  it('ends when they say so: nothing more is taken, and they take the allowance off', async () => {
+    const { link, payer, address } = await subscriber();
+    await allowed(payer, link);
+    const ended = await post(`/api/p/${link.slug}/unsubscribe`, {}, payer);
+    expect(ended.body).toMatchObject({ url: expect.stringMatching(/^https:\/\/sign/) });
+    let page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription).toMatchObject({ status: 'stopped', end: ended.body['url'] });
+    due();
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(1);
+    await hook(fake.allow(fake.allowances[0]!, 'ended'));
+    page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription).toMatchObject({ status: 'ended', end: null });
+    // And they may subscribe again.
+    expect(page.subscribe).toBe(true);
+    expect(address).toMatch(/^C/);
+  });
+
+  it('ends when the rule is gone from their account, however that came about', async () => {
+    const { link, payer, address } = await subscriber();
+    await allowed(payer, link);
+    collector.gone.add(`${address}/3`);
+    due();
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(1);
+    const page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription!.status).toBe('ended');
+  });
+
+  it('can be stopped by its shop, and by no other', async () => {
+    const { cookie, link, payer } = await subscriber();
+    await allowed(payer, link);
+    const id = checkout.store.subscriptionsOf(link.slug)[0]!.id;
+    const other = await post('/api/signup', { name: 'abuja_cards', password: 'another password' });
+    expect((await post('/api/subscribers/stop', { id }, other.cookie)).status).toBe(404);
+    expect((await post('/api/subscribers/stop', { id }, cookie)).status).toBe(200);
+    due();
+    await checkout.collect();
+    expect(collector.taken).toHaveLength(1);
+  });
+
+  it('is found without a webhook', async () => {
+    const { link, payer } = await subscriber();
+    await post(`/api/p/${link.slug}/subscribe`, { requestId: crypto.randomUUID() }, payer);
+    fake.allow(fake.allowances[0]!, 'active', 4);
+    await checkout.sync();
+    expect(collector.taken).toMatchObject([{ ruleId: 4 }]);
+  });
+
+  it('is declined, and nothing is taken', async () => {
+    const { link, payer } = await subscriber();
+    await post(`/api/p/${link.slug}/subscribe`, { requestId: crypto.randomUUID() }, payer);
+    await hook(fake.allow(fake.allowances[0]!, 'declined'));
+    await checkout.collect();
+    expect(collector.taken).toEqual([]);
+    const page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription!.status).toBe('declined');
   });
 });
 

@@ -53,6 +53,11 @@ export interface PayLink {
   muxedId: string;
   /** False: paid once, then it is done. True: as often as anybody pays it, like a price tag. */
   reusable: boolean;
+  /**
+   * A subscription: paid every this many seconds, by whoever subscribes, out of their own account,
+   * within what they allowed. Unset for a link that is paid as it is opened.
+   */
+  every?: number;
   /** No longer to be paid; what was paid stays. */
   closed: boolean;
   received: Received[];
@@ -73,10 +78,51 @@ export interface Payer {
   createdAt: string;
 }
 
+/** One payment of a subscription, or a try at one. */
+export interface Collected {
+  at: string;
+  /** In the smallest unit. */
+  amount: string;
+  txHash: string | null;
+  /** Why it was not taken, in words for people. */
+  error: string | null;
+}
+
+/**
+ * Somebody subscribed to a link: they allowed Checkout's key, on their own account, to take the
+ * link's amount every period, to the shop only. The allowance is on the network; this is what
+ * Checkout keeps of it.
+ */
+export interface Subscription {
+  id: string;
+  slug: string;
+  payerId: string;
+  /** MuxLedger's IDs: the subscriber's account, and the allowance on it. */
+  accountId: string;
+  allowanceId: string;
+  /**
+   * waiting: for them to approve it; active: taken every period; stopped: no more is taken (they
+   * asked to end it, or the shop stopped it); ended: the allowance is gone from their account;
+   * declined, failed, expired: it never began.
+   */
+  status: 'waiting' | 'active' | 'stopped' | 'ended' | 'declined' | 'failed' | 'expired';
+  /** Where they approve it, while it waits; where they end it, once they asked. */
+  approve: string | null;
+  end: string | null;
+  /** Their account, and the rule on it that allows this. Once it is active. */
+  address: string | null;
+  ruleId: number | null;
+  /** When the next payment is due. */
+  nextAt: string | null;
+  collected: Collected[];
+  createdAt: string;
+}
+
 interface Data {
   shops: Shop[];
   links: PayLink[];
   payers: Payer[];
+  subscriptions: Subscription[];
   /** Webhooks that were handled. */
   seen: string[];
 }
@@ -97,6 +143,7 @@ export class Store {
       shops: [],
       links: [],
       payers: [],
+      subscriptions: [],
       seen: [],
       ...(existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Partial<Data>) : {}),
     };
@@ -170,6 +217,41 @@ export class Store {
     this.#data.payers.push(payer);
     await this.save();
     return payer;
+  }
+
+  // ------------------------------------------------------------------ subscriptions
+
+  subscription(id: string): Subscription | undefined {
+    return this.#data.subscriptions.find((s) => s.id === id);
+  }
+
+  subscriptionByAllowance(allowanceId: string): Subscription | undefined {
+    return this.#data.subscriptions.find((s) => s.allowanceId === allowanceId);
+  }
+
+  /** Newest first. */
+  subscriptionsOf(slug: string): Subscription[] {
+    return this.#data.subscriptions.filter((s) => s.slug === slug).reverse();
+  }
+
+  /** What one payer has of one link: the newest. */
+  subscriptionOf(payerId: string, slug: string): Subscription | undefined {
+    return this.subscriptionsOf(slug).find((s) => s.payerId === payerId);
+  }
+
+  /** What may still be taken from, or may begin. */
+  get liveSubscriptions(): Subscription[] {
+    return this.#data.subscriptions.filter((s) => s.status === 'waiting' || s.status === 'active');
+  }
+
+  /** Stopped, and their subscribers sent to take the allowance off their accounts. */
+  get endingSubscriptions(): Subscription[] {
+    return this.#data.subscriptions.filter((s) => s.status === 'stopped' && s.end !== null);
+  }
+
+  async addSubscription(subscription: Subscription): Promise<void> {
+    this.#data.subscriptions.push(subscription);
+    await this.save();
   }
 
   // ------------------------------------------------------------------ webhooks

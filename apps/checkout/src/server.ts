@@ -18,7 +18,8 @@ const FILES: Record<string, [file: string, type: string]> = {
 };
 /** Every link has the same page: it reads its link from the address. */
 const PAY_PAGE = /^\/p\/([a-z0-9]{1,40})$/;
-const PAGE_API = /^\/api\/p\/([a-z0-9]{1,40})(\/passkey|\/wallet|\/wallet\/submit)?$/;
+const PAGE_API =
+  /^\/api\/p\/([a-z0-9]{1,40})(\/passkey|\/subscribe|\/unsubscribe|\/wallet|\/wallet\/submit)?$/;
 
 /** The pages talk to this server only: even a wallet's payment is sent from here. */
 const HEADERS = {
@@ -144,9 +145,28 @@ export function serve(checkout: Checkout, files: string): Server {
 
     'POST /api/links': async (request) => {
       const shop = shopOf(request);
-      const { title = '', asset = '', amount = '', reusable = '' } = await input(request);
+      const {
+        title = '',
+        asset = '',
+        amount = '',
+        reusable = '',
+        every = '',
+      } = await input(request);
       limit(`links ${shop.id}`, 30, 10);
-      return checkout.createLink(shop, { title, asset, amount, reusable: reusable === 'true' });
+      return checkout.createLink(shop, {
+        title,
+        asset,
+        amount,
+        reusable: reusable === 'true',
+        ...(every !== '' && { every: Number(every) }),
+      });
+    },
+
+    'POST /api/subscribers/stop': async (request) => {
+      const shop = shopOf(request);
+      const { id = '' } = await input(request);
+      await checkout.stopSubscription(shop, id);
+      return { ok: true };
     },
 
     'POST /api/links/close': async (request) => {
@@ -182,7 +202,13 @@ export function serve(checkout: Checkout, files: string): Server {
       limit(`wallet ${address(request)}`, 30, 10);
       return checkout.walletSubmit(slug, xdr, hash);
     }
-    const passkey = action === '/passkey';
+    if (action === '/unsubscribe' && request.method === 'POST') {
+      const payer = payerOf(request);
+      if (!payer) throw new Refused(404, 'You have no subscription here.');
+      limit(`pay ${address(request)}`, 20, 10);
+      return checkout.unsubscribe(payer, slug);
+    }
+    const passkey = action === '/passkey' || action === '/subscribe';
     if (!passkey && request.method === 'GET') {
       limit(`page ${address(request)}`, 240, 1);
       return checkout.page(slug, payerOf(request));
@@ -203,7 +229,9 @@ export function serve(checkout: Checkout, files: string): Server {
           PAYER_DAYS * 86_400,
         );
       }
-      return checkout.payWithPasskey(payer, slug, requestId);
+      return action === '/subscribe'
+        ? checkout.subscribe(payer, slug, requestId)
+        : checkout.payWithPasskey(payer, slug, requestId);
     }
     throw new Refused(405, 'That is not done here.');
   };

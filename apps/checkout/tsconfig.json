@@ -7,5 +7,5 @@
   },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"],
-  "references": [{ "path": "../../packages/sdk-js" }]
+  "references": [{ "path": "../../packages/sdk-js" }, { "path": "../../packages/stellar" }]
 }

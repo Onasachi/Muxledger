@@ -22,6 +22,11 @@ export interface Config {
   gift: bigint;
   /** The Testnet key that test XLM is sent from (`S...`); null for none. */
   giftSecret: string | null;
+  /**
+   * The key that subscribers allow to take their payments (`S...`); null: no subscriptions. Its
+   * account pays the network fees of those payments, so it holds some XLM.
+   */
+  collectorSecret: string | null;
   /** Where the network is: to send test XLM, and for wallets to send payments. */
   rpcUrl: string;
   networkPassphrase: string;
@@ -55,6 +60,10 @@ export function loadConfig(env: Env = process.env): Config {
   if (giftSecret !== null && !/^S[A-Z2-7]{55}$/.test(giftSecret)) {
     throw new Error('CHECKOUT_GIFT_SECRET must be an S... secret key, of Testnet');
   }
+  const collectorSecret = read('CHECKOUT_COLLECTOR_SECRET');
+  if (collectorSecret !== null && !/^S[A-Z2-7]{55}$/.test(collectorSecret)) {
+    throw new Error('CHECKOUT_COLLECTOR_SECRET must be an S... secret key');
+  }
   const url = (read('CHECKOUT_URL') ?? `http://localhost:${port}`).replace(/\/+$/, '');
   if (!URL.canParse(url)) throw new Error(`CHECKOUT_URL: "${url}" is not an address`);
   const networkPassphrase = read('STELLAR_NETWORK_PASSPHRASE') ?? TESTNET;
@@ -75,6 +84,7 @@ export function loadConfig(env: Env = process.env): Config {
     url,
     gift,
     giftSecret,
+    collectorSecret,
     rpcUrl: read('STELLAR_RPC_URL') ?? 'https://soroban-testnet.stellar.org',
     networkPassphrase,
     explorerUrl:

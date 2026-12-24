@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   type Account,
   type AssetInfo,
@@ -9,10 +10,20 @@ import {
   WebhookVerificationError,
 } from '@muxledger/sdk';
 import { checkPassword, hashPassword } from './auth.js';
+import { CollectError, type Collector } from './collector.js';
 import type { Config } from './config.js';
 import type { Gifter } from './gift.js';
 import { newMuxedId, newSlug, payAddress, SLUG } from './links.js';
-import type { OwnAccount, Payer, PayLink, Received, Shop, Store } from './store.js';
+import type {
+  Collected,
+  OwnAccount,
+  Payer,
+  PayLink,
+  Received,
+  Shop,
+  Store,
+  Subscription,
+} from './store.js';
 import { formatAmount, parseAmount } from './units.js';
 import { WalletError, type WalletPayments } from './wallet.js';
 
@@ -36,11 +47,40 @@ export interface LinkView {
   /** Where it is paid: the shop's account with the link's number. */
   payTo: string;
   reusable: boolean;
+  /** A subscription: paid every this many seconds. Null for a link paid as it is opened. */
+  every: number | null;
   closed: boolean;
   /** For a link paid once: whether that much arrived, in its asset. */
   paid: boolean;
   received: ReceivedView[];
+  /** Who subscribed, newest first. */
+  subscribers: SubscriberView[];
   createdAt: string;
+}
+
+/** A subscriber, as the shop sees them. */
+export interface SubscriberView {
+  id: string;
+  /** Their account; null until they allowed it. */
+  address: string | null;
+  status: Subscription['status'];
+  nextAt: string | null;
+  /** How many payments were taken, and what the last try said if it failed. */
+  paid: number;
+  lastError: string | null;
+  createdAt: string;
+}
+
+/** A subscription, as its subscriber sees it. */
+export interface SubscriptionView {
+  status: Subscription['status'];
+  /** Where to approve it, while it waits. */
+  approve: string | null;
+  /** Where to end it on their account, once they asked to. */
+  end: string | null;
+  ruleId: number | null;
+  nextAt: string | null;
+  collected: (Collected & { amountShown: string })[];
 }
 
 export interface ReceivedView {
@@ -64,6 +104,8 @@ export interface ShopView {
   };
   /** What links can ask for. */
   assets: { asset: string; code: string }[];
+  /** Whether links can be subscriptions. */
+  subscriptions: boolean;
   links: LinkView[];
   /** What arrived through links, by asset code. */
   totals: { code: string; amount: string }[];
@@ -79,6 +121,12 @@ export interface PageView {
   amount: string;
   payTo: string;
   reusable: boolean;
+  /** A subscription: paid every this many seconds. Null for a link paid as it is opened. */
+  every: number | null;
+  /** Whether one can subscribe here now. */
+  subscribe: boolean;
+  /** Theirs, if they subscribed here. */
+  subscription: SubscriptionView | null;
   /** Nothing more can be paid here. */
   done: boolean;
   paid: boolean;
@@ -104,6 +152,11 @@ const REQUEST_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 /** A set-up link works for 7 days: a new one before that. */
 const SET_UP_DAYS = 6;
 const MAX_LINKS = 200;
+/** How often a subscription can be paid: every hour (for trying it), day, week, or 30 days. */
+export const PERIODS = [3_600, 86_400, 604_800, 2_592_000];
+const MAX_SUBSCRIPTIONS = 1_000;
+/** When a payment could not be taken: when to try again. */
+const RETRY_MS = 15 * 60_000;
 const ASSETS_TTL_MS = 60_000;
 
 /**
@@ -116,6 +169,7 @@ const ASSETS_TTL_MS = 60_000;
 export class Checkout {
   #assets: { at: number; list: AssetInfo[] } | null = null;
   #syncing: Promise<void> | null = null;
+  #collecting: Promise<void> | null = null;
   /** Transactions written for wallets to sign, by hash: for which link, and until when. */
   readonly #prepared = new Map<string, { slug: string; until: number }>();
 
@@ -127,6 +181,8 @@ export class Checkout {
     readonly gifter: Gifter | null = null,
     /** Payments from wallets in the browser, if this app takes them. */
     readonly wallets: WalletPayments | null = null,
+    /** What takes subscriptions' payments, if this app offers subscriptions. */
+    readonly collector: Collector | null = null,
   ) {}
 
   /** What the business is, at MuxLedger. */
@@ -188,6 +244,7 @@ export class Checkout {
         assets: ready
           ? (await this.#assetList()).map((a) => ({ asset: a.asset, code: codeOf(a.asset) }))
           : [],
+        subscriptions: this.collector !== null,
         links: ready ? links : [],
         totals: [...totals].map(([code, amount]) => ({ code, amount: formatAmount(amount) })),
         explorerUrl: this.config.explorerUrl,
@@ -199,8 +256,15 @@ export class Checkout {
 
   async createLink(
     shop: Shop,
-    input: { title: string; asset: string; amount: string; reusable: boolean },
+    input: { title: string; asset: string; amount: string; reusable: boolean; every?: number },
   ): Promise<LinkView> {
+    const every = input.every ?? null;
+    if (every !== null && !PERIODS.includes(every)) {
+      throw new Refused(400, 'A subscription is paid every hour, day, week or 30 days.');
+    }
+    if (every !== null && !this.collector) {
+      throw new Refused(409, 'Subscriptions are not offered here.');
+    }
     const title = input.title.trim().replace(/\s+/g, ' ');
     if (title.length < 1 || title.length > 80) {
       throw new Refused(400, 'Say what it is for, in 80 characters or fewer.');
@@ -223,7 +287,9 @@ export class Checkout {
       asset: asset.asset,
       amount: amount.toString(),
       muxedId: newMuxedId(taken).toString(),
-      reusable: input.reusable,
+      // Anybody may subscribe, and each of them pays it every period.
+      reusable: every !== null || input.reusable,
+      ...(every !== null && { every }),
       closed: false,
       received: [],
       createdAt: new Date().toISOString(),
@@ -249,9 +315,19 @@ export class Checkout {
       amount: formatAmount(link.amount),
       payTo: payAddress(shop.account!.address!, BigInt(link.muxedId)),
       reusable: link.reusable,
+      every: link.every ?? null,
       closed: link.closed,
       paid: isPaid(link),
       received: link.received.map((r) => receivedView(link, r)),
+      subscribers: this.store.subscriptionsOf(link.slug).map((s) => ({
+        id: s.id,
+        address: s.address,
+        status: s.status,
+        nextAt: s.status === 'active' ? s.nextAt : null,
+        paid: s.collected.filter((c) => c.txHash !== null).length,
+        lastError: s.collected.at(-1)?.error ?? null,
+        createdAt: s.createdAt,
+      })),
       createdAt: link.createdAt,
     };
   }
@@ -271,6 +347,9 @@ export class Checkout {
       amount: formatAmount(link.amount),
       payTo: payAddress(shop.account!.address!, BigInt(link.muxedId)),
       reusable: link.reusable,
+      every: link.every ?? null,
+      subscribe: link.every !== undefined && this.collector !== null && !link.closed,
+      subscription: payer ? subscriptionView(this.store.subscriptionOf(payer.id, link.slug)) : null,
       done: link.closed || (!link.reusable && paid),
       paid,
       received: link.received.map((r) => receivedView(link, r)).reverse(),
@@ -431,6 +510,224 @@ export class Checkout {
     return { link, shop };
   }
 
+  // ------------------------------------------------------------------ subscriptions
+
+  /**
+   * Somebody subscribes with a passkey. As for paying: first their own account, then, on Testnet,
+   * test XLM once. Then they are asked, on MuxLedger's signing page, to allow Checkout's key to take
+   * the link's amount every period, to this shop only: a rule on their own account, which the
+   * network enforces at every payment. Returns where to send them next.
+   */
+  async subscribe(
+    payer: Payer,
+    slug: string,
+    requestId: string,
+  ): Promise<{ next: 'set_up' | 'approve'; url: string }> {
+    if (!REQUEST_ID.test(requestId)) throw new Refused(400, 'Please load the page again.');
+    const { link, shop } = this.#open(slug, { paying: true });
+    const collector = this.collector;
+    if (link.every === undefined || !collector) {
+      throw new Refused(409, 'This link is not a subscription.');
+    }
+    const back = `${this.config.url}/p/${link.slug}`;
+    const had = this.store.subscriptionOf(payer.id, link.slug);
+    if (had?.status === 'active') throw new Refused(409, 'You subscribed here already.');
+    if (had?.status === 'waiting' && had.approve) return { next: 'approve', url: had.approve };
+    if (this.store.liveSubscriptions.length >= MAX_SUBSCRIPTIONS) {
+      throw new Refused(503, 'This demo is full.');
+    }
+    return explain(async () => {
+      const own = await this.#own(payer, `payer_${payer.id}`, back);
+      const account = await this.#refresh(own);
+      if (account.status !== 'ready' || !account.address) {
+        return { next: 'set_up', url: await this.#setUpLink(own, back) };
+      }
+      if (account.kind !== 'passkey') {
+        throw new Refused(409, 'A subscription needs an account made with a passkey.');
+      }
+      // Enough for the first payment, which is taken as soon as they allowed it.
+      const amount = BigInt(link.amount);
+      const held = BigInt(
+        (await this.mux.accounts.balances(own.id)).find((b) => b.asset === link.asset)?.balance ??
+          '0',
+      );
+      if (held < amount) await this.#topUp(payer, account.address, link.asset, amount - held);
+      const allowance = await this.mux.allowances.create(
+        own.id,
+        {
+          asset: link.asset,
+          amount,
+          per_period: amount,
+          period_seconds: link.every!,
+          // The shop's account itself: what is taken goes to the link's number at it.
+          destination: shop.account!.address!,
+          spender: collector.publicKey,
+          return_url: back,
+        },
+        { idempotencyKey: `subscribe-${payer.id}-${requestId}` },
+      );
+      const known = this.store.subscriptionByAllowance(allowance.allowance_id);
+      const approve = allowance.url ?? known?.approve ?? null;
+      if (!approve) throw new Refused(409, 'That was asked already. Please load the page again.');
+      if (!known) {
+        await this.store.addSubscription({
+          id: randomUUID(),
+          slug: link.slug,
+          payerId: payer.id,
+          accountId: own.id,
+          allowanceId: allowance.allowance_id,
+          status: 'waiting',
+          approve,
+          end: null,
+          address: account.address,
+          ruleId: null,
+          nextAt: null,
+          collected: [],
+          createdAt: new Date().toISOString(),
+        });
+      }
+      return { next: 'approve', url: approve };
+    });
+  }
+
+  /**
+   * The subscriber ends it: nothing more is taken from now on, and they are sent to take the rule
+   * off their account, on the signing page. Returns where.
+   */
+  async unsubscribe(payer: Payer, slug: string): Promise<{ url: string | null }> {
+    const sub = this.store.subscriptionOf(payer.id, slug);
+    if (!sub || !['waiting', 'active', 'stopped'].includes(sub.status)) {
+      throw new Refused(404, 'You have no subscription here.');
+    }
+    if (sub.status === 'waiting') {
+      sub.status = 'expired';
+      sub.approve = null;
+      await this.store.save();
+      return { url: null };
+    }
+    sub.status = 'stopped';
+    sub.nextAt = null;
+    await this.store.save();
+    if (sub.ruleId === null) return { url: null };
+    return explain(async () => {
+      const link = await this.mux.allowances.endLink(
+        sub.allowanceId,
+        { return_url: `${this.config.url}/p/${slug}` },
+        { idempotencyKey: `end-${sub.id}` },
+      );
+      sub.end = link.url ?? sub.end;
+      await this.store.save();
+      return { url: sub.end };
+    });
+  }
+
+  /** The shop stops taking a subscriber's payments. Their allowance stays theirs to end. */
+  async stopSubscription(shop: Shop, id: string): Promise<void> {
+    const sub = this.store.subscription(id);
+    const link = sub ? this.store.link(sub.slug) : undefined;
+    if (!sub || link?.shopId !== shop.id) throw new Refused(404, 'There is no such subscriber.');
+    if (sub.status === 'active' || sub.status === 'waiting') {
+      sub.status = sub.status === 'active' ? 'stopped' : 'expired';
+      sub.nextAt = null;
+      await this.store.save();
+    }
+  }
+
+  /** What MuxLedger says of an allowance, kept with its subscription. */
+  async #allowance(a: AllowanceState): Promise<void> {
+    const sub = this.store.subscriptionByAllowance(a.allowance_id);
+    if (!sub) return;
+    if (a.status === 'active' && sub.status === 'waiting' && a.rule_id !== null) {
+      sub.status = 'active';
+      sub.ruleId = a.rule_id;
+      sub.approve = null;
+      // The first payment at once.
+      sub.nextAt = new Date().toISOString();
+      await this.store.save();
+      this.collect().catch(() => {});
+    } else if (a.status === 'ended' && sub.status !== 'ended') {
+      sub.status = 'ended';
+      sub.nextAt = null;
+      sub.end = null;
+      await this.store.save();
+    } else if (sub.status === 'waiting' && ENDS[a.status]) {
+      sub.status = ENDS[a.status]!;
+      sub.approve = null;
+      await this.store.save();
+    }
+  }
+
+  /** Takes the payments that are due. One at a time. */
+  collect(): Promise<void> {
+    this.#collecting ??= this.#collectDue().finally(() => {
+      this.#collecting = null;
+    });
+    return this.#collecting;
+  }
+
+  async #collectDue(): Promise<void> {
+    const collector = this.collector;
+    if (!collector) return;
+    const now = Date.now();
+    const due = this.store.liveSubscriptions.filter(
+      (s) => s.status === 'active' && s.nextAt !== null && Date.parse(s.nextAt) <= now,
+    );
+    for (const sub of due) {
+      try {
+        await this.#collectOne(collector, sub);
+      } catch (error) {
+        // The network, or MuxLedger: nothing was taken, so try again soon.
+        console.error(`subscription ${sub.id}: ${error instanceof Error ? error.message : error}`);
+        sub.nextAt = new Date(Date.now() + 5 * 60_000).toISOString();
+        await this.store.save();
+      }
+    }
+  }
+
+  async #collectOne(collector: Collector, sub: Subscription): Promise<void> {
+    const link = this.store.link(sub.slug);
+    const shop = link ? this.store.shop(link.shopId) : undefined;
+    if (!link?.every || !shop?.account?.address || sub.ruleId === null || !sub.address) return;
+    const asset = (await this.#assetList()).find((a) => a.asset === link.asset);
+    if (!asset) throw new Error(`the business does not take ${link.asset} any more`);
+    const amount = BigInt(link.amount);
+    const allowed = await collector.allowed({ account: sub.address, ruleId: sub.ruleId });
+    if (allowed === null) {
+      // They took the rule off their account.
+      sub.status = 'ended';
+      sub.nextAt = null;
+      await this.store.save();
+      return;
+    }
+    if (allowed.remaining < amount) {
+      // The period is not quite over on the network (it counts in 24 parts of it).
+      sub.nextAt = new Date(Date.now() + Math.min(RETRY_MS, link.every * 1_000)).toISOString();
+      await this.store.save();
+      return;
+    }
+    const at = new Date().toISOString();
+    let entry: Collected;
+    try {
+      const txHash = await collector.collect({
+        account: sub.address,
+        ruleId: sub.ruleId,
+        token: asset.asset_contract,
+        to: payAddress(shop.account.address, BigInt(link.muxedId)),
+        amount,
+      });
+      entry = { at, amount: link.amount, txHash, error: null };
+      sub.nextAt = new Date(Date.now() + link.every * 1_000).toISOString();
+    } catch (error) {
+      if (!(error instanceof CollectError)) throw error;
+      entry = { at, amount: link.amount, txHash: null, error: error.message };
+      sub.nextAt = new Date(Date.now() + Math.min(RETRY_MS, link.every * 1_000)).toISOString();
+    }
+    sub.collected = [...sub.collected, entry].slice(-50);
+    await this.store.save();
+    // It is in the shop's account: seen sooner this way.
+    if (entry.txHash) this.sync().catch(() => {});
+  }
+
   // ------------------------------------------------------------------ what arrived
 
   /** False if it is not from MuxLedger. */
@@ -465,6 +762,9 @@ export class Checkout {
           at: d.closed_at,
         });
       }
+    } else if (event.type.startsWith('allowance.')) {
+      const { allowance } = event.data as { allowance?: AllowanceState };
+      if (allowance) await this.#allowance(allowance);
     } else if (event.type === 'fees.low') {
       console.warn(`for the staff: the fee account is running out of XLM (${event.id})`);
     }
@@ -484,6 +784,15 @@ export class Checkout {
   }
 
   async #sync(): Promise<void> {
+    // Subscriptions that wait for their subscribers, or to be ended: in case a webhook was missed.
+    const asking = [
+      ...this.store.liveSubscriptions.filter((s) => s.status === 'waiting'),
+      ...this.store.endingSubscriptions,
+    ];
+    for (const sub of asking) {
+      await this.#allowance(await this.mux.allowances.get(sub.allowanceId)).catch(() => {});
+    }
+    await this.collect();
     const shops = new Set(this.store.openLinks.map((l) => l.shopId));
     for (const id of shops) {
       const shop = this.store.shop(id);
@@ -608,6 +917,33 @@ function receivedView(link: PayLink, r: Received): ReceivedView {
     from: r.from,
     txHash: r.txHash,
     at: r.at,
+  };
+}
+
+/** What Checkout reads of an allowance at MuxLedger. */
+interface AllowanceState {
+  allowance_id: string;
+  status: string;
+  rule_id: number | null;
+}
+
+/** How an allowance that never began ends its subscription. */
+const ENDS: Record<string, Subscription['status']> = {
+  declined: 'declined',
+  failed: 'failed',
+  expired: 'expired',
+  cancelled: 'expired',
+};
+
+function subscriptionView(sub: Subscription | undefined): SubscriptionView | null {
+  if (!sub) return null;
+  return {
+    status: sub.status,
+    approve: sub.approve,
+    end: sub.end,
+    ruleId: sub.ruleId,
+    nextAt: sub.status === 'active' ? sub.nextAt : null,
+    collected: sub.collected.map((c) => ({ ...c, amountShown: formatAmount(c.amount) })).reverse(),
   };
 }
 

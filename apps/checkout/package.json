@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@muxledger/sdk": "workspace:*",
+    "@muxledger/stellar": "workspace:*",
     "@stellar/freighter-api": "6.0.0",
     "@stellar/stellar-sdk": "catalog:"
   },

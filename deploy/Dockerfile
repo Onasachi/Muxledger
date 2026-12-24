@@ -108,6 +108,7 @@ ENV NODE_ENV=production
 WORKDIR /repo
 COPY --from=checkout-dependencies --chown=root:root /repo ./
 COPY --from=build --chown=root:root /repo/packages/sdk-js/dist ./packages/sdk-js/dist
+COPY --from=build --chown=root:root /repo/packages/stellar/dist ./packages/stellar/dist
 COPY --from=build --chown=root:root /repo/apps/checkout/dist ./apps/checkout/dist
 COPY --from=build --chown=root:root /repo/apps/checkout/public ./apps/checkout/public
 COPY --from=build --chown=node:node /empty /data

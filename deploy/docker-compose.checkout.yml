@@ -29,6 +29,8 @@ services:
       # Test XLM that somebody paying with a passkey may have once, from CHECKOUT_GIFT_SECRET's account.
       CHECKOUT_GIFT: ${CHECKOUT_GIFT:-}
       CHECKOUT_GIFT_SECRET: ${CHECKOUT_GIFT_SECRET:-}
+      # The key that subscribers allow to take their payments; its account pays those fees.
+      CHECKOUT_COLLECTOR_SECRET: ${CHECKOUT_COLLECTOR_SECRET:-}
       STELLAR_RPC_URL: ${STELLAR_RPC_URL}
       STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE}
       TRUST_PROXY: "1"

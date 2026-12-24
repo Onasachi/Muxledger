@@ -1,6 +1,6 @@
 // The shop's side: sign in, make the account the money arrives in, make links, see what was paid.
 
-import { api, copyButton, h, txLink, when } from './common.js';
+import { api, copyButton, every, h, short, txLink, when } from './common.js';
 
 const main = document.getElementById('main');
 const who = document.getElementById('who');
@@ -199,21 +199,32 @@ function newLinkForm() {
     ),
     h(
       'label',
-      { class: 'check' },
-      h('input', { type: 'checkbox', name: 'reusable', value: 'true' }),
-      ' Anybody may pay it, as often as they like (a price tag). Otherwise it is paid once.',
+      {},
+      'How it is paid',
+      h(
+        'select',
+        { name: 'how' },
+        h('option', { value: 'once' }, 'Once: an invoice'),
+        h('option', { value: 'tag' }, 'By anybody, as often as they like: a price tag'),
+        ...(shop.subscriptions
+          ? [3600, 86400, 604800, 2592000].map((s) =>
+              h('option', { value: String(s) }, `A subscription, paid ${every(s)}`),
+            )
+          : []),
+      ),
     ),
     error,
     submit,
   );
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(form));
+    const { how, ...data } = Object.fromEntries(new FormData(form));
     submit.disabled = true;
     try {
       await api('POST', '/api/links', {
         ...data,
-        reusable: data.reusable === 'true' ? 'true' : 'false',
+        reusable: how === 'tag' ? 'true' : 'false',
+        ...(/^\d+$/.test(how) && { every: how }),
       });
       form.reset();
       document.activeElement?.blur();
@@ -229,13 +240,16 @@ function newLinkForm() {
 
 function linkItem(link) {
   const counted = link.received.filter((r) => r.counts).length;
+  const subscribed = link.subscribers.filter((s) => s.status === 'active').length;
   const state = link.closed
     ? h('span', { class: 'pill' }, 'Closed')
-    : link.paid
-      ? h('span', { class: 'pill credit' }, 'Paid')
-      : link.reusable
-        ? h('span', { class: 'pill' }, counted ? `Paid ${counted}×` : 'Open')
-        : h('span', { class: 'pill pending' }, 'Waiting');
+    : link.every
+      ? h('span', { class: 'pill' }, subscribed ? `${subscribed} subscribed` : 'Open')
+      : link.paid
+        ? h('span', { class: 'pill credit' }, 'Paid')
+        : link.reusable
+          ? h('span', { class: 'pill' }, counted ? `Paid ${counted}×` : 'Open')
+          : h('span', { class: 'pill pending' }, 'Waiting');
   return h(
     'li',
     { class: 'card' },
@@ -243,7 +257,11 @@ function linkItem(link) {
       'div',
       { class: 'row' },
       h('strong', { class: 'grow' }, link.title),
-      h('span', { class: 'mono amount' }, `${link.amount} ${link.code}`),
+      h(
+        'span',
+        { class: 'mono amount' },
+        `${link.amount} ${link.code}${link.every ? ` ${every(link.every)}` : ''}`,
+      ),
       state,
     ),
     h(
@@ -267,6 +285,7 @@ function linkItem(link) {
           ),
     ),
     h('p', { class: 'muted small' }, 'Paid at ', h('span', { class: 'mono' }, link.payTo)),
+    link.subscribers.length ? subscribersTable(link) : null,
     link.received.length
       ? h(
           'table',
@@ -283,6 +302,61 @@ function linkItem(link) {
           ),
         )
       : null,
+  );
+}
+
+const STATUS = {
+  waiting: 'not allowed yet',
+  active: 'subscribed',
+  stopped: 'stopped',
+  ended: 'ended',
+  declined: 'declined',
+  failed: 'failed',
+  expired: 'never allowed',
+};
+
+/** Who subscribed, and how their payments go. */
+function subscribersTable(link) {
+  return h(
+    'table',
+    { class: 'received' },
+    ...link.subscribers.map((s) =>
+      h(
+        'tr',
+        {},
+        h('td', { class: 'mono' }, s.address ? short(s.address) : '…'),
+        h(
+          'td',
+          {},
+          h('span', { class: s.status === 'active' ? 'pill credit' : 'pill' }, STATUS[s.status]),
+        ),
+        h(
+          'td',
+          {},
+          `${s.paid} paid`,
+          s.nextAt ? `, next ${when(s.nextAt)}` : '',
+          s.lastError ? h('span', { class: 'muted' }, ` (last try: ${s.lastError})`) : '',
+        ),
+        h(
+          'td',
+          {},
+          s.status === 'active'
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'quiet',
+                  onclick: async () => {
+                    await api('POST', '/api/subscribers/stop', { id: s.id }).catch(() => {});
+                    load();
+                  },
+                },
+                'Stop',
+              )
+            : '',
+        ),
+      ),
+    ),
   );
 }
 
