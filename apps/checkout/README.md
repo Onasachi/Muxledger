@@ -65,7 +65,15 @@ with the number they were paid at, signed webhooks, and the SDK
 
 ### Try it
 
-The live demo runs on Testnet. _(Its link goes here once it is up.)_
+**https://checkout.5-222-2-40.sslip.io**, on Testnet, next to the hosted MuxLedger.
+
+1. Sign up as a shop (any name and password), and make your account with a passkey.
+2. Make a link, say 5 XLM, and open it in another browser or on your phone.
+3. Pay it with a passkey: you get 50 test XLM once. Or pay it from Varial on Testnet, or from any wallet by the
+   address. Both pages say paid within seconds.
+
+It runs from [`deploy/docker-compose.checkout.yml`](../../deploy/docker-compose.checkout.yml) and the `checkout`
+stage of [`deploy/Dockerfile`](../../deploy/Dockerfile).
 
 ### Tests
 
@@ -112,7 +120,8 @@ virtual authenticator) and a local key standing in for Varial:
 | What                                                                  | On Stellar Testnet                                                                                                                       |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | The shop's passkey account                                            | [`CCQ2Z4I5…57U4VP7`](https://stellar.expert/explorer/testnet/contract/CCQ2Z4I5JE7ICSAI76NDWGYSPH3UK5GT5ZVAFYCMU3UFPKHJQ57U4VP7)          |
-| A customer with no wallet makes a passkey account and pays a 5 XLM link | [`8fd2bc04…`](https://stellar.expert/explorer/testnet/tx/8fd2bc0411204fc9e8207c0fac8f5e3ff7010d468225fcb718a771176cc09819): both pages said paid within 15 seconds |
+| On the live site, 24 December: a customer with no wallet pays a 5 XLM link, and the webhook says so at once | [`7f942008…`](https://stellar.expert/explorer/testnet/tx/7f942008ad5b03035e014c3c080617fd9d063853b589a5a7cad4c43f56c53a5f): paid 1 second after the customer came back from approving |
+| The same on 17 December, on a laptop, without a webhook | [`8fd2bc04…`](https://stellar.expert/explorer/testnet/tx/8fd2bc0411204fc9e8207c0fac8f5e3ff7010d468225fcb718a771176cc09819): both pages said paid within 15 seconds |
 | A 2.50 XLM price tag, paid twice from a wallet                        | [`e11ff1c8…`](https://stellar.expert/explorer/testnet/tx/e11ff1c86bc716d12c7b46e3e5b92e3745355963635d3bc8b7f679cde49693d3), [`fdc86e33…`](https://stellar.expert/explorer/testnet/tx/fdc86e33c8c5f1d12a4a4a5f9d7ed93cffebc17cb8e6064ba677055c2859f045) |
 | The assets' contracts                                                 | XLM `CDLZFC3S…HHGCYSC`, USDC `CBIELTK6…HMXQDAMA` (issuer `GBBD47IF…FLA5`)                                                                 |
 
@@ -120,7 +129,6 @@ virtual authenticator) and a local key standing in for Varial:
 
 - **Varial itself** was not clicked through: the wallet path was tested with a local key signing exactly what the
   server wrote, which is what Varial signs. Other wallets pay by the address and its QR code.
-- **No webhook** was set for the demo business yet: payments were seen by reading the shop's deposits every 10 seconds.
 - **USDC** links work the same way, but nobody gets test USDC here: a customer paying with a passkey has to send it
   to their account first.
 - A file instead of a database; no e-mail, no refunds, no receipts by e-mail.
