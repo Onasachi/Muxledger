@@ -267,7 +267,7 @@ function Closed({ view, token }: { view: RequestView; token: string }) {
       ) : (
         <p className="text-good">
           Allowed, as you approved. {view.business} can take no more than shown, and only to that
-          address. To end it, ask {view.business} for a link.
+          address. You can end it at any time, from {view.business}.
         </p>
       ),
     end_allowance: (

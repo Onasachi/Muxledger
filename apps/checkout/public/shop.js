@@ -284,7 +284,15 @@ function linkItem(link) {
             'Close',
           ),
     ),
-    h('p', { class: 'muted small' }, 'Paid at ', h('span', { class: 'mono' }, link.payTo)),
+    link.every
+      ? h(
+          'p',
+          { class: 'muted small' },
+          'Paid to ',
+          h('span', { class: 'mono' }, shop.account.address),
+          ', by each subscriber’s allowance',
+        )
+      : h('p', { class: 'muted small' }, 'Paid at ', h('span', { class: 'mono' }, link.payTo)),
     link.subscribers.length ? subscribersTable(link) : null,
     link.received.length
       ? h(

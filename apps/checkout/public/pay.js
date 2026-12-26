@@ -156,6 +156,29 @@ function passkeyMethod() {
   );
 }
 
+/** Ends their subscription here, then sends them to take the allowance off their account. */
+function endButton(text) {
+  return h(
+    'button',
+    {
+      type: 'button',
+      onclick: async (event) => {
+        event.currentTarget.disabled = true;
+        busy = true;
+        try {
+          const { url } = await api('POST', `/api/p/${slug}/unsubscribe`, {});
+          if (url) return location.assign(url);
+        } catch (error) {
+          notice = { kind: 'error', text: error.message };
+        }
+        busy = false;
+        load();
+      },
+    },
+    text,
+  );
+}
+
 function button(text, action = 'passkey') {
   return h(
     'button',
@@ -227,29 +250,14 @@ function subscriptionMethod() {
       ),
     );
     if (sub.nextAt) lines.push(`Next payment: ${when(sub.nextAt)}.`);
-    action = h(
-      'button',
-      {
-        type: 'button',
-        onclick: async (event) => {
-          event.currentTarget.disabled = true;
-          busy = true;
-          try {
-            const { url } = await api('POST', `/api/p/${slug}/unsubscribe`, {});
-            if (url) return location.assign(url);
-          } catch (error) {
-            notice = { kind: 'error', text: error.message };
-          }
-          busy = false;
-          load();
-        },
-      },
-      'End my subscription',
-    );
+    action = endButton('End my subscription');
   }
-  if (sub?.status === 'stopped' && sub.end) {
+  if (sub?.status === 'stopped' && sub.ruleId !== null) {
+    // Stopped by them or by the shop: nothing more is taken, and the allowance is still theirs to take off.
     lines.push('Nothing more is taken. To take the allowance off your account as well:');
-    action = h('a', { class: 'button', href: sub.end }, 'End it on my account');
+    action = sub.end
+      ? h('a', { class: 'button', href: sub.end }, 'End it on my account')
+      : endButton('End it on my account');
   }
   return h(
     'section',

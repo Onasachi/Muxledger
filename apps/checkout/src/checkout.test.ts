@@ -561,6 +561,12 @@ describe('a subscription', () => {
     due();
     await checkout.collect();
     expect(collector.taken).toHaveLength(1);
+    // The allowance is still the subscriber's to take off their account.
+    const page = await get<PageView>(`/api/p/${link.slug}`, payer);
+    expect(page.subscription).toMatchObject({ status: 'stopped', ruleId: expect.any(Number) });
+    const end = await post(`/api/p/${link.slug}/unsubscribe`, {}, payer);
+    expect(end.status).toBe(200);
+    expect(end.body.url).toMatch(/^http/);
   });
 
   it('is found without a webhook', async () => {
