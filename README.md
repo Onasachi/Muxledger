@@ -13,9 +13,35 @@ the network fees, if the business wants it to.
 > **Not audited, and not run on Mainnet yet.** It runs on Testnet. See [what was tested](docs/testing.md) and
 > [what is left before Mainnet](docs/security.md#before-mainnet).
 
-> **Stellar Hacks: Full Orbit.** [Checkout](apps/checkout/README.md), pay links whose money lands straight in the
-> shop's own account, was built on MuxLedger during the hackathon (from 14 December 2026; everything after the tag
-> `hackathon-start`).
+## Built during Stellar Hacks: Full Orbit
+
+MuxLedger is entered in **Stellar Hacks: Full Orbit** (14 to 29 December 2026). Most of it existed before: the
+accounts customers hold, the signing page, the API, the SDK, the dashboard and the hosted Testnet service. The tag
+`hackathon-start` marks the last commit before the hackathon, so `git diff hackathon-start..main` shows exactly what
+was built during it:
+
+1. **Allowances.** A customer lets a business take up to an amount in each period, paid only to one address, until
+   they end it. It is a rule on the customer's own smart account, which Stellar enforces at every payment: more,
+   sooner, to anybody else, or after it ended is refused. The business's key can do nothing else, and MuxLedger never
+   holds it. See [Allowances](docs/self-custody.md#allowances), the [API](docs/api.md) and the [SDK](docs/sdk.md).
+2. **[Checkout](apps/checkout/README.md)**, the first app built on MuxLedger: pay links and subscriptions. A shop
+   makes a link for an amount; whoever opens it pays in a minute, without a wallet if they have none; the money lands
+   straight in the shop's own account, at an address of the link's own (`W...`, new in Protocol 30). Subscriptions are
+   paid each period within the allowance the subscriber approved once.
+
+**Try it:** https://checkout.5-222-2-40.sslip.io, on Testnet, next to the hosted MuxLedger. How to, in four steps:
+[Checkout's README](apps/checkout/README.md#try-it).
+
+**On Stellar Testnet**, on the live site, by hand on a phone with real passkeys (26 December 2026):
+
+| What                                                                          | Transaction                                                                                                                |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| A customer with no wallet pays a 5 XLM link with a passkey                    | [`9519063c…`](https://stellar.expert/explorer/testnet/tx/9519063cc7fba4a89c7dbb4750219b37cef9dd1bc8cdd4a3e366978c19b5094f) |
+| They allow a 2 XLM hourly subscription: a rule added to their own account     | [`c38700ac…`](https://stellar.expert/explorer/testnet/tx/c38700acb725a2bb4cac37c18b82582dd5c80d0f7001f1f1522afe3c8d9acbc4) |
+| Its first payment, taken by Checkout's key within that rule, one second later | [`ab30254d…`](https://stellar.expert/explorer/testnet/tx/ab30254d94e43014a32ee233d14752232ed81a53b3811fc4d280725e2d1a585f) |
+| A subscriber ends theirs: the rule is taken off their account (24 December)   | [`75541929…`](https://stellar.expert/explorer/testnet/tx/755419299bd3e3e921de20ad822cc305b9e11e017fdd8e6c6f05b294a5beb435) |
+
+More, and what is not done: [Checkout's README](apps/checkout/README.md#on-testnet).
 
 ## Contents
 
