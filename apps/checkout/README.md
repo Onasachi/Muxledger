@@ -72,7 +72,8 @@ with the number they were paid at, signed webhooks, and the SDK
 
 ### Try it
 
-**https://checkout.5-222-2-40.sslip.io**, on Testnet, next to the hosted MuxLedger.
+**https://checkout.5-222-2-40.sslip.io**, on Testnet, next to the hosted MuxLedger. A demo video of it:
+https://youtu.be/YGD3N0jDXAE.
 
 1. Sign up as a shop (any name and password), and make your account with a passkey.
 2. Make a link, say 5 XLM, and open it in another browser or on your phone.

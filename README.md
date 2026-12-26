@@ -29,6 +29,8 @@ was built during it:
    straight in the shop's own account, at an address of the link's own (`W...`, new in Protocol 30). Subscriptions are
    paid each period within the allowance the subscriber approved once.
 
+**Watch it:** https://youtu.be/YGD3N0jDXAE, a demo of 2 minutes 41 seconds, recorded on the live site.
+
 **Try it:** https://checkout.5-222-2-40.sslip.io, on Testnet, next to the hosted MuxLedger. How to, in four steps:
 [Checkout's README](apps/checkout/README.md#try-it).
 
