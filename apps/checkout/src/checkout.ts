@@ -700,8 +700,9 @@ export class Checkout {
       return;
     }
     if (allowed.remaining < amount) {
-      // The period is not quite over on the network (it counts in 24 parts of it).
-      sub.nextAt = new Date(Date.now() + Math.min(RETRY_MS, link.every * 1_000)).toISOString();
+      // The period is not quite over on the network: it counts in 24 parts of it, so one part later it is.
+      const part = Math.ceil(link.every / 24) * 1_000 + 5_000;
+      sub.nextAt = new Date(Date.now() + Math.min(RETRY_MS, part)).toISOString();
       await this.store.save();
       return;
     }

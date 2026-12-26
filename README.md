@@ -39,6 +39,7 @@ was built during it:
 | A customer with no wallet pays a 5 XLM link with a passkey                    | [`9519063c…`](https://stellar.expert/explorer/testnet/tx/9519063cc7fba4a89c7dbb4750219b37cef9dd1bc8cdd4a3e366978c19b5094f) |
 | They allow a 2 XLM hourly subscription: a rule added to their own account     | [`c38700ac…`](https://stellar.expert/explorer/testnet/tx/c38700acb725a2bb4cac37c18b82582dd5c80d0f7001f1f1522afe3c8d9acbc4) |
 | Its first payment, taken by Checkout's key within that rule, one second later | [`ab30254d…`](https://stellar.expert/explorer/testnet/tx/ab30254d94e43014a32ee233d14752232ed81a53b3811fc4d280725e2d1a585f) |
+| Its second payment, taken by itself an hour later                             | [`b38f450b…`](https://stellar.expert/explorer/testnet/tx/b38f450bb549e6a0806cf57797cd493e19a2e99efb88ef391445710e77287d61) |
 | A subscriber ends theirs: the rule is taken off their account (24 December)   | [`75541929…`](https://stellar.expert/explorer/testnet/tx/755419299bd3e3e921de20ad822cc305b9e11e017fdd8e6c6f05b294a5beb435) |
 
 More, and what is not done: [Checkout's README](apps/checkout/README.md#on-testnet).
